@@ -303,6 +303,11 @@ Sys do_open(int64_t dirfd, uint64_t p, int dflags, int mode) {
     return host(hostlink::audio_open(lflags & O_CLOEXEC));
   }
   if (!strcmp(host_path, hostlink::kVolumeDevice)) return host(hostlink::volume_open(lflags & O_CLOEXEC));
+  if (!strcmp(host_path, hostlink::kMicDevice)) {
+    if (strcmp(g_exe_path, "/usr/libexec/audiomxd") || (lflags & O_ACCMODE) != O_RDONLY)
+      return Sys::fail(d::EACCES_);
+    return host(hostlink::mic_open(lflags & O_CLOEXEC));
+  }
   if (!strcmp(host_path, "/dev/fsevents")) return host(open("/dev/null", O_RDONLY | (lflags & O_CLOEXEC)));
   if (!strcmp(host_path, torch::kDevice))
     return host(torch::open_device(lflags & O_ACCMODE, (lflags & O_CLOEXEC) != 0,
@@ -1282,9 +1287,16 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
   switch (n) {
     case B_exit: do_exit(static_cast<int>(a[0]));
     case B_read: case B_read_nocancel: {
-      ssize_t r = read(static_cast<int>(a[0]), gp<void>(a[1]), a[2]);
+      int fd = static_cast<int>(a[0]);
+      if (hostlink::is_mic_fd(fd)) {
+        ssize_t r = hostlink::mic_read(fd, gp<void>(a[1]), a[2]);
+        if (r < 0 && errno == EFAULT && memobj::prepare_write(a[1], a[2]))
+          r = hostlink::mic_read(fd, gp<void>(a[1]), a[2]);
+        return transfer(a[0], false, host(r));
+      }
+      ssize_t r = read(fd, gp<void>(a[1]), a[2]);
       if (r < 0 && errno == EFAULT && memobj::prepare_write(a[1], a[2]))
-        r = read(static_cast<int>(a[0]), gp<void>(a[1]), a[2]);
+        r = read(fd, gp<void>(a[1]), a[2]);
       return transfer(a[0], false, host(r));
     }
     case B_write: case B_write_nocancel: {
@@ -1385,6 +1397,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       if (fd >= 0) {
         if (int err = kevent::fd_closed(fd)) return Sys::fail(err);
         net_fd_closed(fd);
+        if (hostlink::mic_close(fd)) return Sys::ok();
       }
       int lo = fd >= 0 ? net_lo_closing(fd) : -1;
       Sys r = host(close(fd));
@@ -1432,6 +1445,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       if (from != to && to >= 0 && fcntl(from, F_GETFD) >= 0) {
         if (int err = kevent::fd_closed(to)) return Sys::fail(err);
         net_fd_closed(to);
+        (void)hostlink::mic_close(to);
         lo = net_lo_closing(to);
       }
       Sys r = duplicated(from, dup2(from, to));
@@ -1446,6 +1460,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       if (to >= 0 && fcntl(from, F_GETFD) >= 0) {
         if (int err = kevent::fd_closed(to)) return Sys::fail(err);
         net_fd_closed(to);
+        (void)hostlink::mic_close(to);
         lo = net_lo_closing(to);
       }
       Sys r = duplicated(from, dup3(from, to, (flags & d::O_CLOEXEC_) ? O_CLOEXEC : 0),

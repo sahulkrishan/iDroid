@@ -4,9 +4,16 @@ package dev.idroid.panel;
 
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.content.Intent;
+import android.database.Cursor;
 import android.graphics.Typeface;
+import android.media.AudioDeviceCallback;
+import android.media.AudioDeviceInfo;
+import android.media.AudioManager;
+import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.provider.OpenableColumns;
 import android.text.TextUtils;
 import android.view.Gravity;
 import android.view.View;
@@ -34,6 +41,8 @@ public final class SettingsActivity extends Activity {
     static final String SITE = "https://idroid.run";
     static final String SOURCE = "https://github.com/" + UpdateCheck.REPO;
 
+    private static final int PICK_CALIBRATION = 201;
+
     private Page page = Page.MAIN;
     private String textAsset;  // the TEXT page's: an asset of the APK (the licenses)
     private String hint;       // a choice just made, said under the card it belongs to
@@ -55,11 +64,26 @@ public final class SettingsActivity extends Activity {
         super.onStop();
     }
     private boolean checking, collecting;
+    private AudioManager audioManager;
+    private AudioDeviceCallback micCallback;
 
     @Override
-    protected void onActivityResult(int request, int result, android.content.Intent data) {
-        super.onActivityResult(request, result, data);
-        InstallActivity.picked(this, request, result, data);
+    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        InstallActivity.picked(this, requestCode, resultCode, data);
+        if (requestCode == PICK_CALIBRATION && resultCode == RESULT_OK && data != null && data.getData() != null) {
+            Uri uri = data.getData();
+            String name = displayNameForUri(uri);
+            try {
+                MicCalibration.importFromUri(this, uri, name);
+                MicLink.reloadConfig(this);
+                render();
+            } catch (IOException | RuntimeException e) {
+                android.widget.Toast.makeText(this,
+                        getString(R.string.settings_mic_cal_error, String.valueOf(e.getMessage())),
+                        android.widget.Toast.LENGTH_LONG).show();
+            }
+        }
     }
 
     @Override
@@ -110,7 +134,39 @@ public final class SettingsActivity extends Activity {
             textAsset = saved.getString("text");
         }
         if (Build.VERSION.SDK_INT >= 33) takeBack();
+        audioManager = (AudioManager) getSystemService(AUDIO_SERVICE);
         render();
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        if (audioManager != null && micCallback == null) {
+            micCallback = new AudioDeviceCallback() {
+                @Override
+                public void onAudioDevicesAdded(AudioDeviceInfo[] added) {
+                    if (page == Page.MAIN && !isFinishing() && !isDestroyed()) render();
+                }
+
+                @Override
+                public void onAudioDevicesRemoved(AudioDeviceInfo[] removed) {
+                    if (page == Page.MAIN && !isFinishing() && !isDestroyed()) render();
+                }
+            };
+            try { audioManager.registerAudioDeviceCallback(micCallback, null); }
+            catch (Throwable ignored) { }
+        }
+        if (page == Page.MAIN) render();
+    }
+
+    @Override
+    protected void onPause() {
+        if (audioManager != null && micCallback != null) {
+            try { audioManager.unregisterAudioDeviceCallback(micCallback); }
+            catch (Throwable ignored) { }
+            micCallback = null;
+        }
+        super.onPause();
     }
 
     @Override
@@ -258,6 +314,24 @@ public final class SettingsActivity extends Activity {
                     (button, checked) -> prefs.edit().putBoolean(QuickButton.ENABLED, checked).apply());
             row(guest, getString(R.string.clip_title), getString(R.string.clip_detail), v -> GuestClipboard.menu(this));
         }
+        g = group(getString(R.string.settings_microphone));
+        row(g, getString(R.string.settings_mic_input), micInputDetail(), v -> chooseMicInput());
+        boolean calOn = MicCalibration.isEnabled(this);
+        ui.switchRow(g, getString(R.string.settings_mic_cal_mode),
+                getString(calOn ? R.string.settings_mic_cal_on : R.string.settings_mic_cal_off),
+                calOn, (button, checked) -> {
+                    MicCalibration.setEnabled(this, checked);
+                    MicLink.reloadConfig(this);
+                    button.post(this::render);
+                });
+        String calSummary = MicCalibration.summary(this);
+        row(g, getString(R.string.settings_mic_cal_file),
+                calSummary != null ? calSummary : getString(R.string.settings_mic_cal_none),
+                calOn, v -> chooseCalibrationFile());
+        row(g, getString(R.string.settings_mic_cal_dir),
+                getString(MicCalibration.isInvert(this)
+                        ? R.string.settings_mic_cal_dir_invert : R.string.settings_mic_cal_dir_direct),
+                calOn, v -> chooseCalibrationDirection());
         g = group(null);
         row(g, getString(R.string.settings_feedback), getString(R.string.settings_feedback_detail), v -> feedback());
         logsDetail = row(g, getString(R.string.settings_logs), getString(R.string.settings_logs_detail), v -> shareLogs());
@@ -269,6 +343,114 @@ public final class SettingsActivity extends Activity {
         g = group(null);
         row(g, getString(R.string.settings_about), null, v -> go(Page.ABOUT));
         row(g, getString(R.string.settings_licenses), null, v -> go(Page.LICENSES));
+    }
+
+    private String micInputDetail() {
+        String pref = MicCalibration.micPref(this);
+        String prefLabel;
+        if (MicCalibration.MIC_AUTO_USB.equals(pref)) {
+            prefLabel = getString(R.string.settings_mic_auto_usb);
+        } else if (MicCalibration.MIC_BUILTIN.equals(pref)) {
+            prefLabel = getString(R.string.settings_mic_builtin);
+        } else {
+            String[] parts = pref.startsWith("dev:") ? pref.substring(4).split("\\|", -1) : new String[0];
+            prefLabel = parts.length >= 2 && !parts[1].isEmpty()
+                    ? parts[1] : getString(R.string.settings_mic_auto_usb);
+        }
+        AudioDeviceInfo active = MicLink.resolvePreferredDevice(this, audioManager);
+        String activeLabel = active != null ? MicLink.deviceLabel(active) : getString(R.string.settings_mic_no_input);
+        return getString(R.string.settings_mic_active_fmt, prefLabel, activeLabel);
+    }
+
+    private void chooseMicInput() {
+        final java.util.List<String> labels = new java.util.ArrayList<>();
+        final java.util.List<String> values = new java.util.ArrayList<>();
+        labels.add(getString(R.string.settings_mic_auto_usb));
+        values.add(MicCalibration.MIC_AUTO_USB);
+        labels.add(getString(R.string.settings_mic_builtin));
+        values.add(MicCalibration.MIC_BUILTIN);
+        if (audioManager != null) {
+            AudioDeviceInfo[] inputs = audioManager.getDevices(AudioManager.GET_DEVICES_INPUTS);
+            if (inputs != null) {
+                for (AudioDeviceInfo d : inputs) {
+                    labels.add(MicLink.deviceLabel(d));
+                    values.add(MicLink.deviceIdentity(d));
+                }
+            }
+        }
+        String cur = MicCalibration.micPref(this);
+        int checked = Math.max(0, values.indexOf(cur));
+        new AlertDialog.Builder(this)
+                .setTitle(R.string.settings_mic_input)
+                .setSingleChoiceItems(labels.toArray(new String[0]), checked, (dialog, which) -> {
+                    MicCalibration.setMicPref(this, values.get(which));
+                    MicLink.reloadConfig(this);
+                    dialog.dismiss();
+                    render();
+                })
+                .setNegativeButton(android.R.string.cancel, null)
+                .show();
+    }
+
+    private void chooseCalibrationFile() {
+        String calSummary = MicCalibration.summary(this);
+        AlertDialog.Builder b = new AlertDialog.Builder(this)
+                .setTitle(R.string.settings_mic_cal_file);
+        if (calSummary != null) {
+            b.setMessage(getString(R.string.settings_mic_cal_file_current, calSummary))
+                    .setPositiveButton(R.string.settings_mic_cal_choose_other, (d, w) -> pickCalibrationFile())
+                    .setNeutralButton(R.string.settings_mic_cal_select_none, (d, w) -> {
+                        MicCalibration.clear(this);
+                        MicLink.reloadConfig(this);
+                        render();
+                    });
+        } else {
+            b.setMessage(R.string.settings_mic_cal_file_empty)
+                    .setPositiveButton(R.string.settings_mic_cal_choose, (d, w) -> pickCalibrationFile());
+        }
+        b.setNegativeButton(android.R.string.cancel, null).show();
+    }
+
+    private void pickCalibrationFile() {
+        Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+        intent.addCategory(Intent.CATEGORY_OPENABLE);
+        intent.setType("*/*");
+        intent.putExtra(Intent.EXTRA_MIME_TYPES, new String[]{"text/plain", "text/csv", "*/*"});
+        startActivityForResult(intent, PICK_CALIBRATION);
+    }
+
+    private void chooseCalibrationDirection() {
+        String[] labels = new String[]{
+                getString(R.string.settings_mic_cal_dir_invert_desc),
+                getString(R.string.settings_mic_cal_dir_direct_desc)
+        };
+        int checked = MicCalibration.isInvert(this) ? 0 : 1;
+        new AlertDialog.Builder(this)
+                .setTitle(R.string.settings_mic_cal_dir)
+                .setSingleChoiceItems(labels, checked, (dialog, which) -> {
+                    MicCalibration.setDirection(this, which == 0
+                            ? MicCalibration.DIR_INVERT : MicCalibration.DIR_DIRECT);
+                    MicLink.reloadConfig(this);
+                    dialog.dismiss();
+                    render();
+                })
+                .setNegativeButton(android.R.string.cancel, null)
+                .show();
+    }
+
+    private String displayNameForUri(Uri uri) {
+        try (Cursor c = getContentResolver().query(uri, new String[]{OpenableColumns.DISPLAY_NAME}, null, null, null)) {
+            if (c != null && c.moveToFirst()) {
+                int idx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME);
+                if (idx >= 0) {
+                    String n = c.getString(idx);
+                    if (n != null && !n.isEmpty()) return n;
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        String last = uri.getLastPathSegment();
+        return last != null ? last : "mic_calibration.txt";
     }
 
     private void chooseRefreshMode(Gpu.RefreshMode current) {
@@ -566,6 +748,19 @@ public final class SettingsActivity extends Activity {
     /** A row of a card: its label, a line under it if given (returned, to change), and a chevron. */
     private TextView row(LinearLayout group, String label, String detail, View.OnClickListener click) {
         return ui.row(group, label, detail, click);
+    }
+
+    private TextView row(LinearLayout group, String label, String detail, boolean enabled,
+                         View.OnClickListener click) {
+        TextView d = ui.row(group, label, detail, enabled ? click : null);
+        if (!enabled) {
+            View r = group.getChildAt(group.getChildCount() - 1);
+            r.setBackground(null);
+            r.setEnabled(false);
+            r.setClickable(false);
+            r.setAlpha(0.4f);
+        }
+        return d;
     }
 
     private boolean hasAsset(String name) {

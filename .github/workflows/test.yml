@@ -140,6 +140,7 @@ jobs:
             build/host/waittest
             build/host/stattest
             build/host/torchtest
+            build/host/mictest
             build/host/iokittest
           if-no-files-found: error
 
@@ -177,7 +178,7 @@ jobs:
           getconf PAGESIZE
           grep -m1 -E '^Features' /proc/cpuinfo
           grep -m1 -E '^CPU part' /proc/cpuinfo
-          file build/android/ikernel build/host/locktest build/host/pathtest build/host/waittest build/host/torchtest build/host/iokittest || true
+          file build/android/ikernel build/host/locktest build/host/pathtest build/host/waittest build/host/stattest build/host/torchtest build/host/mictest build/host/iokittest || true
       - name: Host tests
         run: |
           scripts/test-host.sh 2>&1 | tee locktest.log
