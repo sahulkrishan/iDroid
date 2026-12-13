@@ -36,6 +36,7 @@
 #include "pidfd.h"
 #include "shm.h"
 #include "torch.h"
+#include "wifi.h"
 
 namespace idroid::hostlink {
 
@@ -439,6 +440,68 @@ void* battery_main(void*) {
   std::lock_guard<std::mutex> hold(g_battery_fds_lock);
   close(ls);
   g_battery_listener = -1;
+  return nullptr;
+}
+
+// ---- Wi-Fi ----
+
+constexpr uint32_t kWifiMagic = 0x46574449;  // 'IDWF'
+std::mutex g_wifi_fds_lock;
+int g_wifi_listener = -1;
+int g_wifi_client = -1;
+
+bool valid_wifi_report(const wifi::Report& r) {
+  return (r.powered == 0 || r.powered == 1) &&
+         (r.associated == 0 || r.associated == 1) &&
+         r.ssid_len <= sizeof(r.ssid);
+}
+
+void* wifi_main(void*) {
+  const int ls = g_wifi_listener;
+  const uid_t uid = getuid();
+  while (true) {
+    pollfd ready{ls, POLLIN, 0};
+    if (poll(&ready, 1, -1) < 0) {
+      if (errno == EINTR) continue;
+      break;
+    }
+    int fd;
+    {
+      std::lock_guard<std::mutex> hold(g_wifi_fds_lock);
+      fd = accept4(ls, nullptr, nullptr, SOCK_CLOEXEC);
+      if (fd < 0) {
+        if (errno == EINTR || errno == EAGAIN) continue;
+        break;
+      }
+      g_wifi_client = fd;
+    }
+    ucred peer{};
+    socklen_t len = sizeof peer;
+    if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &peer, &len) == 0 && peer.uid == uid) {
+      uint8_t record[4 + sizeof(wifi::Report)];
+      size_t have = 0;
+      while (true) {
+        ssize_t r = recv(fd, record + have, sizeof record - have, 0);
+        if (r < 0 && errno == EINTR) continue;
+        if (r <= 0) break;
+        have += static_cast<size_t>(r);
+        if (have < sizeof record) continue;
+        have = 0;
+        uint32_t magic;
+        memcpy(&magic, record, 4);
+        if (magic != kWifiMagic) break;
+        wifi::Report reading;
+        memcpy(&reading, record + 4, sizeof reading);
+        if (valid_wifi_report(reading)) wifi::report(reading);
+      }
+    }
+    std::lock_guard<std::mutex> hold(g_wifi_fds_lock);
+    close(fd);
+    g_wifi_client = -1;
+  }
+  std::lock_guard<std::mutex> hold(g_wifi_fds_lock);
+  close(ls);
+  g_wifi_listener = -1;
   return nullptr;
 }
 
@@ -952,6 +1015,37 @@ void battery_after_fork(bool child) {
     g_battery_client = g_battery_listener = -1;
   }
   g_battery_fds_lock.unlock();
+}
+
+bool serve_wifi(const char* path) {
+  int fd = listen_unix(path, "wifi");
+  if (fd < 0) return false;
+  pthread_t t;
+  pthread_attr_t attr;
+  pthread_attr_init(&attr);
+  pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+  g_wifi_listener = fd;
+  int err = create_host_thread(&t, &attr, wifi_main, nullptr);
+  pthread_attr_destroy(&attr);
+  if (err != 0) {
+    logf("ikernel: wifi link: cannot start listener: errno %d", err);
+    close(fd);
+    g_wifi_listener = -1;
+    unlink(path);
+    return false;
+  }
+  return true;
+}
+
+void wifi_before_fork() { g_wifi_fds_lock.lock(); }
+
+void wifi_after_fork(bool child) {
+  if (child) {
+    if (g_wifi_client >= 0) close(g_wifi_client);
+    if (g_wifi_listener >= 0) close(g_wifi_listener);
+    g_wifi_client = g_wifi_listener = -1;
+  }
+  g_wifi_fds_lock.unlock();
 }
 
 bool serve_torch(const char* path) {

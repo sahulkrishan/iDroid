@@ -41,6 +41,7 @@
 #include "shm.h"
 #include "trap.h"
 #include "vm.h"
+#include "wifi.h"
 
 namespace idroid { extern char g_exe_path[1024]; }
 
@@ -1285,9 +1286,10 @@ Sys open_socket(int domain, int type, int protocol) {
     return host(fd);
   }
   if (domain == 17) return open_route_socket(type);  // Darwin PF_ROUTE
-  // PF_SYSTEM: configd needs an event socket even when no events arrive.
+  // PF_SYSTEM SYSPROTO_EVENT: backed by a datagram socketpair so wifid and configd
+  // receive Darwin 802.11 and data-link kernel events via kqueue/recv.
   if (domain == 32 && protocol == 1) {
-    int fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+    int fd = wifi::open_kev_socket();
     if (fd >= 0) {
       set_inert_ctl(fd, false);
       clear_ip_rx(fd);
@@ -1746,7 +1748,9 @@ void stop_unused_route_watch() {
 }
 
 void refresh_route() {
-  bool up = net_ipv4_route();
+  wifi::Report wr{};
+  wifi::current(&wr);
+  bool up = (wr.powered != 0 && wr.associated != 0) || net_ipv4_route();
   for (auto& desc : g_necp) {
     auto& state = *desc.state;
     shm::Hold hold(state.lock);
@@ -1821,8 +1825,12 @@ Sys necp_action(const uint64_t* a) {
     uint32_t req_index = 0;
     memcpy(&req_index, id, sizeof req_index);
     Interface iface{};
-    if (req_index == kInterfaceIndex) iface = {"en0", kInterfaceIndex, 1, 3, 0, 0x1400, 1500};
-    else if (req_index == 1) iface = {"lo0", 1, 1, 1, 0, 0, 16384};
+    if (req_index == kInterfaceIndex) {
+      wifi::Report wr{};
+      wifi::current(&wr);
+      bool up = (wr.powered != 0 && wr.associated != 0) || net_ipv4_route();
+      iface = {"en0", kInterfaceIndex, 1, 3, 0, up ? 0x1400u : 0u, 1500};
+    } else if (req_index == 1) iface = {"lo0", 1, 1, 1, 0, 0, 16384};
     else return Sys::fail(d::ENOENT_);
     memset(buf, 0, size);
     memcpy(buf, &iface, sizeof iface);
@@ -2182,6 +2190,7 @@ Sys net_ctl_write(int fd, const void* buf, size_t len) {
 void net_fd_closed(int fd) {
   set_inert_ctl(fd, false);
   clear_ip_rx(fd);
+  wifi::on_fd_closed(fd);
   ctl_close(fd);
   if (!g_has_necp) return;
   std::lock_guard<std::mutex> lock(g_necp_lock);

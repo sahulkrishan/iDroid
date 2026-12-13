@@ -34,8 +34,8 @@
 #include "proc.h"
 #include "shm.h"
 #include "signals.h"
-#include "shm.h"
 #include "vm.h"
+#include "wifi.h"
 
 namespace idroid::iokit {
 
@@ -120,6 +120,11 @@ struct Value {
       return d;
     }
     if (bits == 31) {
+      if (num > 0xFFFFFFFFull) {
+        double d;
+        memcpy(&d, &num, 8);
+        return d;
+      }
       float f;
       memcpy(&f, &num, 4);
       return f;
@@ -368,7 +373,7 @@ class XmlParser {
 
  private:
   void skip() { while (p_ < s_.size() && (s_[p_] == ' ' || s_[p_] == '\n' || s_[p_] == '\t' || s_[p_] == '\r')) ++p_; }
-  bool tag(std::string* name, bool* close, bool* empty) {
+  bool tag(std::string* name, bool* close, bool* empty, std::string* attrs = nullptr) {
     skip();
     if (p_ >= s_.size() || s_[p_] != '<') return false;
     size_t e = s_.find('>', p_);
@@ -380,6 +385,7 @@ class XmlParser {
     if (*close) t = t.substr(1);
     if (*empty) t.pop_back();
     size_t sp = t.find_first_of(" \t");
+    if (attrs) *attrs = sp == std::string::npos ? std::string() : t.substr(sp + 1);
     *name = sp == std::string::npos ? t : t.substr(0, sp);
     return true;
   }
@@ -399,9 +405,9 @@ class XmlParser {
     return r;
   }
   bool value(Value* v) {
-    std::string name;
+    std::string name, attrs;
     bool close, empty;
-    if (!tag(&name, &close, &empty) || close) return false;
+    if (!tag(&name, &close, &empty, &attrs) || close) return false;
     if (name == "true" || name == "false") { v->t = Value::kBool; v->b = name == "true"; return true; }
     if (name == "dict" || name == "array" || name == "set") {
       v->t = name == "dict" ? Value::kDict : name == "array" ? Value::kArray : Value::kSet;
@@ -430,7 +436,25 @@ class XmlParser {
     std::string t = empty ? std::string() : text();
     if (!empty) { std::string n2; bool c2, e2; tag(&n2, &c2, &e2); }
     if (name == "string") { v->t = Value::kString; v->s = t; return true; }
-    if (name == "integer") { v->t = Value::kNumber; v->num = strtoull(t.c_str(), nullptr, 0); return true; }
+    if (name == "integer") {
+      v->t = Value::kNumber;
+      v->num = strtoull(t.c_str(), nullptr, 0);
+      size_t sz_pos = attrs.find("size=");
+      if (sz_pos != std::string::npos) {
+        const char* p = attrs.c_str() + sz_pos + 5;
+        if (*p == '"' || *p == '\'') ++p;
+        uint32_t b = static_cast<uint32_t>(strtoul(p, nullptr, 10));
+        if (b) v->bits = b;
+      }
+      return true;
+    }
+    if (name == "real") {
+      double d = strtod(t.c_str(), nullptr);
+      v->t = Value::kNumber;
+      v->bits = 63;
+      memcpy(&v->num, &d, 8);
+      return true;
+    }
     if (name == "data") {
       v->t = Value::kData;
       uint32_t acc = 0;
@@ -555,7 +579,7 @@ void add_network_stack() {
   uint64_t top = 0;
   for (size_t i = 0; i < g_nodes.size(); ++i) {
     if (g_nodes[i].cls == "IONetworkStack") have_stack = true;
-    if (g_nodes[i].cls == "IONetworkInterface") have_iface = true;
+    if (conforms(g_nodes[i], "IONetworkInterface")) have_iface = true;
     if (resources < 0 && g_nodes[i].cls == "IOResources") resources = static_cast<int>(i);
     if (platform < 0 && g_nodes[i].cls == "AppleARMPE") platform = static_cast<int>(i);
     if (g_nodes[i].id > top) top = g_nodes[i].id;
@@ -655,6 +679,110 @@ void add_network_stack() {
     g_nodes[ctl_idx].children.push_back(if_idx);
     g_nodes.push_back(std::move(iface));
   }
+}
+
+// Publishes the DeviceTree wlan node (so launchd starts wifid) and an IO80211Controller +
+// IO80211Interface (en0) pair backed by the host Wi-Fi bridge (kernel/wifi.h).
+void add_wifi_interface() {
+  int platform = -1;
+  uint64_t top = 0;
+  for (size_t i = 0; i < g_nodes.size(); ++i) {
+    if (platform < 0 && g_nodes[i].cls == "AppleARMPE") platform = static_cast<int>(i);
+    if (g_nodes[i].id > top) top = g_nodes[i].id;
+  }
+  auto str = [](const char* s) {
+    Value v;
+    v.t = Value::kString;
+    v.s = s;
+    return v;
+  };
+  auto data = [](const void* p, size_t n) {
+    Value v;
+    v.t = Value::kData;
+    v.s.assign(static_cast<const char*>(p), n);
+    return v;
+  };
+  auto u32v = [](uint32_t x) {
+    Value v;
+    v.t = Value::kNumber;
+    v.num = x;
+    v.bits = 32;
+    return v;
+  };
+  auto boolv = [](bool b) {
+    Value v;
+    v.t = Value::kBool;
+    v.b = b;
+    return v;
+  };
+  if (g_dt_root >= 0) {
+    Node dt;
+    dt.name = "wlan";
+    dt.cls = "IOPlatformDevice";
+    dt.chain = {"IOPlatformDevice", "IOService", "IORegistryEntry", "OSObject"};
+    dt.id = ++top;
+    dt.planes = 2;
+    dt.props.t = Value::kDict;
+    dt.props.dict = {{"name", data("wlan\0", 5)},
+                     {"compatible", data("wlan\0", 5)},
+                     {"device_type", data("network\0", 8)}};
+    dt.parent = g_dt_root;
+    g_nodes[g_dt_root].children.push_back(static_cast<int>(g_nodes.size()));
+    g_nodes.push_back(std::move(dt));
+  }
+  if (platform < 0) return;
+  int bus_idx = static_cast<int>(g_nodes.size());
+  Node bus;
+  bus.name = "idroid-net";
+  bus.cls = "IOService";
+  bus.chain = {"IOService", "IORegistryEntry", "OSObject"};
+  bus.id = ++top;
+  bus.planes = 1;
+  bus.props.t = Value::kDict;
+  bus.props.dict = {{"name", str("ethernet")}};
+  bus.parent = platform;
+  g_nodes[platform].children.push_back(bus_idx);
+  g_nodes.push_back(std::move(bus));
+
+  Node ctrl;
+  ctrl.name = "iDroidWLANController";
+  ctrl.cls = "IO80211Controller";
+  ctrl.chain = {"IO80211Controller", "IOEthernetController", "IONetworkController", "IOService",
+                "IORegistryEntry", "OSObject"};
+  ctrl.id = ++top;
+  ctrl.planes = 1;
+  ctrl.props.t = Value::kDict;
+  ctrl.props.dict = {{"IOClass", str("IO80211Controller")},
+                     {"IOProviderClass", str("IOService")},
+                     {"IOMACAddress", data(wifi::kEn0Mac, sizeof wifi::kEn0Mac)},
+                     {"IOBuiltin", boolv(true)}};
+  ctrl.parent = bus_idx;
+  int ctrl_idx = static_cast<int>(g_nodes.size());
+  g_nodes[bus_idx].children.push_back(ctrl_idx);
+  g_nodes.push_back(std::move(ctrl));
+
+  Node iface;
+  iface.name = "en0";
+  iface.cls = "IO80211Interface";
+  iface.chain = {"IO80211Interface", "IOEthernetInterface", "IONetworkInterface", "IOService",
+                 "IORegistryEntry", "OSObject"};
+  iface.id = ++top;
+  iface.planes = 1;
+  iface.props.t = Value::kDict;
+  iface.props.dict = {{"IOClass", str("IO80211Interface")},
+                      {"IOProviderClass", str("IO80211Controller")},
+                      {"IOInterfaceName", str("en0")},
+                      {"BSD Name", str("en0")},
+                      {"IOInterfaceNamePrefix", str("en")},
+                      {"IOInterfaceType", u32v(6)},
+                      {"IOInterfaceUnit", u32v(0)},
+                      {"IOBuiltin", boolv(true)},
+                      {"IOPrimaryInterface", boolv(true)},
+                      {"IOMACAddress", data(wifi::kEn0Mac, sizeof wifi::kEn0Mac)},
+                      {"IO80211InterfaceRole", str("Infrastructure")}};
+  iface.parent = ctrl_idx;
+  g_nodes[ctrl_idx].children.push_back(static_cast<int>(g_nodes.size()));
+  g_nodes.push_back(std::move(iface));
 }
 
 // The SMC's keys endpoint, which every device has and the firmware's daemons open without
@@ -843,6 +971,7 @@ void load() {
   add_virtual_services();
   for (size_t i = 0; i < g_nodes.size() && g_battery < 0; ++i)
     if (conforms(g_nodes[i], "IOPMPowerSource")) g_battery = static_cast<int>(i);
+  add_wifi_interface();
   add_network_stack();
   add_smc();
   add_haptics();
@@ -2756,6 +2885,13 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
     case 2862: {  // io_service_open_extended(owningTask, connect_type, ndr, properties)
       if (!need_node()) return true;
       uint32_t type = rd.u32();
+      // IO80211.framework falls back to SIOCGA80211/SIOCSA80211 socket ioctls when
+      // IO80211Interface / IO80211Controller exposes no user client.
+      if (conforms(g_nodes[node], "IO80211Controller") ||
+          conforms(g_nodes[node], "IONetworkInterface")) {
+        out.ret = kIOReturnUnsupported;
+        return true;
+      }
       ILOG(kMissing, "IOServiceOpen %s type %u", g_nodes[node].cls.c_str(), type);
       if (conforms(g_nodes[node], gpu::kServiceClass) && type == gpu::kEventClient) {
         // A shared event's port: no connection of this process's, an object every process

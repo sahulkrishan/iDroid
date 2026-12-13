@@ -28,6 +28,7 @@
 #include "../../kernel/shm.h"
 #include "../../kernel/signals.h"
 #include "../../kernel/torch.h"
+#include "../../kernel/wifi.h"
 
 namespace idroid {
 void logf(const char* fmt, ...) {
@@ -51,6 +52,9 @@ int create_host_thread(pthread_t* t, const pthread_attr_t* attr, void* (*fn)(voi
 namespace battery {
 void report(const Report&) {}
 }  // namespace battery
+namespace wifi {
+void report(const Report&) {}
+}  // namespace wifi
 }  // namespace idroid
 
 using namespace idroid;

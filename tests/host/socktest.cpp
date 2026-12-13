@@ -32,6 +32,7 @@
 #include "../../kernel/proc.h"
 #include "../../kernel/trap.h"
 #include "../../kernel/vm.h"
+#include "../../kernel/wifi.h"
 
 static std::string test_root = "/";
 static bool route_up;
@@ -89,6 +90,11 @@ uint64_t absolute_time() { return 1000; }
 namespace identity {
 bool ios() { return false; }
 }  // namespace identity
+namespace wifi {
+int open_kev_socket() { return -1; }
+void current(Report* out) { if (out) *out = {}; }
+void on_fd_closed(int) {}
+}  // namespace wifi
 namespace proc {
 Cred& cred() {
   static Cred c{};

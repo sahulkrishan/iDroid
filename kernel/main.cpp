@@ -14,6 +14,7 @@
 #include <string>
 
 #include "battery.h"
+#include "wifi.h"
 #include "darwin.h"
 #include "fileport.h"
 #include "gpu.h"
@@ -47,7 +48,7 @@ void usage() {
   fprintf(stderr,
           "usage: ikernel --root DIR [--log trap,missing,load,vm,path] [-e KEY=VALUE]... "
           "[--phone-display WxH@SCALE] [--panel-port N] [--panel WxH[@PPI]] [--touch-rotate DEG] [--refresh HZ] [--gpu SOCKET | --gpu-record FILE] [--gpu-not PROGRAM]... "
-          "[--scratch DIR] [--battery-socket PATH] [--torch-socket PATH] "
+          "[--scratch DIR] [--battery-socket PATH] [--wifi-socket PATH] [--torch-socket PATH] "
           "/guest/program [args...]\n");
   exit(2);
 }
@@ -90,6 +91,7 @@ int main(int argc, char** argv) {
   const char* gpu_host = nullptr;
   const char* scratch = nullptr;
   const char* battery_socket = nullptr;
+  const char* wifi_socket = nullptr;
   const char* torch_socket = nullptr;
   int first_pid = -1;
   const char* envs[64];
@@ -134,6 +136,7 @@ int main(int argc, char** argv) {
       }
     }
     else if (!strcmp(argv[i], "--battery-socket") && i + 1 < argc) battery_socket = argv[++i];
+    else if (!strcmp(argv[i], "--wifi-socket") && i + 1 < argc) wifi_socket = argv[++i];
     else if (!strcmp(argv[i], "--touch-rotate") && i + 1 < argc) {
       const int deg = atoi(argv[++i]);
       if (deg == 0 || deg == 90 || deg == 180 || deg == 270) iokit::g_touch_rotate = deg;
@@ -211,6 +214,9 @@ int main(int argc, char** argv) {
   iokit::init();
   if (battery_socket && hostlink::serve_battery(battery_socket) && !battery::wait_for_report())
     logf("ikernel: battery link: no initial reading");
+  wifi::init();
+  if (wifi_socket && hostlink::serve_wifi(wifi_socket) && !wifi::wait_for_report())
+    logf("ikernel: wifi link: no initial reading");
   torch::init();  // before the first fork: shared torch state and requests
   if (torch_socket) hostlink::serve_torch(torch_socket);
   // launchd is pid 1; other first programs (tests) get an ordinary pid, since pid 1
