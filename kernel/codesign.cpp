@@ -18,6 +18,7 @@
 #include "pidfd.h"
 #include "proc.h"
 #include "trap.h"
+#include "vm.h"
 
 namespace idroid::trap {
 namespace {
@@ -120,6 +121,94 @@ std::mutex g_sig_mu;
 Sig g_cache[kCache];
 int g_next;
 int g_count;
+
+void put_be32(uint8_t* p, uint32_t v) {
+  uint32_t b = __builtin_bswap32(v);
+  memcpy(p, &b, 4);
+}
+
+void compute_pseudo_hash(const void* data, size_t len, uint8_t out[20]) {
+  const auto* bytes = static_cast<const uint8_t*>(data);
+  for (int lane = 0; lane < 5; ++lane) {
+    uint32_t h = 2166136261u ^ static_cast<uint32_t>(lane * 0x9e3779b9u);
+    for (size_t i = 0; i < len; ++i) {
+      h ^= static_cast<uint32_t>(bytes[i] + lane);
+      h *= 16777619u;
+    }
+    if (!h) h = 0xa5a55a5au ^ static_cast<uint32_t>(lane + 1);
+    memcpy(out + lane * 4, &h, 4);
+  }
+}
+
+void fallback_ident(const char* guest_path, char* out, size_t cap) {
+  out[0] = 0;
+  char host[path::kMax];
+  if (path::resolve(guest_path, true, host) == 0) {
+    const char* slash = strrchr(host, '/');
+    if (slash) {
+      char plist[path::kMax];
+      size_t dir_len = static_cast<size_t>(slash - host);
+      if (dir_len + 12 < sizeof plist) {
+        memcpy(plist, host, dir_len);
+        memcpy(plist + dir_len, "/Info.plist", 12);
+        int pfd = open(plist, O_RDONLY | O_CLOEXEC);
+        if (pfd >= 0) {
+          char buf[8192];
+          ssize_t n = read(pfd, buf, sizeof buf - 1);
+          close(pfd);
+          if (n > 0) {
+            buf[n] = 0;
+            const char* k = strstr(buf, "<key>CFBundleIdentifier</key>");
+            if (k) {
+              const char* s = strstr(k, "<string>");
+              const char* e = s ? strstr(s + 8, "</string>") : nullptr;
+              if (s && e && e > s + 8) {
+                size_t len = static_cast<size_t>(e - (s + 8));
+                if (len >= cap) len = cap - 1;
+                memcpy(out, s + 8, len);
+                out[len] = 0;
+                return;
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  const char* base = strrchr(guest_path, '/');
+  snprintf(out, cap, "%s", base ? base + 1 : guest_path);
+}
+
+uint8_t* synthesize_superblob(const char* ident, const uint8_t cdhash[20], uint32_t* out_len) {
+  uint32_t idlen = static_cast<uint32_t>(strlen(ident)) + 1;
+  uint32_t cd_len = 44 + idlen + 20;
+  uint32_t total = 20 + cd_len;
+  uint8_t* sb = static_cast<uint8_t*>(calloc(1, total));
+  if (!sb) { *out_len = 0; return nullptr; }
+  put_be32(sb + 0, 0xfade0cc0u);  // CSMAGIC_EMBEDDED_SIGNATURE
+  put_be32(sb + 4, total);
+  put_be32(sb + 8, 1);            // count
+  put_be32(sb + 12, 0);           // CSSLOT_CODEDIRECTORY
+  put_be32(sb + 16, 20);          // offset
+  uint8_t* cd = sb + 20;
+  put_be32(cd + 0, 0xfade0c02u);  // CSMAGIC_CODEDIRECTORY
+  put_be32(cd + 4, cd_len);
+  put_be32(cd + 8, 0x00020100u);  // version
+  put_be32(cd + 12, 0x3u);        // CS_VALID | CS_ADHOC
+  put_be32(cd + 16, 44 + idlen);  // hashOffset
+  put_be32(cd + 20, 44);          // identOffset
+  put_be32(cd + 24, 0);           // nSpecialSlots
+  put_be32(cd + 28, 1);           // nCodeSlots
+  put_be32(cd + 32, 0x4000u);     // codeLimit
+  cd[36] = 20;                    // hashSize
+  cd[37] = 1;                     // hashType (SHA1)
+  cd[38] = 0;                     // platform
+  cd[39] = 14;                    // pageSize (2^14)
+  memcpy(cd + 44, ident, idlen);
+  memcpy(cd + 44 + idlen, cdhash, 20);
+  *out_len = total;
+  return sb;
+}
 
 uint32_t path_hash(const char* s) {
   uint32_t h = 2166136261u;
@@ -278,6 +367,12 @@ const Sig* sig_of(const char* guest_path, const proc::ExecImage* img = nullptr) 
     load(fd, &s);
     close(fd);
   }
+  if (!s.ident[0]) fallback_ident(guest_path, s.ident, sizeof s.ident);
+  if (!s.has_cdhash) {
+    compute_pseudo_hash(guest_path, strlen(guest_path), s.cdhash);
+    s.has_cdhash = true;
+  }
+  if (!s.superblob) s.superblob = synthesize_superblob(s.ident, s.cdhash, &s.superblob_len);
   return &s;
 }
 
@@ -340,8 +435,13 @@ bool entitlement(const char* guest_path, const char* key, char* out, size_t cap)
 }
 
 // csops(pid, ops, useraddr, usersize) / csops_audittoken(..., token)
-Sys csops(Ctx&, const uint64_t* a) {
+Sys csops(Ctx&, const uint64_t* a, bool audittoken) {
   int32_t pid = static_cast<int32_t>(a[0]);
+  if (audittoken && !pid && a[4] && vm::range_in_guest(a[4], 32)) {
+    int32_t tok[8];
+    memcpy(tok, reinterpret_cast<const void*>(a[4]), 32);
+    pid = tok[5];
+  }
   uint32_t ops = static_cast<uint32_t>(a[1]);
   uint64_t uaddr = a[2], usize = a[3];
   char gpath[512];
