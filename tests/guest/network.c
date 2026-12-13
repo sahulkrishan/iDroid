@@ -8,6 +8,8 @@
 #include <mach/mach.h>
 #include <sys/fileport.h>
 #include <net/if.h>
+#include <net/if_dl.h>
+#include <netinet/in.h>
 #include <poll.h>
 #include <sys/ioctl.h>
 #include <sys/sysctl.h>
@@ -161,15 +163,113 @@ static int sockopts_and_close_reuse(void);
 static int listener(void);
 static int through_dup(int edge);
 static int http(int port);
+static int multicast_and_pktinfo(void);
 
 int main(int argc, char** argv) {
   struct sockaddr_in v4 = {.sin_len = sizeof v4, .sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
   struct sockaddr_in6 v6 = {.sin6_len = sizeof v6, .sin6_family = AF_INET6, .sin6_addr = IN6ADDR_LOOPBACK_INIT};
   int bad = datagram((struct sockaddr*)&v4) | datagram((struct sockaddr*)&v6) | sockopts_and_close_reuse() |
-            listener() | through_dup(0) | through_dup(1) | interfaces() | routing_socket() | refused();
+            listener() | through_dup(0) | through_dup(1) | interfaces() | routing_socket() | refused() |
+            multicast_and_pktinfo();
   if (argc == 2) bad |= http(atoi(argv[1]));
   puts(bad ? "FAILED" : "done");
   return bad;
+}
+
+static int multicast_and_pktinfo(void) {
+  int fd = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+  if (fd < 0) return 1;
+
+  int on = 1;
+  if (setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &on, sizeof on) != 0) { close(fd); return 1; }
+  if (setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &on, sizeof on) != 0) { close(fd); return 1; }
+  unsigned char ttl = 4, loop = 1;
+  if (setsockopt(fd, IPPROTO_IP, IP_MULTICAST_TTL, &ttl, sizeof ttl) != 0) { close(fd); return 1; }
+  if (setsockopt(fd, IPPROTO_IP, IP_MULTICAST_LOOP, &loop, sizeof loop) != 0) { close(fd); return 1; }
+
+  struct ip_mreq mreq = {};
+  mreq.imr_multiaddr.s_addr = inet_addr("239.255.255.250");
+  mreq.imr_interface.s_addr = htonl(INADDR_ANY);
+  // IP_ADD_MEMBERSHIP requires a non-loopback or multicast-capable host route; accept EADDRNOTAVAIL/ENODEV in sandboxed CI.
+  if (setsockopt(fd, IPPROTO_IP, IP_ADD_MEMBERSHIP, &mreq, sizeof mreq) != 0 &&
+      errno != EADDRNOTAVAIL && errno != ENODEV && errno != ENETUNREACH) {
+    perror("IP_ADD_MEMBERSHIP");
+    close(fd);
+    return 1;
+  }
+  close(fd);
+
+  // Verify IP_PKTINFO / IP_RECVIF / IP_RECVTTL round-trip via sendmsg/recvmsg on loopback.
+  int rx = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+  if (rx < 0) return 1;
+  if (setsockopt(rx, IPPROTO_IP, IP_PKTINFO, &on, sizeof on) != 0 ||
+      setsockopt(rx, IPPROTO_IP, IP_RECVIF, &on, sizeof on) != 0 ||
+      setsockopt(rx, IPPROTO_IP, IP_RECVTTL, &on, sizeof on) != 0) {
+    perror("setsockopt pktinfo/recvif/recvttl");
+    close(rx);
+    return 1;
+  }
+  struct sockaddr_in lo = {.sin_len = sizeof lo, .sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+  socklen_t lolen = sizeof lo;
+  if (bind(rx, (struct sockaddr*)&lo, sizeof lo) != 0 ||
+      getsockname(rx, (struct sockaddr*)&lo, &lolen) != 0) {
+    perror("bind/getsockname loopback");
+    close(rx);
+    return 1;
+  }
+
+  int tx = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+  if (tx < 0) { close(rx); return 1; }
+  char payload[4] = {'m', 'd', 'n', 's'};
+  struct iovec siov = {payload, sizeof payload};
+  char scbuf[CMSG_SPACE(sizeof(struct in_pktinfo))] = {};
+  struct msghdr smsg = {.msg_name = &lo, .msg_namelen = sizeof lo, .msg_iov = &siov, .msg_iovlen = 1,
+                        .msg_control = scbuf, .msg_controllen = sizeof scbuf};
+  struct cmsghdr* sc = CMSG_FIRSTHDR(&smsg);
+  sc->cmsg_level = IPPROTO_IP;
+  sc->cmsg_type = IP_PKTINFO;
+  sc->cmsg_len = CMSG_LEN(sizeof(struct in_pktinfo));
+  struct in_pktinfo spi = {.ipi_ifindex = 1, .ipi_spec_dst = {.s_addr = htonl(INADDR_LOOPBACK)}};
+  memcpy(CMSG_DATA(sc), &spi, sizeof spi);
+  if (sendmsg(tx, &smsg, 0) != sizeof payload) {
+    perror("sendmsg IP_PKTINFO");
+    close(tx);
+    close(rx);
+    return 1;
+  }
+
+  char rbuf[16] = {};
+  char rcbuf[256] = {};
+  struct iovec riov = {rbuf, sizeof rbuf};
+  struct msghdr rmsg = {.msg_iov = &riov, .msg_iovlen = 1, .msg_control = rcbuf, .msg_controllen = sizeof rcbuf};
+  ssize_t rn = recvmsg(rx, &rmsg, 0);
+  close(tx);
+  close(rx);
+  if (rn != sizeof payload || memcmp(rbuf, payload, sizeof payload) != 0) {
+    puts("recvmsg payload mismatch");
+    return 1;
+  }
+  int saw_pktinfo = 0, saw_recvif = 0, saw_ttl = 0;
+  for (struct cmsghdr* c = CMSG_FIRSTHDR(&rmsg); c; c = CMSG_NXTHDR(&rmsg, c)) {
+    if (c->cmsg_level != IPPROTO_IP) continue;
+    if (c->cmsg_type == IP_PKTINFO && c->cmsg_len >= CMSG_LEN(sizeof(struct in_pktinfo))) {
+      struct in_pktinfo rpi;
+      memcpy(&rpi, CMSG_DATA(c), sizeof rpi);
+      if (rpi.ipi_ifindex == 1) saw_pktinfo = 1;
+    } else if (c->cmsg_type == IP_RECVIF && c->cmsg_len >= CMSG_LEN(sizeof(struct sockaddr_dl))) {
+      const struct sockaddr_dl* sdl = (const struct sockaddr_dl*)CMSG_DATA(c);
+      if (sdl->sdl_family == AF_LINK && sdl->sdl_index == 1) saw_recvif = 1;
+    } else if (c->cmsg_type == IP_RECVTTL && c->cmsg_len >= CMSG_LEN(1)) {
+      unsigned char rttl = *(const unsigned char*)CMSG_DATA(c);
+      if (rttl > 0) saw_ttl = 1;
+    }
+  }
+  if (!saw_pktinfo || !saw_recvif || !saw_ttl) {
+    printf("missing rx cmsgs pktinfo=%d recvif=%d ttl=%d\n", saw_pktinfo, saw_recvif, saw_ttl);
+    return 1;
+  }
+  printf("multicast and pktinfo: ok\n");
+  return 0;
 }
 
 static int sockopts_and_close_reuse(void) {

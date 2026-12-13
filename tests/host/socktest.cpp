@@ -95,6 +95,11 @@ Cred& cred() {
   return c;
 }
 int32_t self_pid() { return 10; }
+int32_t guest_pid_of(int32_t) { return -1; }
+bool cred_of_pid(int32_t, Cred* out) {
+  if (out) *out = cred();
+  return true;
+}
 uint64_t start_abstime_of(int32_t) { return 500; }
 int snapshot_net(NetSnapshot* out, int max_out) {
   if (!out || max_out < 1) return 0;
@@ -383,6 +388,121 @@ int main() {
     ssize_t s4 = send(ctl, "x", 1, MSG_DONTWAIT | MSG_NOSIGNAL);
     check("Exec closes ntstat peer", s4 < 0 && errno == ECONNREFUSED);
     close(ctl);
+  }
+
+  // TCP listening sockets stay confined to loopback regardless of executable path casing.
+  auto probe_bind_dev = [](const char* exe, char* out_dev, size_t cap) -> bool {
+    snprintf(g_exe_path, sizeof g_exe_path, "%s", exe);
+    int fd = static_cast<int>(call(B_socket, {2, SOCK_STREAM, 0}).v0);
+    if (fd < 0) return false;
+    darwin_in(kAddr, 0, htonl(INADDR_LOOPBACK));
+    if (call(B_bind, {static_cast<uint64_t>(fd), G(kAddr), 16}).err != 0) {
+      close(fd);
+      return false;
+    }
+    *P<uint32_t>(kLen) = 16;
+    if (call(B_getsockname, {static_cast<uint64_t>(fd), G(kAddr), G(kLen)}).err != 0) {
+      close(fd);
+      return false;
+    }
+    uint16_t p = 0;
+    memcpy(&p, gmem + kAddr + 2, sizeof p);
+    if (call(B_listen, {static_cast<uint64_t>(fd), 4}).err != 0) {
+      close(fd);
+      return false;
+    }
+    socklen_t dlen = static_cast<socklen_t>(cap);
+    if (getsockopt(fd, SOL_SOCKET, SO_BINDTODEVICE, out_dev, &dlen) != 0) out_dev[0] = 0;
+    int c = static_cast<int>(call(B_socket, {2, SOCK_STREAM, 0}).v0);
+    darwin_in(kAddr, p, htonl(INADDR_LOOPBACK));
+    bool ok = c >= 0 && call(B_connect, {static_cast<uint64_t>(c), G(kAddr), 16}).err == 0;
+    *P<uint32_t>(kLen) = 16;
+    trap::Sys ar = ok ? call(B_accept, {static_cast<uint64_t>(fd), G(kPeer), G(kLen)}) : trap::Sys::fail(-1);
+    ok = ok && ar.err == 0;
+    if (ar.err == 0) close(static_cast<int>(ar.v0));
+    if (c >= 0) close(c);
+    close(fd);
+    return ok;
+  };
+  char sys_dev[16] = {}, cap_dev[16] = {}, lower_dev[16] = {};
+  check("system listener bind/accept", probe_bind_dev("/usr/libexec/lockdownd", sys_dev, sizeof sys_dev));
+  check("app listener (Containers) loopback isolation matches system",
+        probe_bind_dev("/private/var/Containers/Bundle/Application/TEST/App.app/App", cap_dev, sizeof cap_dev) &&
+            strcmp(sys_dev, cap_dev) == 0);
+  check("app listener (lowercase) loopback isolation matches system",
+        probe_bind_dev("/var/containers/Bundle/Application/TEST/App.app/App", lower_dev, sizeof lower_dev) &&
+            strcmp(sys_dev, lower_dev) == 0);
+
+  // connectx sends non-empty iov data and reports the exact byte count.
+  {
+    int udp_srv = socket(AF_INET, SOCK_DGRAM, 0);
+    sockaddr_in saddr{};
+    saddr.sin_family = AF_INET;
+    saddr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    socklen_t slen = sizeof saddr;
+    bool srv_ok = udp_srv >= 0 && bind(udp_srv, reinterpret_cast<sockaddr*>(&saddr), sizeof saddr) == 0 &&
+                  getsockname(udp_srv, reinterpret_cast<sockaddr*>(&saddr), &slen) == 0;
+    check("udp server for connectx", srv_ok);
+    if (srv_ok) {
+      int ucli = static_cast<int>(call(B_socket, {2, SOCK_DGRAM, 0}).v0);
+      darwin_in(kAddr, saddr.sin_port, htonl(INADDR_LOOPBACK));
+      struct Endpoints {
+        uint32_t srcif;
+        uint64_t src;
+        uint32_t src_len;
+        uint64_t dst;
+        uint32_t dst_len;
+      };
+      *P<Endpoints>(kPeer) = {0, 0, 0, G(kAddr), 16};
+      memcpy(gmem + kData, "hello", 5);
+      *P<iovec>(kData + 64) = {gmem + kData, 5};
+      *P<size_t>(kLen) = 0;
+      trap::Sys cr = call(B_connectx, {static_cast<uint64_t>(ucli), G(kPeer), 0, 0,
+                                       G(kData + 64), 1, G(kLen), 0});
+      bool ok = cr.err == 0 && *P<size_t>(kLen) == 5;
+      char rx[16] = {};
+      ssize_t rn = -1;
+      if (ok) {
+        pollfd pfd{udp_srv, POLLIN, 0};
+        if (poll(&pfd, 1, 1000) == 1) rn = recv(udp_srv, rx, sizeof rx, 0);
+      }
+      check("connectx delivers non-empty iov payload",
+            ok && rn == 5 && memcmp(rx, "hello", 5) == 0);
+      if (ucli >= 0) close(ucli);
+    }
+    if (udp_srv >= 0) close(udp_srv);
+  }
+
+  // Conflicting UDP port 5353 bind fails with EADDRINUSE instead of falling back to port 0.
+  {
+    int holder = socket(AF_INET, SOCK_DGRAM, 0);
+    sockaddr_in haddr{};
+    haddr.sin_family = AF_INET;
+    haddr.sin_port = htons(5353);
+    haddr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    errno = 0;
+    bool exclusive = holder >= 0 && bind(holder, reinterpret_cast<sockaddr*>(&haddr), sizeof haddr) == 0;
+    bool external = !exclusive && holder >= 0 && errno == EADDRINUSE;
+    if (exclusive || external) {
+      int guest_mdns = static_cast<int>(call(B_socket, {2, SOCK_DGRAM, 0}).v0);
+      darwin_in(kAddr, htons(5353), htonl(INADDR_LOOPBACK));
+      trap::Sys br = call(B_bind, {static_cast<uint64_t>(guest_mdns), G(kAddr), 16});
+      if (exclusive) {
+        check("conflicting port 5353 bind returns EADDRINUSE", br.err == darwin::err(EADDRINUSE));
+      } else {
+        bool shared_on_5353 = false;
+        if (br.err == 0) {
+          sockaddr_in bound{};
+          socklen_t blen = sizeof bound;
+          shared_on_5353 = getsockname(guest_mdns, reinterpret_cast<sockaddr*>(&bound), &blen) == 0 &&
+                           bound.sin_port == htons(5353);
+        }
+        check("external port 5353 keeps port 5353 or returns EADDRINUSE",
+              br.err == darwin::err(EADDRINUSE) || shared_on_5353);
+      }
+      if (guest_mdns >= 0) close(guest_mdns);
+    }
+    if (holder >= 0) close(holder);
   }
 
   if (failures) {
