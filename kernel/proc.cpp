@@ -101,6 +101,8 @@ struct Proc {
   uint64_t start_abstime;         // mach_absolute_time when this process started
   uint64_t tcp_rx_bytes, tcp_tx_bytes, tcp_rx_packets, tcp_tx_packets;
   uint64_t udp_rx_bytes, udp_tx_bytes, udp_rx_packets, udp_tx_packets;
+  uint64_t dyld_info_addr;        // TASK_DYLD_INFO: address of dyld_all_image_infos
+  uint64_t dyld_info_size;        // TASK_DYLD_INFO: size of dyld_all_image_infos
 };
 
 struct Table {
@@ -402,6 +404,15 @@ void exec_image(const char* path_in, const char* const* argv_in, const char* con
   uint64_t sp = loader::build_stack(exe, path_buf, argc, argv, envp, &lo, &hi, th->thread_port);
   loader::Image dyld;
   if (int e = loader::map_dylinker("/usr/lib/dyld", &dyld)) fatal("cannot load dyld: errno %d", e);
+  uint64_t info_addr = 0, info_size = 0, cache_dyld_mh = 0;
+  if (!loader::in_cache_dyld_info(&info_addr, &info_size, &cache_dyld_mh)) {
+    loader::make_fallback_dyld_info(cache_dyld_mh ? cache_dyld_mh : dyld.mh, &info_addr, &info_size);
+  }
+  {
+    shm::Hold h(g->lock);
+    self().dyld_info_addr = info_addr;
+    self().dyld_info_size = info_size;
+  }
 
   // posix_spawn with START_SUSPENDED: hold until task_resume/pid_resume.
   while (true) {
@@ -1005,6 +1016,8 @@ trap::Sys fork() {
     p.start_abstime = commpage::absolute_time();
     p.sandboxed = self().sandboxed;
     memcpy(p.container, self().container, sizeof p.container);
+    p.dyld_info_addr = self().dyld_info_addr;
+    p.dyld_info_size = self().dyld_info_size;
     p.task = slot;
     snprintf(p.path, sizeof p.path, "%s", self().path);
     p.image = self().image;  // the same image, and the descriptor on it is inherited
@@ -1565,6 +1578,23 @@ bool info_of_pid(int32_t pid, Info* out) {
   out->cred = p->cred;
   out->exited = p->exited;
   return true;
+}
+
+bool dyld_info_of_pid(int32_t pid, uint64_t* addr, uint64_t* size) {
+  shm::Hold h(g->lock);
+  Proc* p = by_pid(pid);
+  if (!p) return false;
+  *addr = p->dyld_info_addr;
+  *size = p->dyld_info_size;
+  return true;
+}
+
+void set_dyld_info(int32_t pid, uint64_t addr, uint64_t size) {
+  shm::Hold h(g->lock);
+  Proc* p = by_pid(pid);
+  if (!p) return;
+  p->dyld_info_addr = addr;
+  p->dyld_info_size = size;
 }
 
 trap::Sys getppid() { return trap::Sys::ok(static_cast<uint64_t>(self().ppid)); }

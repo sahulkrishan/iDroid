@@ -9,7 +9,7 @@
 # device and no adb.
 #   scripts/test-guest.sh [test...]
 cd "$(dirname "$0")/.."
-TESTS="${*:-foundation installtxn spawn fork xpcreply xpcburst manyports portsets surfacetiles bigdir volattr pwritev setattrlist clone mementry mainpanel panelpower workloops workloop_sync bootfixes fileport killed mincore persona settid isa portchurn devid workgroup remapshare vmcopy sendonce machnotify rwlock condtarget semshare surfaceport network kqclear hidmotion timebase itimer torch quickactions csreplace}"
+TESTS="${*:-foundation installtxn spawn fork xpcreply xpcburst manyports portsets surfacetiles bigdir volattr pwritev setattrlist clone mementry mainpanel panelpower workloops workloop_sync bootfixes fileport killed mincore persona settid isa portchurn devid workgroup remapshare vmcopy sendonce machnotify rwlock condtarget semshare surfaceport network kqclear hidmotion timebase itimer torch quickactions csreplace dyldinfo}"
 # Android SELinux can deny the shell user pathname Unix sockets. The app and
 # local targets run this by default. A shell with permission can request it explicitly.
 if [ -z "$*" ] && [ "${IDROID_TARGET:-shell}" != shell ]; then TESTS="$TESTS loopdgram"; fi

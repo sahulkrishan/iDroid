@@ -306,8 +306,15 @@ uint32_t task_info(int task, int32_t flavor, int32_t* out, uint32_t cap) {
       memcpy(out, v, 32);
       return 8;
     }
-    case 17:  // TASK_DYLD_INFO: all_image_info_addr, size, format (none registered)
+    case 17: {  // TASK_DYLD_INFO: all_image_info_addr, size, format
+      int32_t pid = ipc::pid_of_task(task);
+      uint64_t addr = 0, size = 0;
+      if (pid < 0 || !proc::dyld_info_of_pid(pid, &addr, &size)) return 0;
+      uint64_t v[2] = {addr, size};
+      memcpy(out, v, 16);
+      out[4] = 1;  // TASK_DYLD_ALL_IMAGE_INFO_64
       return cap < 5 ? cap : 5;
+    }
     case 25:  // TASK_WAIT_STATE_INFO (osfmk/mach/task_info.h: 2 u64 + 4 u32 = 8 words)
       return cap < 8 ? 0 : 8;
     case 20: {  // MACH_TASK_BASIC_INFO
@@ -522,6 +529,18 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
       memcpy(payload, &got, 4);
       memcpy(payload + 4, buf, got * 4);
       n = r.simple(KERN_SUCCESS, payload, 4 + got * 4);
+      return 0;
+    }
+    case gen::MIG_task_set_info: {
+      int32_t flavor = arg<int32_t>(rq, 0);
+      uint32_t cnt = arg<uint32_t>(rq, 4);
+      if (flavor == 17 /* TASK_DYLD_INFO */ && cnt >= 4 && cnt <= 1024 && rq.data_size >= 8 + cnt * 4) {
+        int32_t pid = ipc::pid_of_task(static_cast<int>(rq.kobj_data));
+        uint64_t addr = arg<uint64_t>(rq, 8);
+        uint64_t size = arg<uint64_t>(rq, 16);
+        if (pid >= 0 && vm::in_guest(addr)) proc::set_dyld_info(pid, addr, size);
+      }
+      n = r.simple(KERN_SUCCESS);
       return 0;
     }
     case gen::MIG_mach_voucher_attr_command: {

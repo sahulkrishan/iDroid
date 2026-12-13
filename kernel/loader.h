@@ -40,10 +40,16 @@ struct Image {
   uint64_t mh = 0;  // address of the image's mach_header_64
   uint64_t entry = 0;  // LC_UNIXTHREAD pc (dyld), slid
   uint64_t dev = 0, ino = 0;
+  uint64_t all_image_info_addr = 0;
+  uint64_t all_image_info_size = 0;
   uint32_t platform = 2;  // LC_BUILD_VERSION platform (default PLATFORM_IOS)
 };
 // Maps /usr/lib/dyld (MH_DYLINKER) at a slide. Returns 0 or a Darwin errno.
 int map_dylinker(const char* guest_path, Image* out);
+// Allocates and populates a minimal guest dyld_all_image_infos page pointing to dyld_mh.
+bool make_fallback_dyld_info(uint64_t dyld_mh, uint64_t* out_addr, uint64_t* out_size);
+// Finds __all_image_info inside the shared-cache copy of dyld (survives restartWithDyldInCache).
+bool in_cache_dyld_info(uint64_t* out_addr, uint64_t* out_size, uint64_t* out_mh);
 // Rewrites `mrs xN, tpidrro_el0` to `mov xN, x18` in a writable code range.
 void rewrite_tpidrro(uint64_t addr, uint64_t len);
 // Maps a thin or fat arm64/arm64e MH_EXECUTE. Returns 0 or a Darwin errno.

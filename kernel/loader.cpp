@@ -771,7 +771,7 @@ static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
   uint8_t* cmds = command_bytes.data();
   if (pread(fd, cmds, sizeofcmds, static_cast<off_t>(base) + macho::kHeaderSize) !=
       static_cast<ssize_t>(sizeofcmds)) { close(fd); return 8; }
-  uint64_t mh = 0, entry = 0;
+  uint64_t mh = 0, entry = 0, all_info_addr = 0, all_info_size = 0;
   uint32_t platform = 2;
   const long host_page = sysconf(_SC_PAGESIZE);
   // dyld is linked at 0: slide it to a free range above the executable, as XNU does.
@@ -865,6 +865,19 @@ static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
         ILOG(kLoad, "exe %s %#llx+%#llx prot %u", name, (unsigned long long)vmaddr,
              (unsigned long long)vmsize, initprot);
       }
+      if (filetype == 7 && !all_info_addr) {
+        uint32_t nsects = rd<uint32_t>(c + 64);
+        if (size >= 72 + static_cast<uint64_t>(nsects) * 80) {
+          for (uint32_t s = 0; s < nsects; ++s) {
+            const uint8_t* sec = c + 72 + s * 80;
+            if (strncmp(reinterpret_cast<const char*>(sec), "__all_image_info", 16) == 0) {
+              all_info_addr = rd<uint64_t>(sec + 32) + slide;
+              all_info_size = rd<uint64_t>(sec + 40);
+              break;
+            }
+          }
+        }
+      }
     }
     off += size;
   }
@@ -872,6 +885,8 @@ static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
   if (!mh) return 8;
   out->mh = mh;
   out->entry = entry;
+  out->all_image_info_addr = all_info_addr;
+  out->all_image_info_size = all_info_size;
   out->platform = platform;
   if (filetype == 2 && platform) g_platform = platform;
   const uint32_t dev = static_cast<uint32_t>(trap::volume_dev(host));
@@ -883,6 +898,79 @@ static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
 
 int map_executable(const char* guest_path, Image* out) { return map_macho(guest_path, 2, out); }
 int map_dylinker(const char* guest_path, Image* out) { return map_macho(guest_path, 7, out); }
+
+bool make_fallback_dyld_info(uint64_t dyld_mh, uint64_t* out_addr, uint64_t* out_size) {
+  uint64_t page = vm::allocate(vm::kPage, vm::kHeapRangeLo);
+  if (!page) return false;
+  if (mmap(reinterpret_cast<void*>(page), vm::kPage, PROT_READ | PROT_WRITE,
+           MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == MAP_FAILED) {
+    vm::release(page, vm::kPage);
+    return false;
+  }
+  // Minimal dyld_all_image_infos (arm64): version at 0, dyldImageLoadAddress at 32,
+  // dyldAllImageInfosAddress at 104, dyldPath at 192.
+  static constexpr size_t kStructSize = 328;
+  uint8_t* p = reinterpret_cast<uint8_t*>(page);
+  memset(p, 0, vm::kPage);
+  uint32_t version = 17;
+  memcpy(p + 0, &version, 4);
+  p[24] = 0;  // processDetachedFromSharedRegion
+  p[25] = 1;  // libSystemInitialized
+  memcpy(p + 32, &dyld_mh, 8);
+  memcpy(p + 104, &page, 8);
+  static constexpr char kDyldPath[] = "/usr/lib/dyld";
+  uint64_t path_addr = page + 512;
+  memcpy(p + 512, kDyldPath, sizeof(kDyldPath));
+  memcpy(p + 192, &path_addr, 8);
+  *out_addr = page;
+  *out_size = kStructSize;
+  return true;
+}
+
+bool in_cache_dyld_info(uint64_t* out_addr, uint64_t* out_size, uint64_t* out_mh) {
+  *out_addr = 0;
+  *out_size = 0;
+  *out_mh = g_cache.dyld_mh;
+  if (!g_cache.dyld_mh || !vm::range_in_guest(g_cache.dyld_mh, 32)) return false;
+  const auto* hdr = reinterpret_cast<const uint8_t*>(g_cache.dyld_mh);
+  if (rd<uint32_t>(hdr) != 0xFEEDFACF) return false;
+  uint32_t ncmds = rd<uint32_t>(hdr + 16), sizeofcmds = rd<uint32_t>(hdr + 20);
+  if (sizeofcmds > 0x20000 || !vm::range_in_guest(g_cache.dyld_mh + 32, sizeofcmds)) return false;
+  const uint8_t* cmds = hdr + 32;
+  uint64_t text_vmaddr = 0;
+  for (uint32_t i = 0, off = 0; i < ncmds && off + 8 <= sizeofcmds; ++i) {
+    uint32_t cmd = rd<uint32_t>(cmds + off), size = rd<uint32_t>(cmds + off + 4);
+    if (size < 8 || off + size > sizeofcmds) break;
+    if (cmd == 0x19 && size >= 72) {
+      if (strncmp(reinterpret_cast<const char*>(cmds + off + 8), "__TEXT", 16) == 0) {
+        text_vmaddr = rd<uint64_t>(cmds + off + 24);
+        break;
+      }
+    }
+    off += size;
+  }
+  uint64_t slide = text_vmaddr ? (g_cache.dyld_mh - text_vmaddr) : 0;
+  for (uint32_t i = 0, off = 0; i < ncmds && off + 8 <= sizeofcmds; ++i) {
+    uint32_t cmd = rd<uint32_t>(cmds + off), size = rd<uint32_t>(cmds + off + 4);
+    if (size < 8 || off + size > sizeofcmds) break;
+    if (cmd == 0x19 && size >= 72) {
+      const uint8_t* c = cmds + off;
+      uint32_t nsects = rd<uint32_t>(c + 64);
+      if (size >= 72 + static_cast<uint64_t>(nsects) * 80) {
+        for (uint32_t s = 0; s < nsects; ++s) {
+          const uint8_t* sec = c + 72 + s * 80;
+          if (strncmp(reinterpret_cast<const char*>(sec), "__all_image_info", 16) == 0) {
+            *out_addr = rd<uint64_t>(sec + 32) + slide;
+            *out_size = rd<uint64_t>(sec + 40);
+            return true;
+          }
+        }
+      }
+    }
+    off += size;
+  }
+  return false;
+}
 
 uint64_t build_stack(const Image& exe, const char* guest_path, int argc, const char* const* argv,
                      const char* const* envp, uint64_t* stack_lo, uint64_t* stack_hi, uint32_t main_thread_port) {
