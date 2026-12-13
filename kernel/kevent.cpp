@@ -390,7 +390,8 @@ uint32_t epoll_events(const Knote& k) {
   if (k.kev.filter == EVFILT_WRITE) return EPOLLOUT;
   if (k.kev.filter == EVFILT_SOCK) {
     if (!k.sock_connected) return EPOLLOUT;
-    return (k.kev.fflags & 0x1000) ? EPOLLRDHUP : 0;
+    // Watch EPOLLERR | EPOLLHUP instead of EPOLLRDHUP so peer half-close lets buffered HTTP/TLS response bytes drain through EVFILT_READ before NOTE_DISCONNECTED fires.
+    return (k.kev.fflags & 0x1000) ? (EPOLLERR | EPOLLHUP) : 0;
   }
   return 0;
 }
