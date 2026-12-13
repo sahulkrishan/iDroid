@@ -15,7 +15,7 @@ import (
 // Bump whenever launchdDisabledLabels, launchdDisabledAppExtensions, or
 // launchdCoreKeepLabels changes so existing roots automatically re-prune from
 // launchd.plist.orig on the next `fwprep data`.
-const launchdPruneVersion = "p1-2-v16\n"
+const launchdPruneVersion = "p1-2-v17\n"
 
 // Daemons disabled in /private/var/db/com.apple.xpc.launchd/disabled.plist and removed
 // from /System/Library/xpc/launchd.plist. Covers hardware drivers absent on Android,
@@ -210,7 +210,6 @@ var launchdDisabledLabels = []string{
 	"com.apple.coreservices.useractivityd",
 	"com.apple.carkitd",
 	"com.apple.deviceaccessd",
-	"com.apple.bluetoothuserd",
 	"com.apple.wifip2pd",
 	"com.apple.MobileInternetSharing",
 	"com.apple.analyticsd",
@@ -302,7 +301,10 @@ var launchdDisabledLabels = []string{
 //	com.apple.mobileassetd: duetexpertd has it make the data vault of its
 //	DuetExpertCenterAsset first (MAEnsureDataVault), and aborts when that fails: without
 //	mobileassetd duetexpertd ends on a breakpoint each time it starts.
+//	com.apple.bluetoothuserd: serves CoreBluetooth TCC and authorization handshakes on demand.
+//	Without it, apps waiting on Bluetooth permission onboarding cannot advance past the dialog.
 var launchdReenabledLabels = []string{
+	"com.apple.bluetoothuserd",
 	"com.apple.videocodecd",
 	"com.apple.nanoregistryd",
 	"com.apple.nanoregistrylaunchd",
