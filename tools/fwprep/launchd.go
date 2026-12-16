@@ -311,7 +311,10 @@ var accountServiceLabels = []string{
 //	com.apple.biomed, com.apple.spotlight.IndexAgent: assetsd reconnects to both services
 //	in a tight loop when they are disabled, keeping assetsd and launchd spinning on CPU.
 //	Both start on demand only.
+//	com.apple.bluetoothuserd: serves CoreBluetooth TCC and authorization handshakes on demand.
+//	Without it, apps waiting on Bluetooth permission onboarding cannot advance past the dialog.
 var launchdReenabledLabels = append([]string{
+	"com.apple.bluetoothuserd",
 	"com.apple.biomed",
 	"com.apple.spotlight.IndexAgent",
 	"com.apple.homed",
