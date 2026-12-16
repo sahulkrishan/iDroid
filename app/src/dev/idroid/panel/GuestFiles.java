@@ -50,6 +50,7 @@ final class GuestFiles {
         copyCached(c, "assets/audio/iDroidAudio.driver/", new File(root, "Library/Audio/Plug-Ins/HAL/iDroidAudio.driver"));
         copyCached(c, "assets/daemons/", new File(root, "usr/libexec"));
         daemonJobs(c, root);
+        new File(root, "private/var/mobile/Library/TCC").mkdirs();
         shallowFramebuffer(root);
         timeZone(root, device);
         registry(c, root);
