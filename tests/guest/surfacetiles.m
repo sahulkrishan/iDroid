@@ -44,6 +44,29 @@ int main(void) {
       CFRelease(surface);
       if (!correct) { printf("unexpected pixel layout %08x\n", format.unsignedIntValue); return 1; }
     }
+    NSDictionary *fdesc = @{(id)kIOSurfaceWidth: @(1170.0), (id)kIOSurfaceHeight: @(2532.0),
+                            (id)kIOSurfaceBytesPerElement: @4,
+                            (id)kIOSurfacePixelFormat: @(kCVPixelFormatType_32BGRA)};
+    surface = IOSurfaceCreate((__bridge CFDictionaryRef)fdesc);
+    if (!surface) { puts("float double IOSurfaceCreate failed"); return 1; }
+    if (IOSurfaceGetWidth(surface) != 1170 || IOSurfaceGetHeight(surface) != 2532) {
+      printf("unexpected float dimensions %zux%zu\n",
+             IOSurfaceGetWidth(surface), IOSurfaceGetHeight(surface));
+      return 1;
+    }
+    CFRelease(surface);
+
+    NSDictionary *f32desc = @{(id)kIOSurfaceWidth: @(64.0f), (id)kIOSurfaceHeight: @(32.0f),
+                              (id)kIOSurfaceBytesPerElement: @4,
+                              (id)kIOSurfacePixelFormat: @(kCVPixelFormatType_32BGRA)};
+    surface = IOSurfaceCreate((__bridge CFDictionaryRef)f32desc);
+    if (!surface) { puts("float32 IOSurfaceCreate failed"); return 1; }
+    if (IOSurfaceGetWidth(surface) != 64 || IOSurfaceGetHeight(surface) != 32) {
+      printf("unexpected float32 dimensions %zux%zu\n",
+             IOSurfaceGetWidth(surface), IOSurfaceGetHeight(surface));
+      return 1;
+    }
+    CFRelease(surface);
     puts("done");
     return 0;
   }

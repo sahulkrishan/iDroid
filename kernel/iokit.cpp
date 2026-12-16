@@ -128,6 +128,11 @@ struct Value {
       return d;
     }
     if (bits == 31) {
+      if (num > 0xFFFFFFFFull) {
+        double d;
+        memcpy(&d, &num, 8);
+        return d;
+      }
       float f;
       memcpy(&f, &num, 4);
       return f;
@@ -387,7 +392,7 @@ class XmlParser {
 
  private:
   void skip() { while (p_ < s_.size() && (s_[p_] == ' ' || s_[p_] == '\n' || s_[p_] == '\t' || s_[p_] == '\r')) ++p_; }
-  bool tag(std::string* name, bool* close, bool* empty) {
+  bool tag(std::string* name, bool* close, bool* empty, std::string* attrs = nullptr) {
     skip();
     if (p_ >= s_.size() || s_[p_] != '<') return false;
     size_t e = s_.find('>', p_);
@@ -400,6 +405,7 @@ class XmlParser {
     if (*empty) t.pop_back();
     size_t sp = t.find_first_of(" \t");
     *name = sp == std::string::npos ? t : t.substr(0, sp);
+    if (attrs) *attrs = sp == std::string::npos ? "" : t.substr(sp + 1);
     return true;
   }
   std::string text() {
@@ -418,9 +424,9 @@ class XmlParser {
     return r;
   }
   bool value(Value* v) {
-    std::string name;
+    std::string name, attrs;
     bool close, empty;
-    if (!tag(&name, &close, &empty) || close) return false;
+    if (!tag(&name, &close, &empty, &attrs) || close) return false;
     if (name == "true" || name == "false") { v->t = Value::kBool; v->b = name == "true"; return true; }
     if (name == "dict" || name == "array" || name == "set") {
       v->t = name == "dict" ? Value::kDict : name == "array" ? Value::kArray : Value::kSet;
@@ -449,7 +455,25 @@ class XmlParser {
     std::string t = empty ? std::string() : text();
     if (!empty) { std::string n2; bool c2, e2; tag(&n2, &c2, &e2); }
     if (name == "string") { v->t = Value::kString; v->s = t; return true; }
-    if (name == "integer") { v->t = Value::kNumber; v->num = strtoull(t.c_str(), nullptr, 0); return true; }
+    if (name == "integer") {
+      v->t = Value::kNumber;
+      v->num = strtoull(t.c_str(), nullptr, 0);
+      size_t sz_pos = attrs.find("size=");
+      if (sz_pos != std::string::npos) {
+        const char* p = attrs.c_str() + sz_pos + 5;
+        if (*p == '"' || *p == '\'') ++p;
+        uint32_t b = static_cast<uint32_t>(strtoul(p, nullptr, 10));
+        if (b) v->bits = b;
+      }
+      return true;
+    }
+    if (name == "real") {
+      v->t = Value::kNumber;
+      double d = strtod(t.c_str(), nullptr);
+      memcpy(&v->num, &d, 8);
+      v->bits = 63;
+      return true;
+    }
     if (name == "data") {
       v->t = Value::kData;
       uint32_t acc = 0;
