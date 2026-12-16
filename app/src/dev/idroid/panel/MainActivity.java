@@ -34,6 +34,7 @@ public final class MainActivity extends Activity {
     private CameraLink camera;
     private HapticLink haptics;         // iOS's haptics, for this device's motor
     private VolumeLink volume;          // iOS's volume, for the phone's media volume
+    private android.net.wifi.WifiManager.MulticastLock multicastLock;
     private android.media.AudioManager audio;
     private int maxVolume;
     private float guestVolume = -1;  // iOS's, the last said
@@ -791,6 +792,7 @@ public final class MainActivity extends Activity {
         startLink.ringer(audio.getRingerMode() == android.media.AudioManager.RINGER_MODE_NORMAL);
         final AudioLink startSound = new AudioLink();
         sound = startSound;
+        acquireMulticastLock(app);
         syncMacDisplay();
         new Thread(() -> {  // (it looks for a running system at its panel socket first)
             boolean first = Setup.firstBoot(app);  // before the boot: it makes what tells
@@ -1055,6 +1057,7 @@ public final class MainActivity extends Activity {
         link.stop();
         if (homeReady != null) homeReady.stop();
         if (macExternal != null) macExternal.stop();
+        releaseMulticastLock();
         link = new PanelLink(panel, this);
         volUpHeld = volDownHeld = chord = iosVolUp = iosVolDown = false;  // the new link's server has none down
         panel.setLink(link);
@@ -1069,5 +1072,29 @@ public final class MainActivity extends Activity {
         if (camera != null) { camera.close(); camera = null; }
         if (mac && isFinishing()) MacExternalDisplay.setLaunchDisplayId(android.view.Display.DEFAULT_DISPLAY);
         super.onDestroy();
+    }
+
+    private void acquireMulticastLock(final android.content.Context app) {
+        try {
+            android.net.wifi.WifiManager wifi = (android.net.wifi.WifiManager)
+                    app.getApplicationContext().getSystemService(android.content.Context.WIFI_SERVICE);
+            if (wifi != null && multicastLock == null) {
+                multicastLock = wifi.createMulticastLock("iDroidMulticast");
+                multicastLock.setReferenceCounted(false);
+                multicastLock.acquire();
+            }
+        } catch (Throwable e) {
+            android.util.Log.w("iDroidNet", "Cannot acquire MulticastLock", e);
+        }
+    }
+
+    private void releaseMulticastLock() {
+        if (multicastLock != null) {
+            try {
+                if (multicastLock.isHeld()) multicastLock.release();
+            } catch (Throwable ignored) {
+            }
+            multicastLock = null;
+        }
     }
 }

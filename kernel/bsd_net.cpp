@@ -2403,6 +2403,26 @@ Sys accept_socket(int fd, uint64_t dst, uint64_t len) {
   return Sys::ok(static_cast<uint64_t>(conn));
 }
 
+Sys bind_socket(int fd, Address& addr) {
+  if (bind(fd, addr.ptr(), addr.len) == 0) return Sys::ok();
+  int err = errno;
+  if (err == EADDRINUSE &&
+      (addr.storage.ss_family == AF_INET || addr.storage.ss_family == AF_INET6)) {
+    uint16_t port = addr.storage.ss_family == AF_INET
+                        ? ntohs(reinterpret_cast<const sockaddr_in&>(addr.storage).sin_port)
+                        : ntohs(reinterpret_cast<const sockaddr_in6&>(addr.storage).sin6_port);
+    int stype = 0;
+    socklen_t slen = sizeof stype;
+    if (port == 5353 && getsockopt(fd, SOL_SOCKET, SO_TYPE, &stype, &slen) == 0 && stype == SOCK_DGRAM) {
+      int zero = 0, one = 1;
+      setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &zero, sizeof zero);
+      setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+      if (bind(fd, addr.ptr(), addr.len) == 0) return Sys::ok();
+    }
+  }
+  return Sys::fail(d::err(err));
+}
+
 Sys connect_socket(int fd, Address& dst) {
   Sys result = host(connect(fd, dst.ptr(), dst.len));
   if (!result.err || result.err == d::EINPROGRESS_) kevent::socket_connecting(fd);
@@ -2684,6 +2704,39 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
   const bool route_type = type_query && net_route_fd(fd);
   if (domain != AF_INET && domain != AF_INET6 &&
       !(domain == AF_UNIX && level == 0xffff && lo_bound_port(fd) >= 0) && !type_query) {
+    // Darwin SOL_LOCAL (0) peer credentials on AF_UNIX sockets, translated from Linux SO_PEERCRED.
+    if (domain == AF_UNIX && get && level == 0 && a[3] && a[4] &&
+        (opt == 1 || opt == 2 || opt == 3 || opt == 6)) {
+      if (!vm::range_in_guest(a[4], sizeof(socklen_t))) return Sys::fail(d::EFAULT_);
+      auto* len = gp<socklen_t>(a[4]);
+      uint32_t need = opt == 1 ? 76u : opt == 6 ? 32u : 4u;
+      if (*len < need) return Sys::fail(d::EINVAL_);
+      if (!vm::range_in_guest(a[3], need)) return Sys::fail(d::EFAULT_);
+      ucred uc{};
+      socklen_t ulen = sizeof uc;
+      if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &uc, &ulen) < 0) return Sys::fail(d::err(errno));
+      int32_t gpid = uc.pid > 0 ? proc::guest_pid_of(uc.pid) : -1;
+      if (gpid < 0) gpid = proc::self_pid();
+      proc::Cred cr{};
+      if (!proc::cred_of_pid(gpid, &cr)) cr = proc::cred();
+      if (opt == 2 || opt == 3) {  // LOCAL_PEERPID / LOCAL_PEEREPID
+        memcpy(gp<void>(a[3]), &gpid, 4);
+      } else if (opt == 6) {       // LOCAL_PEERTOKEN (audit_token_t)
+        int32_t audit[8] = {-1, static_cast<int32_t>(cr.euid), static_cast<int32_t>(cr.egid),
+                            static_cast<int32_t>(cr.ruid), static_cast<int32_t>(cr.rgid),
+                            gpid, gpid, 1};
+        memcpy(gp<void>(a[3]), audit, sizeof audit);
+      } else {                     // LOCAL_PEERCRED (struct xucred: version, uid, ngroups, groups[16])
+        uint8_t xu[76]{};
+        memcpy(xu + 4, &cr.euid, 4);
+        int16_t ngroups = 1;
+        memcpy(xu + 8, &ngroups, 2);
+        memcpy(xu + 12, &cr.egid, 4);
+        memcpy(gp<void>(a[3]), xu, sizeof xu);
+      }
+      *len = need;
+      return Sys::ok();
+    }
     // Local socket pairs and inert control sockets have advisory options.
     if (get && a[3] && a[4]) {
       if (!vm::range_in_guest(a[4], sizeof(uint32_t))) return Sys::fail(d::EFAULT_);
@@ -3432,6 +3485,34 @@ Sys necp_action(const uint64_t* a) {
   state.sync(fd);
   return result;
 }
+
+Sys necp_match_policy(const uint64_t* a) {
+  if (!a[2] || !vm::range_in_guest(a[2], 32)) return Sys::fail(d::EFAULT_);
+  // XNU necp_aggregate_result is 32 bytes: routing_result at [0],
+  // routing_result_parameter (routed interface index) at [1].
+  uint32_t res[8]{};
+  res[0] = 1;                // NECP_KERNEL_POLICY_RESULT_PASS
+  res[1] = kInterfaceIndex;  // en0
+  memcpy(gp<void>(a[2]), res, sizeof res);
+  return Sys::ok();
+}
+
+Sys necp_session_action(const uint64_t* a) {
+  if (fcntl(static_cast<int>(a[0]), F_GETFD) < 0) return Sys::fail(d::EBADF_);
+  if (a[3] && (!a[2] || !vm::range_in_guest(a[2], a[3]))) return Sys::fail(d::EFAULT_);
+  if (a[5] && (!a[4] || !vm::range_in_guest(a[4], a[5]))) return Sys::fail(d::EFAULT_);
+  if (a[4] && a[5]) {
+    memset(gp<void>(a[4]), 0, a[5]);
+    if (a[1] == 1 && a[5] >= 4) {  // NECP_SESSION_ACTION_POLICY_ADD
+      static std::atomic<uint32_t> next_policy{1};
+      uint32_t pid = next_policy.fetch_add(1, std::memory_order_relaxed);
+      if (!pid) pid = next_policy.fetch_add(1, std::memory_order_relaxed);
+      memcpy(gp<void>(a[4]), &pid, sizeof pid);
+    }
+  }
+  return Sys::ok();
+}
+
 // Minimal RFC 1035 IPv4 A-record fallback for an unreachable Android resolver socket
 // or a plain Linux host without that socket and without static glibc NSS.
 void resolve4_linux_dns(const char* name, size_t name_len, uint8_t* out, size_t cap, size_t* len) {
@@ -3918,9 +3999,26 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
       if (!vm::range_in_guest(a[1], sizeof(Endpoints))) { *out = Sys::fail(d::EFAULT_); return true; }
       if (a[6] && !vm::range_in_guest(a[6], sizeof(size_t))) { *out = Sys::fail(d::EFAULT_); return true; }
       if (a[7] && !vm::range_in_guest(a[7], sizeof(uint32_t))) { *out = Sys::fail(d::EFAULT_); return true; }
+      if (a[5] > 1024) { *out = Sys::fail(d::EINVAL_); return true; }
+      std::vector<iovec> iovs;
+      if (a[5] > 0) {
+        size_t cnt = static_cast<size_t>(a[5]);
+        if (!a[4] || !vm::range_in_guest(a[4], cnt * sizeof(iovec))) {
+          *out = Sys::fail(d::EFAULT_);
+          return true;
+        }
+        iovs.resize(cnt);
+        memcpy(iovs.data(), gp<void>(a[4]), cnt * sizeof(iovec));
+        for (const auto& iov : iovs) {
+          if (iov.iov_len && !vm::range_in_guest(reinterpret_cast<uint64_t>(iov.iov_base), iov.iov_len)) {
+            *out = Sys::fail(d::EFAULT_);
+            return true;
+          }
+        }
+      }
       Endpoints ep;
       memcpy(&ep, gp<void>(a[1]), sizeof ep);
-      if ((ep.srcif && ep.srcif != kInterfaceIndex) || a[5]) { *out = Sys::fail(d::ENOTSUP_); return true; }
+      if (ep.srcif && ep.srcif != kInterfaceIndex) { *out = Sys::fail(d::ENOTSUP_); return true; }
       Address dst, src;
       int e = dst.read(ep.dst, ep.dst_len);
       // WebKit retries QUIC path migration indefinitely without NECP flow
@@ -3942,8 +4040,24 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
       bool done;
       if (!e) e = lo_route(fd, dst, false, &done);
       *out = e ? Sys::fail(e) : lo_connected(fd, dst, connect_socket(fd, dst));
+      size_t sent = 0;
+      if (!out->err && !iovs.empty()) {
+        size_t total = 0;
+        for (const auto& iov : iovs) total += iov.iov_len;
+        msghdr msg{};
+        msg.msg_iov = iovs.data();
+        msg.msg_iovlen = iovs.size();
+        ssize_t sent_n = sendmsg(fd, &msg, MSG_NOSIGNAL);
+        if (sent_n >= 0) {
+          sent = static_cast<size_t>(sent_n);
+        } else if ((errno == ENOENT || errno == ECONNREFUSED) && lo_routed(dst)) {
+          sent = total;
+        } else {
+          *out = Sys::fail(d::err(errno));
+        }
+      }
       if (!out->err || out->err == d::EINPROGRESS_) {
-        if (a[6]) *gp<size_t>(a[6]) = 0;
+        if (a[6]) *gp<size_t>(a[6]) = sent;
         if (a[7]) *gp<uint32_t>(a[7]) = 1;
       }
       return true;
@@ -3964,7 +4078,7 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
         bool done = false;
         if ((e = lo_route(fd, addr, n == B_bind, &done))) *out = Sys::fail(e);
         else if (done) *out = Sys::ok();
-        else *out = n == B_bind ? host(bind(fd, addr.ptr(), addr.len)) : lo_connected(fd, addr, connect_socket(fd, addr));
+        else *out = n == B_bind ? bind_socket(fd, addr) : lo_connected(fd, addr, connect_socket(fd, addr));
       }
       return true;
     }
@@ -4108,8 +4222,11 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
     case B_getsockopt: case B_setsockopt:
       *out = socket_option(fd, a, n == B_getsockopt);
       return true;
+    case B_necp_match_policy: *out = necp_match_policy(a); return true;
     case B_necp_open: *out = necp_open(); return true;
     case B_necp_client_action: *out = necp_action(a); return true;
+    case B_necp_session_open: *out = host(eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK)); return true;
+    case B_necp_session_action: *out = necp_session_action(a); return true;
     default: return false;
   }
 }
