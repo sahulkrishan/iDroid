@@ -26,6 +26,7 @@
 #define IDROID_AUDIO_MAC 0
 #include <CoreFoundation/CFPreferences.h>
 #include <dlfcn.h>
+#include <math.h>
 #include <objc/message.h>
 #include <objc/runtime.h>
 #endif
@@ -50,7 +51,7 @@ enum { kSpeaker, kDeviceCount };
 #else
 enum {
   kObjPlugIn = kAudioObjectPlugInObject, kObjDevice = 2, kObjStream = 3, kObjActuator, kObjActuatorStream,
-  kObjMic, kObjInput, kObjSource
+  kObjMic, kObjInput, kObjSource, kObjInputGain
 };
 enum { kSpeaker, kActuator, kInput, kDeviceCount };  // the devices, as the arrays below have them
 #endif
@@ -59,6 +60,8 @@ enum { kSpeaker, kActuator, kInput, kDeviceCount };  // the devices, as the arra
 #if !IDROID_AUDIO_MAC
 #define kActuatorUID CFSTR("Actuator")
 #define kMicUID CFSTR("DigitalMic")
+#define kGainMinDb (-40.0)
+#define kGainMaxDb (0.0)
 #endif
 #define kSampleRate 48000.0
 #define kChannels 2
@@ -84,6 +87,9 @@ static UInt64 gPeriods[kDeviceCount];         // guarded by gLock: time stamps g
 static Float64 gHostTicksPerFrame;
 static int gSpeaker = -1;          // /dev/idroid-audio
 #if !IDROID_AUDIO_MAC
+static UInt32 gDataSource = 1;                // guarded by gLock: "Bottom"
+static Float32 gInputGain = 1.0f;             // guarded by gLock: scalar [0.0, 1.0] (1.0 = 0 dB)
+static _Atomic float gInputLinearGain = 1.0f;
 static int gMic = -1, gDemand = -1;  // opened once at initialization
 static int gHaptic = -1;           // /dev/idroid-haptic, replaced under gLock
 static atomic_bool gHapticGone = true;  // nobody is at its other end: the IO thread leaves it alone
@@ -358,6 +364,21 @@ static void* volume_reader(void* arg) {
   }
   return NULL;
 }
+
+static Float32 mic_clamp_scalar(Float32 v) { return v < 0.0f ? 0.0f : v > 1.0f ? 1.0f : v; }
+
+static Float32 mic_scalar_to_db(Float32 s) {
+  return (Float32)(kGainMinDb + (Float64)mic_clamp_scalar(s) * (kGainMaxDb - kGainMinDb));
+}
+
+static Float32 mic_db_to_scalar(Float32 db) {
+  Float64 clamped = db < kGainMinDb ? kGainMinDb : db > kGainMaxDb ? kGainMaxDb : (Float64)db;
+  return (Float32)((clamped - kGainMinDb) / (kGainMaxDb - kGainMinDb));
+}
+
+static float mic_scalar_to_linear(Float32 s) {
+  return powf(10.0f, mic_scalar_to_db(s) / 20.0f);
+}
 #endif
 
 // ---- properties ----
@@ -406,7 +427,7 @@ static OSStatus property(AudioObjectID object, const AudioObjectPropertyAddress*
 #else
   static const AudioObjectID kDevices[kDeviceCount] = {kObjDevice, kObjActuator, kObjInput};
   const UInt32 count = mic_available() ? kDeviceCount : kDeviceCount - 1;
-  const bool input = object == kObjInput || object == kObjMic || object == kObjSource;
+  const bool input = object == kObjInput || object == kObjMic || object == kObjSource || object == kObjInputGain;
   if (input && !mic_available()) return kAudioHardwareBadObjectError;
   const int index = input ? kInput : object == kObjActuator || object == kObjActuatorStream ? kActuator : kSpeaker;
   const CFStringRef uid = input ? kMicUID : index == kActuator ? kActuatorUID : kDeviceUID;
@@ -440,6 +461,10 @@ static OSStatus property(AudioObjectID object, const AudioObjectPropertyAddress*
 #endif
           PUT(AudioObjectID, found);
         }
+#if !IDROID_AUDIO_MAC
+        case 0x64496e20u /* 'dIn ' kAudioHardwarePropertyDefaultInputDevice */:
+          PUT(AudioObjectID, mic_available() ? kObjInput : kAudioObjectUnknown);
+#endif
         case kAudioPlugInPropertyResourceBundle: PUT(CFStringRef, CFSTR(""));
       }
       break;
@@ -452,10 +477,57 @@ static OSStatus property(AudioObjectID object, const AudioObjectPropertyAddress*
         case kAudioObjectPropertyOwnedObjects: return put_array(stream, 0, sizeof(AudioObjectID), inSize, outSize, out);
         case kAudioControlPropertyScope: PUT(UInt32, kAudioObjectPropertyScopeInput);
         case kAudioControlPropertyElement: PUT(UInt32, 0);
-        case kAudioSelectorControlPropertyCurrentItem:
+        case kAudioSelectorControlPropertyCurrentItem: {
+          pthread_mutex_lock(&gLock);
+          UInt32 item = gDataSource;
+          pthread_mutex_unlock(&gLock);
+          PUT(UInt32, item);
+        }
         case kAudioSelectorControlPropertyAvailableItems: PUT(UInt32, 1);
         case kAudioSelectorControlPropertyItemName: PUT(CFStringRef, CFSTR("Bottom"));
         case kAudioSelectorControlPropertyItemKind: PUT(UInt32, 0);
+      }
+      break;
+    case kObjInputGain:
+      switch (a->mSelector) {
+        case kAudioObjectPropertyBaseClass: PUT(AudioClassID, kAudioLevelControlClassID);
+        case kAudioObjectPropertyClass: PUT(AudioClassID, kAudioVolumeControlClassID);
+        case kAudioObjectPropertyOwner: PUT(AudioObjectID, kObjInput);
+        case kAudioObjectPropertyOwnedObjects: return put_array(stream, 0, sizeof(AudioObjectID), inSize, outSize, out);
+        case kAudioControlPropertyScope: PUT(UInt32, kAudioObjectPropertyScopeInput);
+        case kAudioControlPropertyElement: PUT(UInt32, 0);
+        case kAudioLevelControlPropertyScalarValue: {
+          pthread_mutex_lock(&gLock);
+          Float32 v = gInputGain;
+          pthread_mutex_unlock(&gLock);
+          PUT(Float32, v);
+        }
+        case kAudioLevelControlPropertyDecibelValue: {
+          pthread_mutex_lock(&gLock);
+          Float32 v = gInputGain;
+          pthread_mutex_unlock(&gLock);
+          PUT(Float32, mic_scalar_to_db(v));
+        }
+        case kAudioLevelControlPropertyDecibelRange: {
+          static const AudioValueRange kRange = {kGainMinDb, kGainMaxDb};
+          PUT(AudioValueRange, kRange);
+        }
+        case kAudioLevelControlPropertyConvertScalarToDecibels: {
+          *outSize = sizeof(Float32);
+          if (out) {
+            if (inSize < sizeof(Float32)) return kAudioHardwareBadPropertySizeError;
+            *(Float32*)out = mic_scalar_to_db(*(const Float32*)out);
+          }
+          return kAudioHardwareNoError;
+        }
+        case kAudioLevelControlPropertyConvertDecibelsToScalar: {
+          *outSize = sizeof(Float32);
+          if (out) {
+            if (inSize < sizeof(Float32)) return kAudioHardwareBadPropertySizeError;
+            *(Float32*)out = mic_db_to_scalar(*(const Float32*)out);
+          }
+          return kAudioHardwareNoError;
+        }
       }
       break;
     case kObjInput:
@@ -510,14 +582,31 @@ static OSStatus property(AudioObjectID object, const AudioObjectPropertyAddress*
 #else
         case kAudioObjectPropertyOwnedObjects:
           if (input) {
-            static const AudioObjectID children[] = {kObjMic, kObjSource};
-            return put_array(children, present ? 2 : 0, sizeof(AudioObjectID), inSize, outSize, out);
+            static const AudioObjectID children[] = {kObjMic, kObjSource, kObjInputGain};
+            return put_array(children, present ? 3 : 0, sizeof(AudioObjectID), inSize, outSize, out);
           }
           // fall through
         case kAudioDevicePropertyStreams: return put_array(stream, present, sizeof(AudioObjectID), inSize, outSize, out);
         case kAudioObjectPropertyControlList: {
-          static const AudioObjectID source = kObjSource;
-          return put_array(&source, input && present, sizeof(AudioObjectID), inSize, outSize, out);
+          static const AudioObjectID controls[] = {kObjSource, kObjInputGain};
+          return put_array(controls, (input && present) ? 2 : 0, sizeof(AudioObjectID), inSize, outSize, out);
+        }
+        case 0x736c6179u /* 'slay' kAudioDevicePropertyStreamConfiguration */: {
+          UInt32 nbuf = present ? 1 : 0;
+          UInt32 size = nbuf ? (UInt32)(offsetof(AudioBufferList, mBuffers) + sizeof(AudioBuffer))
+                             : (UInt32)offsetof(AudioBufferList, mBuffers);
+          *outSize = size;
+          if (out) {
+            if (inSize < size) return kAudioHardwareBadPropertySizeError;
+            AudioBufferList* abl = out;
+            abl->mNumberBuffers = nbuf;
+            if (nbuf) {
+              abl->mBuffers[0].mNumberChannels = channels;
+              abl->mBuffers[0].mDataByteSize = 0;
+              abl->mBuffers[0].mData = NULL;
+            }
+          }
+          return kAudioHardwareNoError;
         }
 #endif
         case kAudioDevicePropertyNominalSampleRate: PUT(Float64, kSampleRate);
@@ -664,12 +753,16 @@ static bool settable(AudioObjectID object, AudioObjectPropertySelector selector)
     return selector == kAudioLevelControlPropertyScalarValue || selector == kAudioLevelControlPropertyDecibelValue;
   if (object == kObjMute) return selector == kAudioBooleanControlPropertyValue;
 #else
-  if ((object == kObjInput || object == kObjMic) && !mic_available()) return false;
+  if ((object == kObjInput || object == kObjMic || object == kObjSource || object == kObjInputGain) && !mic_available())
+    return false;
   if (object == kObjDevice || object == kObjActuator || object == kObjInput)
     return selector == kAudioDevicePropertyNominalSampleRate;
   if (object == kObjStream || object == kObjActuatorStream || object == kObjMic)
     return selector == kAudioStreamPropertyIsActive || selector == kAudioStreamPropertyVirtualFormat ||
            selector == kAudioStreamPropertyPhysicalFormat;
+  if (object == kObjSource) return selector == kAudioSelectorControlPropertyCurrentItem;
+  if (object == kObjInputGain)
+    return selector == kAudioLevelControlPropertyScalarValue || selector == kAudioLevelControlPropertyDecibelValue;
 #endif
   return false;
 }
@@ -731,6 +824,7 @@ static OSStatus SetPropertyData(AudioServerPlugInDriverRef driver, AudioObjectID
   switch (address->mSelector) {
     case kAudioDevicePropertyNominalSampleRate:
       if (inDataSize != sizeof(Float64)) return kAudioHardwareBadPropertySizeError;
+      if (!inData) return kAudioHardwareIllegalOperationError;
       return *(const Float64*)inData == kSampleRate ? kAudioHardwareNoError : kAudioHardwareIllegalOperationError;
     case kAudioStreamPropertyIsActive:
       return kAudioHardwareNoError;
@@ -773,9 +867,33 @@ static OSStatus SetPropertyData(AudioServerPlugInDriverRef driver, AudioObjectID
       if (prev != muted) notify_mute_changed();
       return kAudioHardwareNoError;
     }
+#else
+    case kAudioSelectorControlPropertyCurrentItem: {
+      if (inDataSize != sizeof(UInt32)) return kAudioHardwareBadPropertySizeError;
+      if (!inData) return kAudioHardwareIllegalOperationError;
+      UInt32 item = *(const UInt32*)inData;
+      if (item != 1) return kAudioHardwareIllegalOperationError;
+      pthread_mutex_lock(&gLock);
+      gDataSource = item;
+      pthread_mutex_unlock(&gLock);
+      return kAudioHardwareNoError;
+    }
+    case kAudioLevelControlPropertyScalarValue:
+    case kAudioLevelControlPropertyDecibelValue: {
+      if (inDataSize != sizeof(Float32)) return kAudioHardwareBadPropertySizeError;
+      if (!inData) return kAudioHardwareIllegalOperationError;
+      Float32 v = *(const Float32*)inData;
+      Float32 scalar = address->mSelector == kAudioLevelControlPropertyScalarValue ? mic_clamp_scalar(v) : mic_db_to_scalar(v);
+      pthread_mutex_lock(&gLock);
+      gInputGain = scalar;
+      pthread_mutex_unlock(&gLock);
+      atomic_store_explicit(&gInputLinearGain, mic_scalar_to_linear(scalar), memory_order_relaxed);
+      return kAudioHardwareNoError;
+    }
 #endif
     default: {  // the stream's format: there is one
       if (inDataSize != sizeof(AudioStreamBasicDescription)) return kAudioHardwareBadPropertySizeError;
+      if (!inData) return kAudioHardwareIllegalOperationError;
       const AudioStreamBasicDescription* f = inData;
 #if IDROID_AUDIO_MAC
       const AudioStreamBasicDescription* own = &kFormat;
@@ -892,8 +1010,18 @@ static OSStatus StartIO(AudioServerPlugInDriverRef driver, AudioObjectID device,
   pthread_mutex_lock(&gLock);
   if (gIOClients[i]++ == 0) {
     gPeriods[i] = 0;
+#if IDROID_AUDIO_MAC
     gAnchorHostTime[i] = mach_absolute_time();
-#if !IDROID_AUDIO_MAC
+#else
+    if (i == kInput && gIOClients[kSpeaker] > 0 && gAnchorHostTime[kSpeaker]) {
+      gAnchorHostTime[i] = gAnchorHostTime[kSpeaker];
+      gPeriods[i] = gPeriods[kSpeaker];
+    } else if (i == kSpeaker && gIOClients[kInput] > 0 && gAnchorHostTime[kInput]) {
+      gAnchorHostTime[i] = gAnchorHostTime[kInput];
+      gPeriods[i] = gPeriods[kInput];
+    } else {
+      gAnchorHostTime[i] = mach_absolute_time();
+    }
     if (i == kInput) {
       // Bound the work spent draining stale audio from the previous recording.
       char stale[4096];
@@ -975,7 +1103,16 @@ static OSStatus DoIOOperation(AudioServerPlugInDriverRef driver, AudioObjectID d
     memset(mainBuffer, 0, size);
     if (mic_available()) {
       write(gDemand, "R", 1);
-      read(gMic, mainBuffer, size);
+      ssize_t n = read(gMic, mainBuffer, size);
+      if (n > 0) {
+        const float gain = atomic_load_explicit(&gInputLinearGain, memory_order_relaxed);
+        if (gain != 1.0f) {
+          int16_t* dst = (int16_t*)mainBuffer;
+          size_t nsamples = (size_t)n / sizeof(int16_t);
+          for (size_t k = 0; k < nsamples; ++k)
+            dst[k] = clamp_s16((int32_t)lrintf((float)dst[k] * gain));
+        }
+      }
     }
     return kAudioHardwareNoError;
   }

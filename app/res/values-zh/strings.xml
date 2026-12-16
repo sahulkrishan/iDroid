@@ -353,4 +353,27 @@
     <string name="running_channel">系统运行中</string>
     <string name="running_title">iOS 正在运行</string>
     <string name="running_text">在后台保持运行，以便通知和计时器继续工作。</string>
+
+    <string name="settings_microphone">麦克风</string>
+    <string name="settings_mic_input">输入设备</string>
+    <string name="settings_mic_auto_usb">自动（优先 USB）</string>
+    <string name="settings_mic_builtin">内置麦克风</string>
+    <string name="settings_mic_active_fmt">%1$s · 当前：%2$s</string>
+    <string name="settings_mic_no_input">未检测到输入设备</string>
+    <string name="settings_mic_cal_mode">校准模式</string>
+    <string name="settings_mic_cal_on">开启：实时线性相位 FIR 补偿</string>
+    <string name="settings_mic_cal_off">关闭：原始麦克风音频</string>
+    <string name="settings_mic_cal_file">校准文件</string>
+    <string name="settings_mic_cal_none">未加载（.txt、.cal、.csv）</string>
+    <string name="settings_mic_cal_file_current">当前文件：\n%1$s</string>
+    <string name="settings_mic_cal_file_empty">尚未选择校准文件。\n支持格式：.txt、.cal、.csv</string>
+    <string name="settings_mic_cal_choose">选择文件…</string>
+    <string name="settings_mic_cal_choose_other">选择其他文件…</string>
+    <string name="settings_mic_cal_select_none">无（清除）</string>
+    <string name="settings_mic_cal_dir">校准方向</string>
+    <string name="settings_mic_cal_dir_invert">反转（−dB）· 拉平标准麦克风校准文件</string>
+    <string name="settings_mic_cal_dir_direct">正向（+dB）· 直接应用 dB 数值（自定义 EQ / 目标曲线）</string>
+    <string name="settings_mic_cal_dir_invert_desc">反转（−dB）— 标准麦克风校准文件\n抵消麦克风实测频响误差（UMIK-1、iMM-6C、REW），使其保持平直。</string>
+    <string name="settings_mic_cal_dir_direct_desc">正向（+dB）— 自定义 EQ / 目标曲线\n不反转，直接按文件中的 dB 曲线增益补偿（例如 iPhone 目标曲线）。</string>
+    <string name="settings_mic_cal_error">无法加载校准文件：%1$s</string>
 </resources>

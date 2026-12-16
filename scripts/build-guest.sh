@@ -15,7 +15,7 @@ for src in tests/guest/*.c tests/guest/*.m; do
     surfaceport) extra="-framework CoreFoundation -framework IOSurface" ;;
     postersnapshot) extra="-framework UIKit -framework QuartzCore -framework CoreGraphics" ;;
     metaldev|metalpvrtc) extra="-framework Metal" ;;
-    tone) extra="-framework AVFAudio" ;;
+    tone|mic_test) extra="-framework AVFAudio" ;;
     surfacetiles) extra="-framework IOSurface" ;;
     atxwrite) extra="-framework CoreGraphics -framework ImageIO -framework IOSurface" ;;
     metaltri|metalsurf|metalblur|metalfetch)

@@ -5,9 +5,15 @@ import android.Manifest;
 import android.app.Activity;
 import android.content.Context;
 import android.content.pm.PackageManager;
+import android.media.AudioDeviceCallback;
+import android.media.AudioDeviceInfo;
 import android.media.AudioFormat;
+import android.media.AudioManager;
 import android.media.AudioRecord;
 import android.media.MediaRecorder;
+import android.os.Build;
+import android.os.Handler;
+import android.os.Looper;
 import android.os.SystemClock;
 import android.system.ErrnoException;
 import android.system.Os;
@@ -24,8 +30,13 @@ final class MicLink {
     static final int REQUEST = 396;
     private static final String PCM = "mic-pcm.fifo";
     private static final String DEMAND = "mic-demand.fifo";
+    private static volatile MicLink activeInstance;
     private final MainActivity panel;
+    private final AudioManager audioManager;
+    private final MicCalibrationFilter filter = new MicCalibrationFilter();
     private volatile Thread worker;
+    private volatile boolean configDirty;
+    private AudioDeviceCallback deviceCallback;
     private final Object gate = new Object();
     private FileDescriptor wakeWriter;  // guarded by gate
 
@@ -46,7 +57,45 @@ final class MicLink {
         a.getSharedPreferences("panel", 0).edit().putBoolean(KEY, on).apply();
     }
 
-    MicLink(MainActivity panel) { this.panel = panel; }
+    MicLink(MainActivity panel) {
+        this.panel = panel;
+        this.audioManager = (AudioManager) panel.getSystemService(Context.AUDIO_SERVICE);
+        filter.reload(panel);
+    }
+
+    static void reloadConfig(Context c) {
+        MicLink inst = activeInstance;
+        if (inst != null) {
+            inst.filter.reload(c);
+            inst.configDirty = true;
+        }
+    }
+
+    private void registerDeviceCallback() {
+        if (audioManager == null || deviceCallback != null) return;
+        deviceCallback = new AudioDeviceCallback() {
+            @Override
+            public void onAudioDevicesAdded(AudioDeviceInfo[] added) {
+                configDirty = true;
+            }
+
+            @Override
+            public void onAudioDevicesRemoved(AudioDeviceInfo[] removed) {
+                configDirty = true;
+            }
+        };
+        try {
+            audioManager.registerAudioDeviceCallback(deviceCallback, new Handler(Looper.getMainLooper()));
+        } catch (Throwable ignored) {}
+    }
+
+    private void unregisterDeviceCallback() {
+        if (audioManager != null && deviceCallback != null) {
+            try { audioManager.unregisterAudioDeviceCallback(deviceCallback); }
+            catch (Throwable ignored) {}
+            deviceCallback = null;
+        }
+    }
 
     // 只有冷启动能增加输入设备。重连时只检查现有通道，不给运行中的系统补建。
     static void prepare(Context c, File home) {
@@ -186,6 +235,8 @@ final class MicLink {
             wake = Os.pipe();
             wakeWriter = wake[1];
         }
+        activeInstance = this;
+        registerDeviceCallback();
         try {
             demand = pipe(DEMAND);
             StructPollfd[] wait = {readable(demand), readable(wake[0])};
@@ -205,6 +256,11 @@ final class MicLink {
                 }
                 long now = SystemClock.elapsedRealtime();
                 if (read(demand, requests) > 0) last = now;
+                if (configDirty && recorder != null) {
+                    recorder.release();
+                    recorder = null;
+                    configDirty = false;
+                }
                 if (last == 0 || now - last > 200) {
                     last = 0;
                     if (recorder != null) {
@@ -217,14 +273,24 @@ final class MicLink {
                 }
                 if (recorder == null) {
                     if (!enabled(panel)) return;
-                    pcm = pipe(PCM);
-                    // 上一段录音结束时宿主可能已多送了几帧，不能带入下一段。
-                    read(pcm, requests);
-                    fade = 0;
+                    if (pcm == null) {
+                        pcm = pipe(PCM);
+                        // 上一段录音结束时宿主可能已多送了几帧，不能带入下一段。
+                        read(pcm, requests);
+                        fade = 0;
+                    }
+                    configDirty = false;
+                    filter.reload(panel);
+                    filter.resetState();
                     int min = AudioRecord.getMinBufferSize(48000, AudioFormat.CHANNEL_IN_MONO,
                             AudioFormat.ENCODING_PCM_16BIT);
-                    recorder = new AudioRecord(MediaRecorder.AudioSource.VOICE_RECOGNITION, 48000,
-                            AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, Math.max(min, 7680));
+                    recorder = openAudioRecord(48000, min);
+                    if (recorder == null) {
+                        Thread.sleep(200);
+                        continue;
+                    }
+                    AudioDeviceInfo pref = resolvePreferredDevice(panel, audioManager);
+                    if (pref != null) recorder.setPreferredDevice(pref);
                     if (worker != Thread.currentThread() || !enabled(panel)) return;
                     nextCheck = SystemClock.elapsedRealtime() + 100;
                     recorder.startRecording();
@@ -245,6 +311,7 @@ final class MicLink {
                     Thread.sleep(5);
                     continue;
                 }
+                filter.processInPlace(samples, n);
                 // 首批有效数据与 10 ms 静音一起写入，避免设备预热时提前耗尽缓冲。
                 // 前 48 帧淡入。前半段始终留空，后半段只写本次采集到的帧。
                 for (int i = 0; i < n; i++) {
@@ -267,6 +334,8 @@ final class MicLink {
                 }
             }
         } finally {
+            if (activeInstance == this) activeInstance = null;
+            unregisterDeviceCallback();
             synchronized (gate) {
                 // 失焦时写端可能已经关闭。
                 close(wakeWriter);
@@ -277,5 +346,109 @@ final class MicLink {
             close(demand);
             if (recorder != null) recorder.release();
         }
+    }
+
+    private AudioRecord openAudioRecord(int rate, int min) {
+        int chMask = AudioFormat.CHANNEL_IN_MONO;
+        int enc = AudioFormat.ENCODING_PCM_16BIT;
+        int bufBytes = Math.max(min, 7680);
+        boolean hasUnprocessed = false;
+        if (audioManager != null) {
+            try {
+                String prop = audioManager.getProperty(AudioManager.PROPERTY_SUPPORT_AUDIO_SOURCE_UNPROCESSED);
+                hasUnprocessed = "true".equalsIgnoreCase(prop);
+            } catch (Throwable ignored) {}
+        }
+        int[] sources = hasUnprocessed
+                ? new int[]{MediaRecorder.AudioSource.UNPROCESSED,
+                            MediaRecorder.AudioSource.VOICE_RECOGNITION,
+                            MediaRecorder.AudioSource.MIC}
+                : new int[]{MediaRecorder.AudioSource.VOICE_RECOGNITION,
+                            MediaRecorder.AudioSource.MIC};
+        for (int src : sources) {
+            try {
+                AudioRecord rec = new AudioRecord(src, rate, chMask, enc, bufBytes);
+                if (rec.getState() == AudioRecord.STATE_INITIALIZED) return rec;
+                rec.release();
+            } catch (IllegalArgumentException | SecurityException e) {
+                Log.w("MicLink", "AudioRecord source " + src + " failed: " + e.getMessage());
+            }
+        }
+        return null;
+    }
+
+    static String deviceIdentity(AudioDeviceInfo d) {
+        String addr = "";
+        if (Build.VERSION.SDK_INT >= 28) {
+            try {
+                String a = d.getAddress();
+                if (a != null) addr = a;
+            } catch (Throwable ignored) {}
+        }
+        CharSequence name = d.getProductName();
+        return "dev:" + d.getType() + "|" + (name != null ? name.toString() : "") + "|" + addr;
+    }
+
+    static String deviceLabel(AudioDeviceInfo d) {
+        CharSequence p = d.getProductName();
+        String name = (p != null && p.length() > 0) ? p.toString() : "Microphone";
+        String kind;
+        switch (d.getType()) {
+            case AudioDeviceInfo.TYPE_USB_DEVICE:
+            case AudioDeviceInfo.TYPE_USB_HEADSET:
+                kind = "USB";
+                break;
+            case AudioDeviceInfo.TYPE_BUILTIN_MIC:
+                kind = "Built-in";
+                break;
+            case AudioDeviceInfo.TYPE_WIRED_HEADSET:
+                kind = "Wired";
+                break;
+            case AudioDeviceInfo.TYPE_BLUETOOTH_SCO:
+            case AudioDeviceInfo.TYPE_BLE_HEADSET:
+                kind = "Bluetooth";
+                break;
+            default:
+                kind = "Input";
+                break;
+        }
+        return name + " (" + kind + ")";
+    }
+
+    static AudioDeviceInfo resolvePreferredDevice(Context c, AudioManager am) {
+        if (am == null) return null;
+        AudioDeviceInfo[] inputs = am.getDevices(AudioManager.GET_DEVICES_INPUTS);
+        if (inputs == null || inputs.length == 0) return null;
+        String pref = MicCalibration.micPref(c);
+        if (pref.startsWith("dev:")) {
+            for (AudioDeviceInfo d : inputs) {
+                if (pref.equals(deviceIdentity(d))) return d;
+            }
+            // Fall back to matching type + productName without address if USB port changed.
+            String[] parts = pref.substring(4).split("\\|", -1);
+            if (parts.length >= 2) {
+                for (AudioDeviceInfo d : inputs) {
+                    CharSequence n = d.getProductName();
+                    if (String.valueOf(d.getType()).equals(parts[0]) &&
+                            n != null && n.toString().equals(parts[1])) {
+                        return d;
+                    }
+                }
+            }
+        }
+        if (MicCalibration.MIC_BUILTIN.equals(pref)) {
+            for (AudioDeviceInfo d : inputs) {
+                if (d.getType() == AudioDeviceInfo.TYPE_BUILTIN_MIC) return d;
+            }
+        }
+        // Default: Auto (Prefer USB).
+        for (AudioDeviceInfo d : inputs) {
+            int t = d.getType();
+            if (t == AudioDeviceInfo.TYPE_USB_DEVICE || t == AudioDeviceInfo.TYPE_USB_HEADSET) return d;
+        }
+        for (AudioDeviceInfo d : inputs) {
+            if (d.getType() == AudioDeviceInfo.TYPE_BUILTIN_MIC) return d;
+        }
+        return inputs[0];
     }
 }
