@@ -209,4 +209,96 @@ inline bool parse_macho_signature(int fd, ParsedSig* s) {
   return ok;
 }
 
+inline const char* find_subseq(const char* hay, size_t hlen, const char* needle, size_t nlen) {
+  if (!nlen) return hay;
+  if (!hay || hlen < nlen) return nullptr;
+  for (size_t i = 0; i <= hlen - nlen; ++i) {
+    if (memcmp(hay + i, needle, nlen) == 0) return hay + i;
+  }
+  return nullptr;
+}
+
+// Extracts an entitlement value from an XML entitlement blob (including its 8-byte header).
+// Writes "" and returns false when absent or <false/>; writes the first <string> value (or
+// "true" for <true/> / non-string tags) and returns true otherwise.
+inline bool extract_xml_entitlement(const uint8_t* ents, uint32_t ents_len, const char* key,
+                                    char* out, size_t cap) {
+  if (cap) out[0] = '\0';
+  if (!ents || ents_len <= 8 || !key || !key[0]) return false;
+  const size_t klen = strlen(key);
+  if (klen > 240) return false;
+  char want[256];
+  memcpy(want, "<key>", 5);
+  memcpy(want + 5, key, klen);
+  memcpy(want + 5 + klen, "</key>", 6);
+  const size_t wlen = 5 + klen + 6;
+  const char* begin = reinterpret_cast<const char*>(ents + 8);
+  const char* end = reinterpret_cast<const char*>(ents) + ents_len;
+  const char* p = find_subseq(begin, static_cast<size_t>(end - begin), want, wlen);
+  if (!p) return false;
+  p += wlen;
+  auto skip = [&](const char* tag) {
+    while (p < end && (*p == ' ' || *p == '\n' || *p == '\t' || *p == '\r')) ++p;
+    const size_t tlen = strlen(tag);
+    if (static_cast<size_t>(end - p) < tlen || memcmp(p, tag, tlen) != 0) return false;
+    p += tlen;
+    return true;
+  };
+  if (skip("<false/>")) return false;
+  skip("<array>");
+  if (skip("<string>")) {
+    const char* e = find_subseq(p, static_cast<size_t>(end - p), "</string>", 9);
+    const size_t len = e ? static_cast<size_t>(e - p) : 0;
+    if (cap) {
+      const size_t n = len >= cap ? cap - 1 : len;
+      if (n) memcpy(out, p, n);
+      out[n] = '\0';
+    }
+  } else if (cap) {
+    copy_bounded_cstr(out, cap, reinterpret_cast<const uint8_t*>("true"), 4);
+  }
+  return true;
+}
+
+inline bool is_app_bundle_exe(const char* guest_path) {
+  if (!guest_path) return false;
+  const char* slash = strrchr(guest_path, '/');
+  if (!slash || !slash[1]) return false;
+  const size_t dir_len = static_cast<size_t>(slash - guest_path);
+  if (dir_len >= 4 && memcmp(slash - 4, ".app", 4) == 0) return true;
+  if (dir_len >= 6 && memcmp(slash - 6, ".appex", 6) == 0) return true;
+  return false;
+}
+
+// Recovers bundle identifier / team ID from XML entitlements when an app or appex binary
+// was ad-hoc re-signed (e.g. ldid without -I) with a bare signing ID and empty team ID.
+inline void normalize_app_identity(const char* guest_path, ParsedSig* s) {
+  if (!s || !guest_path) return;
+  if (!s->team[0]) {
+    char team[64] = {};
+    if (extract_xml_entitlement(s->ents, s->ents_len, "com.apple.developer.team-identifier", team,
+                                sizeof team) &&
+        team[0] && strcmp(team, "true") != 0) {
+      copy_bounded_cstr(s->team, sizeof s->team, reinterpret_cast<const uint8_t*>(team),
+                        sizeof team);
+    }
+  }
+  if (is_app_bundle_exe(guest_path) && (!s->ident[0] || strchr(s->ident, '.') == nullptr)) {
+    char app_id[256] = {};
+    if (extract_xml_entitlement(s->ents, s->ents_len, "application-identifier", app_id,
+                                sizeof app_id) &&
+        app_id[0] && strcmp(app_id, "true") != 0) {
+      const char* dot = strchr(app_id, '.');
+      if (dot && dot[1] && strchr(dot + 1, '.') != nullptr) {
+        copy_bounded_cstr(s->ident, sizeof s->ident, reinterpret_cast<const uint8_t*>(dot + 1),
+                          sizeof app_id - static_cast<size_t>((dot + 1) - app_id));
+        if (!s->team[0] && dot > app_id) {
+          copy_bounded_cstr(s->team, sizeof s->team, reinterpret_cast<const uint8_t*>(app_id),
+                            static_cast<size_t>(dot - app_id));
+        }
+      }
+    }
+  }
+}
+
 }  // namespace idroid::trap::codesign_parse

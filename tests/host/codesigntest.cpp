@@ -276,6 +276,83 @@ int main() {
     cp::free_parsed_sig(&sig_dup);
   }
 
+  // 6. App bundle identity/team normalization for ldid-style bare signing IDs.
+  {
+    const char* xml =
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+        "<plist version=\"1.0\"><dict>\n"
+        "\t<key>application-identifier</key>\n"
+        "\t<string>DSBCLES466.com.sonos.SonosController2</string>\n"
+        "\t<key>com.apple.developer.team-identifier</key>\n"
+        "\t<string>2G4LW83Q3E</string>\n"
+        "</dict></plist>\n";
+    auto cd = build_codedir(0x20400, 2, "Sonos", true, nullptr, false);
+    auto sb = build_superblob({
+        {0, cd},
+        {5, build_blob(0xfade7171, xml, strlen(xml))},
+    });
+    const auto img = build_thin_macho(sb);
+
+    int fd = make_memfd(img);
+    cp::ParsedSig sig_app{};
+    check(fd >= 0 && cp::parse_macho_signature(fd, &sig_app), "bare ldid-signed app parses");
+    if (fd >= 0) close(fd);
+    cp::normalize_app_identity(
+        "/private/var/containers/Bundle/Application/UUID/Sonos.app/Sonos", &sig_app);
+    check(strcmp(sig_app.ident, "com.sonos.SonosController2") == 0,
+          "bare .app signing ID normalized from application-identifier");
+    check(strcmp(sig_app.team, "2G4LW83Q3E") == 0,
+          "missing team ID recovered from com.apple.developer.team-identifier");
+    cp::free_parsed_sig(&sig_app);
+
+    fd = make_memfd(img);
+    cp::ParsedSig sig_nonbundle{};
+    check(fd >= 0 && cp::parse_macho_signature(fd, &sig_nonbundle),
+          "bare non-bundle binary parses");
+    if (fd >= 0) close(fd);
+    cp::normalize_app_identity("/tmp/Sonos", &sig_nonbundle);
+    check(strcmp(sig_nonbundle.ident, "Sonos") == 0,
+          "non-bundle binary preserves bare signing ID");
+    cp::free_parsed_sig(&sig_nonbundle);
+
+    const char* xml_other =
+        "<plist version=\"1.0\"><dict>"
+        "<key>application-identifier</key><string>TEAMID1234.com.other.app</string>"
+        "</dict></plist>";
+    auto cd_qual = build_codedir(0x20400, 2, "com.example.existing", true, nullptr, false);
+    auto sb_qual = build_superblob({
+        {0, cd_qual},
+        {5, build_blob(0xfade7171, xml_other, strlen(xml_other))},
+    });
+    fd = make_memfd(build_thin_macho(sb_qual));
+    cp::ParsedSig sig_qual{};
+    check(fd >= 0 && cp::parse_macho_signature(fd, &sig_qual),
+          "already-qualified app signature parses");
+    if (fd >= 0) close(fd);
+    cp::normalize_app_identity("/Applications/Demo.app/Demo", &sig_qual);
+    check(strcmp(sig_qual.ident, "com.example.existing") == 0,
+          "already-qualified bundle ID is not overwritten");
+    cp::free_parsed_sig(&sig_qual);
+
+    const char* xml_wild =
+        "<plist version=\"1.0\"><dict>"
+        "<key>application-identifier</key><string>TEAM.*</string>"
+        "</dict></plist>";
+    auto sb_wild = build_superblob({
+        {0, cd},
+        {5, build_blob(0xfade7171, xml_wild, strlen(xml_wild))},
+    });
+    fd = make_memfd(build_thin_macho(sb_wild));
+    cp::ParsedSig sig_wild{};
+    check(fd >= 0 && cp::parse_macho_signature(fd, &sig_wild),
+          "wildcard application-identifier app parses");
+    if (fd >= 0) close(fd);
+    cp::normalize_app_identity("/Applications/Sonos.app/Sonos", &sig_wild);
+    check(strcmp(sig_wild.ident, "Sonos") == 0,
+          "wildcard application-identifier does not overwrite bare signing ID");
+    cp::free_parsed_sig(&sig_wild);
+  }
+
   printf("codesigntest: %s\n", failures == 0 ? "PASS" : "FAIL");
   return failures == 0 ? 0 : 1;
 }
