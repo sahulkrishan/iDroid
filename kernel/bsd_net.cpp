@@ -922,6 +922,36 @@ uint32_t default_host_ifindex() {
     }
     freeifaddrs(list);
   }
+  if (best <= 1) {
+    // On Android 11+, SELinux blocks netlink (getifaddrs) and /proc/net/route for
+    // unprivileged apps, so fall back to ioctl probes on common interface names.
+    int s = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    if (s >= 0) {
+      static constexpr const char* kCandidates[] = {
+          "wlan0", "swlan0", "wlan1", "eth0", "eth1", "en0",
+      };
+      uint32_t first_up = 0;
+      for (const char* name : kCandidates) {
+        uint32_t idx = if_nametoindex(name);
+        if (idx <= 1) continue;
+        ifreq ifr{};
+        snprintf(ifr.ifr_name, sizeof ifr.ifr_name, "%s", name);
+        if (ioctl(s, SIOCGIFFLAGS, &ifr) != 0) continue;
+        if (!(ifr.ifr_flags & IFF_UP) || (ifr.ifr_flags & IFF_LOOPBACK) ||
+            (ifr.ifr_flags & IFF_POINTOPOINT))
+          continue;
+        if (src4 != 0 && ioctl(s, SIOCGIFADDR, &ifr) == 0 &&
+            ifr.ifr_addr.sa_family == AF_INET &&
+            reinterpret_cast<sockaddr_in*>(&ifr.ifr_addr)->sin_addr.s_addr == src4) {
+          best = idx;
+          break;
+        }
+        if (!first_up) first_up = idx;
+      }
+      close(s);
+      if (best <= 1 && first_up > 1) best = first_up;
+    }
+  }
   if (best > 1) return best;
   return fallback_p2p > 1 ? fallback_p2p : 0;
 }
@@ -2085,6 +2115,7 @@ uint32_t control_to_guest(int fd, msghdr& msg, uint8_t* dst, uint32_t room, bool
       uint32_t ifidx = 0;
       memcpy(&ifidx, pkt, 4);
       uint32_t gif = ifidx != 0 ? host_ifindex_to_guest(ifidx) : kInterfaceIndex;
+      if (ifidx > 1 && default_host_ifindex() <= 1) gif = kInterfaceIndex;
       if (ifidx != 0) memcpy(pkt, &gif, 4);
       v4m = rmask & (kRecvIpPktInfo | kRecvIpDstAddr | kRecvIpIf);
       if (!v4m) v4m = kRecvIpPktInfo;
@@ -2111,6 +2142,7 @@ uint32_t control_to_guest(int fd, msghdr& msg, uint8_t* dst, uint32_t room, bool
       memcpy(&ifidx, pkt6 + 16, 4);
       if (ifidx != 0) {
         uint32_t gif = host_ifindex_to_guest(ifidx);
+        if (ifidx > 1 && default_host_ifindex() <= 1) gif = kInterfaceIndex;
         memcpy(pkt6 + 16, &gif, 4);
       }
       uint8_t v6p = rmask & (kRecvIpv6PktInfo | kRecvIpv62292Pkt);
@@ -3142,7 +3174,16 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
         ip_mreqn mr{};
         memcpy(&mr.imr_multiaddr, gp<uint8_t>(a[3]), 4);
         memcpy(&mr.imr_address, gp<uint8_t>(a[3]) + 4, 4);
-        return host(setsockopt(fd, IPPROTO_IP, (opt == 12) ? 35 : 36, &mr, sizeof mr));
+        if (mr.imr_address.s_addr == 0) {
+          uint32_t h_en0 = default_host_ifindex();
+          if (h_en0 > 1) mr.imr_ifindex = static_cast<int>(h_en0);
+        }
+        int r = setsockopt(fd, IPPROTO_IP, (opt == 12) ? 35 : 36, &mr, sizeof mr);
+        if (r < 0 && mr.imr_ifindex != 0 && mr.imr_address.s_addr == 0) {
+          mr.imr_ifindex = 0;
+          r = setsockopt(fd, IPPROTO_IP, (opt == 12) ? 35 : 36, &mr, sizeof mr);
+        }
+        return host(r);
       }
       case 7:   // Darwin IP_RECVDSTADDR (XNU bsd/netinet/in.h) -> Linux IP_PKTINFO (8)
       case 20:  // Darwin IP_RECVIF (XNU bsd/netinet/in.h) -> Linux IP_PKTINFO (8)
