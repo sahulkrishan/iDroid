@@ -931,15 +931,18 @@ bool next_command(uint32_t after_seq, Command* out, uint32_t* new_cursor) {
   return true;
 }
 
-bool wait_for_report() {
+bool wait_for_report_until(std::chrono::steady_clock::time_point deadline) {
   using Clock = std::chrono::steady_clock;
-  const auto deadline = Clock::now() + std::chrono::seconds(2);
   while (g_shared->generation.load(std::memory_order_acquire) == 0) {
     const auto left = std::chrono::duration_cast<std::chrono::nanoseconds>(deadline - Clock::now()).count();
     if (left <= 0) return false;
     shm::wait(&g_shared->generation, 0, left);
   }
   return true;
+}
+
+bool wait_for_report() {
+  return wait_for_report_until(std::chrono::steady_clock::now() + std::chrono::seconds(2));
 }
 
 void report_scans(uint32_t scan_seq, const ScanEntry* entries, size_t count) {

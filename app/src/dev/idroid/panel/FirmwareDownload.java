@@ -24,6 +24,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
@@ -300,7 +301,7 @@ final class FirmwareDownload {
     private List<Member> plan() throws IOException {
         etag = null;
         long tailFrom = FirmwareRange.tailStart(device.ipswSize, 65536);
-        byte[] tail = get(tailFrom, (int) (device.ipswSize - tailFrom));  // also takes the archive's ETag, which later ranges are bound to
+        byte[] tail = get(tailFrom, (int) (device.ipswSize - tailFrom));  // also takes the archive's strong ETag, if any
         ByteBuffer b = ByteBuffer.wrap(tail).order(ByteOrder.LITTLE_ENDIAN);
         int eocd = -1;
         for (int i = tail.length - 22; i >= 0; i--)
@@ -460,7 +461,8 @@ final class FirmwareDownload {
         Thread[] workers = new Thread[n];
         for (int w = 0; w < n; w++) {
             workers[w] = new Thread(() -> {
-                byte[] buf = new byte[1 << 20];
+                // One heap buffer per worker, shared by its HTTP reads and positional writes.
+                ByteBuffer buf = ByteBuffer.allocate(128 << 10);
                 try {
                     for (int k; (k = next.getAndIncrement()) < todo.size(); ) {
                         if (stopped) throw new Stopped();
@@ -526,7 +528,7 @@ final class FirmwareDownload {
      * Chunk `i` of the member from where `got` says it stopped, written at the same offsets in
      * `out`, and put on `log` and in `got`: whole, or as far as it got if it ends sooner.
      */
-    private void fetchChunk(Member m, int i, long[] got, FileChannel out, FileOutputStream log, byte[] buf,
+    private void fetchChunk(Member m, int i, long[] got, FileChannel out, FileOutputStream log, ByteBuffer buf,
                             AtomicReference<IOException> failure) throws IOException {
         long start = got[i];
         long from = i * CHUNK, to = Math.min(m.compressedSize, from + CHUNK), at = from + start;
@@ -538,11 +540,13 @@ final class FirmwareDownload {
         try {
             HttpURLConnection c = open(m.data + at, m.data + to - 1);
             try (InputStream in = c.getInputStream()) {
-                for (int n; at < to && (n = in.read(buf, 0, (int) Math.min(buf.length, to - at))) > 0; ) {
+                byte[] bytes = buf.array();
+                for (int n; at < to && (n = in.read(bytes, 0, (int) Math.min(bytes.length, to - at))) > 0; ) {
                     if (stopped) throw new Stopped();
                     if (failure.get() != null) return;  // another chunk failed: this one goes on later
-                    ByteBuffer b = ByteBuffer.wrap(buf, 0, n);
-                    while (b.hasRemaining()) at += out.write(b, at);
+                    buf.clear();
+                    buf.limit(n);
+                    while (buf.hasRemaining()) at += out.write(buf, at);
                     addDone(n);
                 }
             } finally {
@@ -666,10 +670,11 @@ final class FirmwareDownload {
             if (code == 501)
                 throw new Failed("HTTP 501: the server does not support this request. Try another network or a local IPSW.", false);
             if (code != 206) throw new IOException("HTTP " + code);
-            if (!FirmwareRange.sameArchive(FirmwareRange.singleContentRange(c.getHeaderFields()),
+            Map<String, List<String>> headers = c.getHeaderFields();
+            if (!FirmwareRange.sameArchive(FirmwareRange.singleContentRange(headers),
                     device.ipswSize, from, to))
                 throw new Failed("the firmware on Apple's server is not the expected one", false);
-            if (etag == null) etag = c.getHeaderField("ETag");
+            if (etag == null) etag = FirmwareRange.strongETag(headers);
             return c;
         } catch (IOException e) {
             connections.remove(c);

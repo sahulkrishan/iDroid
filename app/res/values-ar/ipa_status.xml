@@ -1,0 +1,33 @@
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<resources>
+    <string name="ipa_history">سجل تثبيت ملفات IPA</string>
+    <string name="ipa_history_detail">نتائج التقدم والتسجيل والتراجع</string>
+    <string name="ipa_status_error">تعذّر حفظ حالة التثبيت.</string>
+    <string name="ipa_none">لا توجد عمليات تثبيت في هذه البيئة بعد.</string>
+    <string name="ipa_note">التسجيل لا يتحقق من التشغيل الأول. يمكنك إغلاق هذه اللوحة بينما يستمر التثبيت.</string>
+    <string name="ipa_queued_job">في قائمة الانتظار</string>
+    <string name="ipa_unpacking">جارٍ فك الحزمة</string>
+    <string name="ipa_waiting">في انتظار iOS</string>
+    <string name="ipa_checking">جارٍ فحص التطبيق</string>
+    <string name="ipa_moving">جارٍ استبدال حزمة التطبيق</string>
+    <string name="ipa_registering">جارٍ التسجيل في iOS</string>
+    <string name="ipa_installed">مسجَّل في iOS</string>
+    <string name="ipa_restoring">جارٍ استعادة الإصدار السابق</string>
+    <string name="ipa_restored">فشل التحديث · استُعيد الإصدار السابق</string>
+    <string name="ipa_recovery">الاستعادة معلّقة · أعد تشغيل iOS لإعادة المحاولة</string>
+    <string name="ipa_invalid">فشل التحقق من التطبيق</string>
+    <string name="ipa_failed">فشل التثبيت</string>
+    <string name="ipa_unpack_failed">فشل فك الحزمة</string>
+    <string name="ipa_interrupted">انقطع فك الحزمة · اختر ملف IPA مرة أخرى</string>
+    <string name="ipa_unpacked">فُكّت حزمة %1$s</string>
+    <string name="ipa_result_unknown">في انتظار نتيجة التثبيت</string>
+    <string name="ipa_move_reason">تعذّر نقل حزمة التطبيق.</string>
+    <string name="ipa_register_reason">تعذّر على LaunchServices تسجيل التطبيق.</string>
+    <string name="ipa_interrupted_reason">انقطع التثبيت.</string>
+    <string name="ipa_bad_executable">الملف التنفيذي للتطبيق مفقود أو غير مكتمل.</string>
+    <string name="ipa_no_arm64">هذا التطبيق لا يدعم ARM64. اختر إصدارًا مبنيًا لـ ARM64.</string>
+    <string name="ipa_store_encrypted">هذا التطبيق مشفَّر من App Store. اختر إصدارًا غير مشفَّر من المطوّر.</string>
+    <string name="ipa_bad_info">بيانات التطبيق الوصفية في Info.plist مفقودة أو غير صالحة.</string>
+    <string name="ipa_bad_payload">يجب أن يحتوي Payload على تطبيق واحد بالضبط.</string>
+    <string name="ipa_no_receipt">نتيجة التثبيت غير متاحة. تحقّق من الشاشة الرئيسية.</string>
+</resources>

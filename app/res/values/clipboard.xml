@@ -2,9 +2,12 @@
 <resources>
     <string name="clip_send">Send text to iOS</string>
     <string name="clip_get">Copy text from iOS</string>
+    <string name="clip_send_mac">Copy Android text to the Mac clipboard</string>
+    <string name="clip_get_mac">Copy Mac text to the Android clipboard</string>
     <string name="clip_ok">Text copied</string>
     <string name="clip_failed">No text or clipboard unavailable</string>
     <string name="clip_long">Text exceeds 4087 UTF-8 bytes</string>
+    <string name="clip_long_mac">Text exceeds 65,534 UTF-8 bytes</string>
     <string name="clip_title">Clipboard</string>
     <string name="clip_detail">Transfer plain text through iDroid Assistant</string>
 </resources>

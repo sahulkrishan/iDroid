@@ -50,20 +50,56 @@ public class BootStatsTest {
         expect(next, 560001, null);
     }
 
+    private static void checkPanelSpec(String base, java.util.List<String> extra, String expected) {
+        String got = BootStats.resolvePanelSpec(base, extra);
+        if (!expected.equals(got))
+            throw new AssertionError("panel spec for " + extra + ": expected " + expected + " got " + got);
+    }
+
     public static void main(String[] args) {
         slowBoot();
+        java.util.List<String> filtered = BootStats.withoutPhonePackageFlags(java.util.Arrays.asList(
+                "--sileo", "--guest-env", "VALUE=--tweaks", "--tweaks", "--gpu", "@host",
+                "/bin/example", "--sileo"));
+        if (!filtered.equals(java.util.Arrays.asList("--guest-env", "VALUE=--tweaks",
+                "--gpu", "@host", "/bin/example", "--sileo")))
+            throw new AssertionError("phone-only flags must not leak to iPad or consume option values");
+        for (String flag : new String[]{"--avc-decoder", "--hevc-decoder", "--vp9-decoder", "--av1-decoder", "--pacga-trap"}) {
+            filtered = BootStats.withoutPhonePackageFlags(java.util.Arrays.asList(
+                    flag, "--sileo", "--tweaks", "--gpu", "@host"));
+            if (!filtered.equals(java.util.Arrays.asList(flag, "--gpu", "@host")))
+                throw new AssertionError("package flags after " + flag + " must be removed");
+        }
         if (!BootStats.requestsGpu(java.util.Arrays.asList("ikernel", "--root", "dir", "--gpu", "@host")))
             throw new AssertionError("GPU host");
-        if (!BootStats.requestsGpu(java.util.Arrays.asList("ikernel", "--no-qos-nice", "--gpu", "@host")))
-            throw new AssertionError("GPU host after a flag without a value");
+        if (!BootStats.requestsGpu(java.util.Arrays.asList("ikernel", "--sileo", "--gpu", "@host")))
+            throw new AssertionError("GPU after package flag");
+        if (!BootStats.requestsGpu(java.util.Arrays.asList("ikernel", "--sileo", "--tweaks", "--gpu", "@host")))
+            throw new AssertionError("GPU after tweak flag");
+        for (String flag : new String[]{"--no-qos-nice", "--pacga-trap", "--avc-decoder", "--hevc-decoder",
+                "--vp9-decoder", "--av1-decoder"}) {
+            if (BootStats.optionWidth(flag) != 1) throw new AssertionError("expected width 1 for " + flag);
+            if (!BootStats.requestsGpu(java.util.Arrays.asList("ikernel", flag, "--gpu", "@host")))
+                throw new AssertionError("GPU host after " + flag);
+            if (!BootStats.requestsGpu(java.util.Arrays.asList("ikernel", "--only", flag, "--gpu", "@host")))
+                throw new AssertionError("GPU host after value " + flag);
+            for (String[] command : new String[][]{
+                    {"ikernel", flag, "--only", "--gpu", "--refresh", "60"},
+                    {"ikernel", "--only", flag, "/bin/example", "--gpu", "socket"},
+                    {"ikernel", flag, "/bin/example", "--gpu", "socket"},
+                    {"ikernel", "--gpu", "@host", flag, "--gpu", ""}
+            }) {
+                if (BootStats.requestsGpu(java.util.Arrays.asList(command)))
+                    throw new AssertionError("CPU mode with " + flag);
+            }
+        }
+        for (String opt : new String[]{"--gpu", "--serial", "--only", null}) {
+            if (BootStats.optionWidth(opt) != 2) throw new AssertionError("expected width 2 for " + opt);
+        }
         for (String[] command : new String[][]{
-                {"ikernel", "--no-qos-nice", "--only", "--gpu", "--refresh", "60"},
-                {"ikernel", "--only", "--no-qos-nice", "/bin/example", "--gpu", "socket"},
-                {"ikernel", "--no-qos-nice", "/bin/example", "--gpu", "socket"},
                 {"ikernel", "--root", "dir", "/bin/example", "--gpu", "socket"},
                 {"ikernel", "--only", "--gpu", "--refresh", "60"},
                 {"ikernel", "--gpu-not", "camera", "--gpu-record", "file"},
-                {"ikernel", "--gpu", "@host", "--no-qos-nice", "--gpu", ""},
                 {"ikernel", "--gpu"},
                 {"ikernel", "--gpu", ""}
         }) {
@@ -91,6 +127,40 @@ public class BootStatsTest {
             throw new AssertionError("stale sample after resume");
         b.sample(11100, 60, 60);
         if (b.fps != 20 || b.displayHz != 60 || b.first != 2100) throw new AssertionError();
+
+        // Effective macOS panel spec: last valid --panel before the program wins, like kernel/main.cpp.
+        String base = "2560x1920@440";
+        checkPanelSpec(base, java.util.Collections.<String>emptyList(), base);
+        checkPanelSpec(base, java.util.Arrays.asList("--panel", "1920x1080@160"), "1920x1080@160");
+        checkPanelSpec(base, java.util.Arrays.asList(
+                "--panel", "1920x1080@160", "--panel", "2560x1600@227"), "2560x1600@227");
+        checkPanelSpec(base, java.util.Arrays.asList(
+                "--panel", "1920x1080@160", "--panel", "10x10@160"), "1920x1080@160");
+        checkPanelSpec(base, java.util.Arrays.asList("--panel", "1920x1080"), "1920x1080@440");
+        checkPanelSpec(base, java.util.Arrays.asList("--panel", "1920x1080@50"), "1920x1080@440");
+        checkPanelSpec(base, java.util.Arrays.asList("--panel", "1920x1080@abc"), "1920x1080@440");
+        checkPanelSpec(base, java.util.Arrays.asList("--panel", "5000x1080@160"), base);
+        checkPanelSpec(base, java.util.Arrays.asList("--panel"), base);
+        checkPanelSpec(base, java.util.Arrays.asList(
+                "--sileo", "--panel", "1920x1080@160"), "1920x1080@160");
+        checkPanelSpec(base, java.util.Arrays.asList(
+                "--only", "--panel", "1920x1080@160"), base);
+        checkPanelSpec(base, java.util.Arrays.asList(
+                "/bin/example", "--panel", "1920x1080@160"), base);
+
+        // Restart comparison: an unchanged persistent override must not prompt a restart.
+        java.util.List<String> persistentOverride =
+                java.util.Arrays.asList("--panel", "1920x1080@160");
+        String runningOverride = BootStats.resolvePanelSpec(base, persistentOverride);
+        String nextOverride = BootStats.resolvePanelSpec(base, persistentOverride);
+        if (BootStats.macDesktopRestartNeeded(runningOverride, nextOverride))
+            throw new AssertionError("unchanged persistent --panel override prompted a restart");
+        if (!BootStats.macDesktopRestartNeeded(runningOverride, base))
+            throw new AssertionError("changing the desktop preset must prompt a restart");
+        if (BootStats.macDesktopRestartNeeded(null, base))
+            throw new AssertionError("not running: open without a restart prompt");
+        if (!BootStats.macDesktopRestartNeeded("", base))
+            throw new AssertionError("unknown running spec: offer the restart prompt");
         System.out.println("BootStats OK");
     }
 }

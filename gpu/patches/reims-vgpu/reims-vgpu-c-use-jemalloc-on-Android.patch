@@ -1,0 +1,208 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: eepytofu <100450669+eepytofu@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 03:28:39 +0000
+Subject: [PATCH] reims-vgpu-c: use jemalloc on Android
+
+Enable tikv-jemallocator as the global allocator in reims-vgpu-c on
+x86_64 and aarch64 Android while leaving Linux (x86_64 only) and macOS
+(aarch64) untouched. This routes cross-thread command-buffer allocations
+and frees in libreims_vgpu.so through prefixed jemalloc (_rjem_*)
+instead of Bionic Scudo.
+
+On Android, enable tikv-jemallocator's disable_initial_exec_tls feature
+so dynamically loaded shared libraries do not consume static TLS slots,
+and provide a libgcc.a linker-script shim in build.rs pointing at
+libunwind and Clang's compiler-rt builtins so NDK r23+ links
+tikv-jemalloc-sys's -lgcc directive cleanly, failing the build loudly
+if compiler discovery or shim creation fails.
+
+Upstream-Status: Pending
+Signed-off-by: eepytofu <100450669+eepytofu@users.noreply.github.com>
+---
+ crates/reims-vgpu-c/Cargo.toml |   8 ++-
+ crates/reims-vgpu-c/build.rs   | 113 ++++++++++++++++++++++++++++++++-
+ crates/reims-vgpu-c/src/lib.rs |  20 +++---
+ 3 files changed, 130 insertions(+), 11 deletions(-)
+
+diff --git a/crates/reims-vgpu-c/Cargo.toml b/crates/reims-vgpu-c/Cargo.toml
+index e5725f9fa89db1de0f1b416199893d847192ad9c..f12aff05878c4e66e8d420876fd87a66f3855b1e 100644
+--- a/crates/reims-vgpu-c/Cargo.toml
++++ b/crates/reims-vgpu-c/Cargo.toml
+@@ -37,10 +37,14 @@ log.workspace = true
+ [target.'cfg(unix)'.dependencies]
+ libc.workspace = true
+ 
+-[target.'cfg(any(all(any(target_os = "linux", target_os = "android"), target_arch = "x86_64"), all(target_os = "macos", target_arch = "aarch64")))'.dependencies]
+-# The library's global allocator on the two targets that ship (lib.rs).
++[target.'cfg(any(all(target_os = "linux", target_arch = "x86_64"), all(target_os = "macos", target_arch = "aarch64")))'.dependencies]
++# The library's global allocator on the targets that ship (lib.rs).
+ tikv-jemallocator.workspace = true
+ 
++[target.'cfg(all(target_os = "android", any(target_arch = "x86_64", target_arch = "aarch64")))'.dependencies]
++# Android loads libreims_vgpu.so dynamically; avoid initial-exec TLS slots.
++tikv-jemallocator = { workspace = true, features = ["disable_initial_exec_tls"] }
++
+ [target.'cfg(target_os = "macos")'.dependencies]
+ # `exception::catch` around every call of a host function (`ffi::host_call`, `ffi/catch/macos.rs`).
+ objc2.workspace = true
+diff --git a/crates/reims-vgpu-c/build.rs b/crates/reims-vgpu-c/build.rs
+index ff9a4c13a577034f26c3923f2bdacc3e7f1e9317..62acd41be1465d94300ac3b9c23fb7b8d1a6423d 100644
+--- a/crates/reims-vgpu-c/build.rs
++++ b/crates/reims-vgpu-c/build.rs
+@@ -27,12 +27,123 @@ const SOURCES: [&str; 7] = [
+     "crates/reims-vgpu-window",
+ ];
+ 
+-fn main() {
++fn main() -> Result<(), String> {
+     println!("cargo:rerun-if-changed=build.rs");
+     stamp();
+     if std::env::var("CARGO_CFG_TARGET_OS").is_ok_and(|os| os == "macos") {
+         println!("cargo:rustc-cdylib-link-arg=-Wl,-install_name,@rpath/libreims_vgpu_c.dylib");
+     }
++    if std::env::var("CARGO_CFG_TARGET_OS").is_ok_and(|os| os == "android")
++        && std::env::var("CARGO_CFG_TARGET_ARCH")
++            .is_ok_and(|arch| matches!(arch.as_str(), "x86_64" | "aarch64"))
++    {
++        android_libgcc_compat()?;
++    }
++    Ok(())
++}
++
++/// Provides a `libgcc.a` linker-script shim for Android NDK r23+, where `libgcc.a` was removed
++/// in favour of `libunwind` and compiler-rt builtins while `tikv-jemalloc-sys` still emits
++/// `-lgcc`. Rust passes `-nodefaultlibs`, so the shim must also pull in compiler-rt builtins
++/// for C outline-atomic helpers (`__aarch64_*`) referenced by jemalloc.
++fn android_libgcc_compat() -> Result<(), String> {
++    let out_dir = std::env::var_os("OUT_DIR")
++        .filter(|v| !v.is_empty())
++        .ok_or_else(|| "android_libgcc_compat: OUT_DIR is not set".to_owned())?;
++    let target = std::env::var("TARGET")
++        .map_err(|e| format!("android_libgcc_compat: TARGET is not set: {e}"))?;
++    if target.is_empty() {
++        return Err("android_libgcc_compat: TARGET is empty".to_owned());
++    }
++    let target_under = target.replace('-', "_");
++    let target_upper = target_under.to_ascii_uppercase();
++    let cc_keys = [
++        format!("CC_{target}"),
++        format!("CC_{target_under}"),
++        "TARGET_CC".to_owned(),
++        format!("CARGO_TARGET_{target_upper}_LINKER"),
++        "CC".to_owned(),
++    ];
++    for key in &cc_keys {
++        println!("cargo:rerun-if-env-changed={key}");
++    }
++    let Some((cc_key, cc)) = cc_keys.iter().find_map(|key| {
++        std::env::var_os(key)
++            .filter(|v| !v.is_empty())
++            .map(|v| (key.as_str(), v))
++    }) else {
++        return Err(format!(
++            "android_libgcc_compat: no Android C compiler found in {}",
++            cc_keys.join(", ")
++        ));
++    };
++
++    let cc_display = std::path::Path::new(&cc).display();
++    let output = std::process::Command::new(&cc)
++        .arg("--print-libgcc-file-name")
++        .output()
++        .map_err(|e| {
++            format!(
++                "android_libgcc_compat: failed to run {cc_display} ({cc_key}) \
++                 --print-libgcc-file-name: {e}"
++            )
++        })?;
++    if !output.status.success() {
++        let stderr = String::from_utf8_lossy(&output.stderr);
++        return Err(format!(
++            "android_libgcc_compat: {cc_display} ({cc_key}) --print-libgcc-file-name failed \
++             ({}): {}",
++            output.status,
++            stderr.trim()
++        ));
++    }
++    let stdout = String::from_utf8(output.stdout).map_err(|e| {
++        format!(
++            "android_libgcc_compat: {cc_display} ({cc_key}) --print-libgcc-file-name returned \
++             non-UTF-8 output: {e}"
++        )
++    })?;
++    let builtins = stdout.trim().replace('\\', "/");
++    if builtins.is_empty() {
++        return Err(format!(
++            "android_libgcc_compat: {cc_display} ({cc_key}) --print-libgcc-file-name returned \
++             an empty path"
++        ));
++    }
++    let builtins_path = std::path::Path::new(&builtins);
++    if !builtins_path.is_file() {
++        return Err(format!(
++            "android_libgcc_compat: {cc_display} ({cc_key}) --print-libgcc-file-name returned \
++             non-existent archive {builtins:?}"
++        ));
++    }
++
++    // Older NDKs that still ship a real `libgcc.a` need no shim.
++    if builtins_path
++        .file_name()
++        .is_some_and(|name| name == "libgcc.a")
++    {
++        return Ok(());
++    }
++
++    let compat = std::path::PathBuf::from(out_dir).join("android-libgcc-compat");
++    std::fs::create_dir_all(&compat).map_err(|e| {
++        format!(
++            "android_libgcc_compat: failed to create {}: {e}",
++            compat.display()
++        )
++    })?;
++    let shim = compat.join("libgcc.a");
++    let script = format!("INPUT(-lunwind \"{builtins}\")\n");
++    std::fs::write(&shim, script).map_err(|e| {
++        format!(
++            "android_libgcc_compat: failed to write {}: {e}",
++            shim.display()
++        )
++    })?;
++    println!("cargo:rerun-if-changed={builtins}");
++    println!("cargo:rustc-link-search=native={}", compat.display());
++    Ok(())
+ }
+ 
+ /// Stamps the library with the commit its tree is at (`src/build_stamp.rs`), as
+diff --git a/crates/reims-vgpu-c/src/lib.rs b/crates/reims-vgpu-c/src/lib.rs
+index bfdd0480a9fa48509de238b6cf0cbbaa4d8a410d..2d7059ea5bcf5f3df37b9c994179668bffe4646a 100644
+--- a/crates/reims-vgpu-c/src/lib.rs
++++ b/crates/reims-vgpu-c/src/lib.rs
+@@ -39,15 +39,19 @@ mod table;
+ 
+ pub use status::RvgStatus;
+ 
+-/// The library's allocator on the targets that ship, x86-64 Linux and arm64 macOS: jemalloc, for
+-/// every Rust allocation in the library, metal2vulkan's runtime's among them. A command queue's
+-/// threads allocate memory that the runtime's threads free, and glibc's allocator refills its
+-/// arena for each such block on the allocating thread (measured on an Iris Xe with jemalloc
+-/// preloaded into all of QEMU: a drag at 36 frames/s under glibc, 42 under jemalloc). Its
+-/// symbols are prefixed (`_rjem_`), so the host's C code and the drivers keep the system's
+-/// `malloc`, and no block crosses between the two: the host is handed no block.
++/// The library's allocator on the targets that ship (x86-64 Linux, arm64 macOS, and x86-64/arm64
++/// Android): jemalloc, for every Rust allocation in the library, metal2vulkan's runtime's among
++/// them. A command queue's threads allocate memory that the runtime's threads free, and glibc's
++/// allocator refills its arena for each such block on the allocating thread (measured on an Iris
++/// Xe with jemalloc preloaded into all of QEMU: a drag at 36 frames/s under glibc, 42 under
++/// jemalloc). Its symbols are prefixed (`_rjem_`), so the host's C code and the drivers keep the
++/// system's `malloc`, and no block crosses between the two: the host is handed no block.
+ #[cfg(any(
+-    all(any(target_os = "linux", target_os = "android"), target_arch = "x86_64"),
++    all(target_os = "linux", target_arch = "x86_64"),
++    all(
++        target_os = "android",
++        any(target_arch = "x86_64", target_arch = "aarch64"),
++    ),
+     all(target_os = "macos", target_arch = "aarch64")
+ ))]
+ #[global_allocator]

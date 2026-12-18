@@ -1,0 +1,233 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Misaka-Zhao <129380099+Misaka-Zhao@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 19:47:59 +0800
+Subject: [PATCH] Prefer ordered input attachments over bare feedback-loop
+ dynamic rendering
+
+Drivers that expose both VK_EXT_attachment_feedback_loop_layout and
+VK_EXT_rasterization_order_attachment_access without coherent
+VK_EXT_shader_tile_image (such as Mesa Turnip on Adreno 6xx/7xx)
+previously selected feedback-loop dynamic rendering while disabling
+RasterizationOrderColorAttachmentAccess.
+
+That combination fell between both extended-range blend paths:
+shader-emulated blending (plan_shader_blend) requires populated
+subpass input_attachments, which dynamic rendering leaves empty, while
+bare feedback-loop pipelines force Turnip out of GMEM into SYSMEM and
+cannot read in rasterization order within a draw.
+
+When VK_EXT_rasterization_order_attachment_access is available and
+coherent accelerated VK_EXT_shader_tile_image is not, withhold
+ATTACHMENT_READ_EXTENSIONS so the runtime takes the ordered own-inputs
+VkRenderPass path instead. Devices with coherent shader_tile_image
+(e.g. PowerVR) and devices without raster_order retain feedback-loop
+dynamic rendering unchanged.
+
+Upstream-Status: Pending
+Signed-off-by: Misaka-Zhao <129380099+Misaka-Zhao@users.noreply.github.com>
+---
+ crates/metal2vulkan-runtime/src/floor.rs      |  33 ++++--
+ .../metal2vulkan-runtime/src/tests/floor.rs   | 112 ++++++++++++++++++
+ 2 files changed, 133 insertions(+), 12 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/floor.rs b/crates/metal2vulkan-runtime/src/floor.rs
+index 7e193b550f85bb3ea94a49f7152b419f67d2403e..da78890168016beefe4893eb78531ec14fb6db26 100644
+--- a/crates/metal2vulkan-runtime/src/floor.rs
++++ b/crates/metal2vulkan-runtime/src/floor.rs
+@@ -1502,9 +1502,12 @@ pub struct Capabilities {
+     /// and sets the loop's enable, which every render pipeline takes as dynamic state, to the
+     /// colour aspect where it reads an attachment through the loop and to none elsewhere; a read
+     /// at its fragments' own pixels after draws Metal orders before it waits on one by-region
+-    /// barrier inside the rendering, which local reads allow. Without all three, every pass
+-    /// renders through a render pass object and draws can read through input attachments or
+-    /// a copy of the image.
++    /// barrier inside the rendering, which local reads allow. Withheld when
++    /// [`raster_order`](Self::raster_order) holds without
++    /// [`tile_image_color_read`](Self::tile_image_color_read), so ordered subpass input
++    /// attachments take precedence over bare feedback-loop dynamic rendering. Without all three,
++    /// every pass renders through a render pass object and draws can read through input
++    /// attachments or a copy of the image.
+     pub feedback_loop: bool,
+     /// [`feedback_loop`](Self::feedback_loop) holds and the device lists
+     /// [`TILE_IMAGE_EXTENSIONS`], reports `shaderTileImageColorReadAccess` and reports
+@@ -1533,7 +1536,7 @@ pub struct Capabilities {
+     /// `VkPipeline`s a link of them without link-time optimization. Where it is false, each of a
+     /// content's `VkPipeline`s is made whole.
+     pub pipeline_libraries: bool,
+-    /// The device lacks the feedback loop, lists [`RASTER_ORDER_EXTENSIONS`] and reports
++    /// The device lacks coherent tile-image reads, lists [`RASTER_ORDER_EXTENSIONS`] and reports
+     /// `rasterizationOrderColorAttachmentAccess`, which device creation then enables: a fragment
+     /// function's `[[color(n)]]` read in place through an input attachment sees the colour writes
+     /// of earlier primitives of its own draw at its pixel, as Metal orders it. Where it does not
+@@ -2034,14 +2037,9 @@ pub(crate) fn decide_under(device: &Queried, small: bool) -> Result<Capabilities
+     // The floor's limits hold the sampled-texture array's second elements
+     // (`arrays::SAMPLED_ELEMENTS`): every device that meets it reads attachments.
+     let attachment_reads = true;
+-    let feedback_loop = ATTACHMENT_READ_EXTENSIONS.iter().all(|&name| listed(name))
++    let feedback_loop_supported = ATTACHMENT_READ_EXTENSIONS.iter().all(|&name| listed(name))
+         && (ATTACHMENT_READS.iter()).all(|feature| *(feature.field)(&mut reported) == vk::TRUE);
+-    if feedback_loop {
+-        for feature in ATTACHMENT_READS {
+-            *(feature.field)(&mut features) = vk::TRUE;
+-        }
+-    }
+-    let tile_image_color_read = feedback_loop
++    let tile_image_color_read = feedback_loop_supported
+         && TILE_IMAGE_EXTENSIONS.iter().all(|&name| listed(name))
+         && (TILE_IMAGE.iter()).all(|feature| *(feature.field)(&mut reported) == vk::TRUE)
+         && device
+@@ -2060,7 +2058,7 @@ pub(crate) fn decide_under(device: &Queried, small: bool) -> Result<Capabilities
+             *(feature.field)(&mut features) = vk::TRUE;
+         }
+     }
+-    let raster_order = !feedback_loop
++    let raster_order = !tile_image_color_read
+         && RASTER_ORDER_EXTENSIONS.iter().all(|&name| listed(name))
+         && (RASTER_ORDER.iter()).all(|feature| *(feature.field)(&mut reported) == vk::TRUE);
+     if raster_order {
+@@ -2068,6 +2066,17 @@ pub(crate) fn decide_under(device: &Queried, small: bool) -> Result<Capabilities
+             *(feature.field)(&mut features) = vk::TRUE;
+         }
+     }
++    // Without coherent tile-image reads, prefer ordered subpass input attachments over the
++    // attachment feedback loop: the own-inputs render pass keeps in-place framebuffer fetches in
++    // primitive order without restarting rendering or disabling GMEM on tiled drivers (such as
++    // Mesa Turnip), and supplies the ordered input attachments required for shader-emulated
++    // extended-range blends.
++    let feedback_loop = feedback_loop_supported && (tile_image_color_read || !raster_order);
++    if feedback_loop {
++        for feature in ATTACHMENT_READS {
++            *(feature.field)(&mut features) = vk::TRUE;
++        }
++    }
+     let border_swizzle = BORDER_SWIZZLE_EXTENSIONS.iter().all(|&name| listed(name))
+         && (BORDER_SWIZZLE.iter()).all(|feature| *(feature.field)(&mut reported) == vk::TRUE);
+     if border_swizzle {
+diff --git a/crates/metal2vulkan-runtime/src/tests/floor.rs b/crates/metal2vulkan-runtime/src/tests/floor.rs
+index 1d051d896e932e05c15d5b1de2631551f8b19a82..9cf994fd5916e07c65fc0b3571cdcbe1579c695c 100644
+--- a/crates/metal2vulkan-runtime/src/tests/floor.rs
++++ b/crates/metal2vulkan-runtime/src/tests/floor.rs
+@@ -3109,7 +3109,19 @@ fn raster_order_requires_colour_access_and_the_render_pass_path() {
+     // The feedback layout and dynamic state alone still leave the render pass in use.
+     device.features.local_read.dynamic_rendering_local_read = vk::FALSE;
+     check(&device, true);
++    // Bare feedback-loop dynamic rendering (without coherent tile images) still yields to ordered
++    // input attachments.
+     device.features.local_read.dynamic_rendering_local_read = vk::TRUE;
++    check(&device, true);
++    // Coherent accelerated shader_tile_image takes dynamic rendering and turns raster_order off.
++    device
++        .extensions
++        .push(ash::ext::shader_tile_image::NAME.to_owned());
++    device
++        .features
++        .tile_image
++        .shader_tile_image_color_read_access = vk::TRUE;
++    device.tile_image.shader_tile_image_coherent_read_accelerated = vk::TRUE;
+     check(&device, false);
+ }
+ 
+@@ -3337,3 +3349,103 @@ fn fetch_elements_follows_available_descriptor_headroom() {
+     native.vulkan12.max_per_stage_update_after_bind_resources -= 1;
+     assert_eq!(check_c(&native), (true, 0));
+ }
++
++/// A driver reporting both `ATTACHMENT_READ_EXTENSIONS` and
++/// `VK_EXT_rasterization_order_attachment_access` without coherent `VK_EXT_shader_tile_image`
++/// (such as Mesa Turnip on Adreno 6xx/7xx) takes ordered subpass input attachments instead of
++/// bare feedback-loop dynamic rendering, while coherent tile-image reads keep dynamic rendering.
++#[test]
++fn ordered_input_attachments_preferred_over_bare_feedback_loop() {
++    use metal2vulkan::device::{VkExtension, VkFeature};
++    let mut device = at_the_floor();
++    device
++        .extensions
++        .extend((ATTACHMENT_READ_EXTENSIONS.iter()).map(|&name| name.to_owned()));
++    for feature in ATTACHMENT_READS {
++        *(feature.field)(&mut device.features) = vk::TRUE;
++    }
++    device
++        .extensions
++        .push(ash::ext::rasterization_order_attachment_access::NAME.to_owned());
++    device
++        .features
++        .raster_order
++        .rasterization_order_color_attachment_access = vk::TRUE;
++
++    let caps = decide(&device).unwrap_or_else(|below| panic!("{below}"));
++    assert!(!caps.feedback_loop);
++    assert!(caps.raster_order);
++    assert!(!caps.tile_image_color_read);
++    assert_eq!(
++        caps.features.feedback_loop.attachment_feedback_loop_layout,
++        vk::FALSE
++    );
++    assert_eq!(
++        caps.features
++            .feedback_loop_dynamic
++            .attachment_feedback_loop_dynamic_state,
++        vk::FALSE
++    );
++    assert_eq!(
++        caps.features.local_read.dynamic_rendering_local_read,
++        vk::FALSE
++    );
++    assert_eq!(
++        caps.features
++            .raster_order
++            .rasterization_order_color_attachment_access,
++        vk::TRUE
++    );
++    for ext in ATTACHMENT_READ_EXTENSIONS {
++        assert!(!caps.extensions.contains(ext));
++    }
++    assert!(caps
++        .extensions
++        .contains(&ash::ext::rasterization_order_attachment_access::NAME));
++    let enables = crate::floor::shader_enables(&caps);
++    assert!(!enables
++        .features
++        .contains(&VkFeature::AttachmentFeedbackLoopLayout));
++    assert!(!enables
++        .extensions
++        .contains(&VkExtension::ExtAttachmentFeedbackLoopLayout));
++    assert!(!enables
++        .features
++        .contains(&VkFeature::DynamicRenderingLocalRead));
++    assert!(!enables
++        .extensions
++        .contains(&VkExtension::KhrDynamicRenderingLocalRead));
++    assert!(enables
++        .features
++        .contains(&VkFeature::RasterizationOrderColorAttachmentAccess));
++    assert!(enables
++        .extensions
++        .contains(&VkExtension::ExtRasterizationOrderAttachmentAccess));
++
++    // Unaccelerated shader_tile_image still prefers ordered input attachments.
++    device
++        .extensions
++        .push(ash::ext::shader_tile_image::NAME.to_owned());
++    device
++        .features
++        .tile_image
++        .shader_tile_image_color_read_access = vk::TRUE;
++    device.tile_image.shader_tile_image_coherent_read_accelerated = vk::FALSE;
++    let unaccel = decide(&device).unwrap_or_else(|below| panic!("{below}"));
++    assert!(!unaccel.feedback_loop);
++    assert!(unaccel.raster_order);
++    assert!(!unaccel.tile_image_color_read);
++
++    // Coherent accelerated shader_tile_image takes dynamic rendering with tile-image reads.
++    device.tile_image.shader_tile_image_coherent_read_accelerated = vk::TRUE;
++    let tiled = decide(&device).unwrap_or_else(|below| panic!("{below}"));
++    assert!(tiled.feedback_loop);
++    assert!(tiled.tile_image_color_read);
++    assert!(!tiled.raster_order);
++    for ext in ATTACHMENT_READ_EXTENSIONS {
++        assert!(tiled.extensions.contains(ext));
++    }
++    assert!(tiled
++        .extensions
++        .contains(&ash::ext::shader_tile_image::NAME));
++}

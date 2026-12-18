@@ -1,0 +1,134 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: weishu <twsxtd@gmail.com>
+Date: Thu, 17 Dec 2026 13:09:47 +0800
+Subject: [PATCH] Runtime: only export SYNC_FD when timeline WAIT_ANY
+ busy-spins
+
+Exporting a SYNC_FD fence on every queue submission adds per-submit
+fd allocation, SELinux ioctl checks, and sync_file spinlock contention
+on drivers whose vkWaitSemaphores(WAIT_ANY) already sleeps cleanly in
+the kernel.
+
+Probe vkWaitSemaphores(WAIT_ANY) over [progress, wake] once for 3 ms
+during init_sync_wait() and measure CLOCK_THREAD_CPUTIME_ID against
+CLOCK_MONOTONIC. Enable SYNC_FD + eventfd waiting only when the driver
+actually consumes significant CPU spinning (such as Mesa Turnip KGSL
+with wait_many == NULL) or returns unexpectedly.
+
+Upstream-Status: Pending
+Signed-off-by: weishu <twsxtd@gmail.com>
+---
+ crates/metal2vulkan-runtime/src/complete.rs | 86 +++++++++++++++++++++
+ 1 file changed, 86 insertions(+)
+
+diff --git a/crates/metal2vulkan-runtime/src/complete.rs b/crates/metal2vulkan-runtime/src/complete.rs
+index 26f3ec803d8e1b079556c3e39af9c2f187c89c0b..45a39195d5dbd8dc6f6831be46455f8a252ae7d6 100644
+--- a/crates/metal2vulkan-runtime/src/complete.rs
++++ b/crates/metal2vulkan-runtime/src/complete.rs
+@@ -387,6 +387,12 @@ impl Done {
+         {
+             return;
+         }
++        // Only pay per-submit SYNC_FD export/close overhead when the driver's timeline
++        // `vkWaitSemaphores(WAIT_ANY)` actually busy-spins on CPU (e.g. Mesa Turnip KGSL
++        // with `wait_many == NULL`).
++        if !wait_any_spins(device, self.progress, self.wake) {
++            return;
++        }
+         // SAFETY: `eventfd` creates a new non-blocking cloexec fd.
+         let wake_raw = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
+         if wake_raw < 0 {
+@@ -1455,6 +1461,65 @@ fn nanos(duration: Duration) -> u64 {
+     u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX)
+ }
+ 
++#[cfg(any(test, target_os = "linux", target_os = "android"))]
++const WAIT_ANY_PROBE_NS: u64 = 3_000_000;
++#[cfg(any(test, target_os = "linux", target_os = "android"))]
++const WAIT_ANY_SPIN_CPU_NS: u64 = 500_000;
++
++/// Returns `true` when a `WAIT_ANY` timeout probe appears to have busy-spun on CPU rather than
++/// sleeping in the kernel.
++#[cfg(any(test, target_os = "linux", target_os = "android"))]
++fn wait_any_probe_spun(wall_ns: u64, cpu_ns: u64) -> bool {
++    if wall_ns < WAIT_ANY_PROBE_NS / 3 {
++        return true;
++    }
++    cpu_ns >= WAIT_ANY_SPIN_CPU_NS || cpu_ns.saturating_mul(4) >= wall_ns
++}
++
++#[cfg(any(target_os = "linux", target_os = "android"))]
++fn clock_ns(clock: libc::clockid_t) -> Option<u64> {
++    let mut ts = libc::timespec {
++        tv_sec: 0,
++        tv_nsec: 0,
++    };
++    // SAFETY: `ts` is a valid writable `timespec` for `clock_gettime`.
++    if unsafe { libc::clock_gettime(clock, &raw mut ts) } != 0 {
++        return None;
++    }
++    let sec = u64::try_from(ts.tv_sec).ok()?;
++    let nsec = u64::try_from(ts.tv_nsec).ok()?;
++    sec.checked_mul(1_000_000_000)?.checked_add(nsec)
++}
++
++/// Probes once at device creation whether `vkWaitSemaphores(WAIT_ANY)` over `[progress, wake]`
++/// busy-spins on CPU versus sleeping in the kernel.
++#[cfg(any(target_os = "linux", target_os = "android"))]
++fn wait_any_spins(device: &ash::Device, progress: vk::Semaphore, wake: vk::Semaphore) -> bool {
++    let semaphores = [progress, wake];
++    let values = [1u64, 1u64];
++    let wait = vk::SemaphoreWaitInfo::default()
++        .flags(vk::SemaphoreWaitFlags::ANY)
++        .semaphores(&semaphores)
++        .values(&values);
++    let (Some(wall_start), Some(cpu_start)) = (
++        clock_ns(libc::CLOCK_MONOTONIC),
++        clock_ns(libc::CLOCK_THREAD_CPUTIME_ID),
++    ) else {
++        return true;
++    };
++    // SAFETY: `progress` and `wake` are live timeline semaphores on `device` at initial value 0.
++    let result = unsafe { device.wait_semaphores(&wait, WAIT_ANY_PROBE_NS) };
++    let (Some(wall_end), Some(cpu_end)) = (
++        clock_ns(libc::CLOCK_MONOTONIC),
++        clock_ns(libc::CLOCK_THREAD_CPUTIME_ID),
++    ) else {
++        return true;
++    };
++    let wall_ns = wall_end.saturating_sub(wall_start);
++    let cpu_ns = cpu_end.saturating_sub(cpu_start);
++    result != Err(vk::Result::TIMEOUT) || wait_any_probe_spun(wall_ns, cpu_ns)
++}
++
+ impl Core {
+     /// Waits, up to `deadline`, for the batch of progress `value` and every one before it. True
+     /// once they completed, or the device is lost and runs nothing more; false at the deadline.
+@@ -1473,6 +1538,27 @@ impl Core {
+     }
+ }
+ 
++#[cfg(test)]
++mod spin_probe_tests {
++    use super::*;
++
++    #[test]
++    fn wait_any_probe_distinguishes_kernel_sleep_from_cpu_spin() {
++        // Clean kernel sleep (~3 ms wall, 20 us thread CPU).
++        assert!(!wait_any_probe_spun(3_050_000, 20_000));
++        // Clean kernel sleep preempted for 10 ms still has low thread CPU.
++        assert!(!wait_any_probe_spun(13_000_000, 40_000));
++        // Tight userspace spin (~3 ms wall, 2.9 ms thread CPU).
++        assert!(wait_any_probe_spun(3_050_000, 2_900_000));
++        // Short-sleep polling (~3 ms wall, 900 us thread CPU).
++        assert!(wait_any_probe_spun(3_050_000, 900_000));
++        // Spin preempted for 10 ms still trips the absolute CPU budget.
++        assert!(wait_any_probe_spun(13_000_000, 2_800_000));
++        // Suspiciously early return falls back conservatively to SYNC_FD.
++        assert!(wait_any_probe_spun(100_000, 10_000));
++    }
++}
++
+ #[cfg(all(test, any(target_os = "linux", target_os = "android")))]
+ mod tests {
+     use super::*;

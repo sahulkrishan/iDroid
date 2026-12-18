@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<resources>
+    <string name="files_root_files">내 iPhone</string>
+    <string name="files_root_files_summary">iOS 파일 앱 저장 공간</string>
+    <string name="files_root_mobile">iOS 사용자 폴더</string>
+    <string name="files_root_mobile_summary">iOS의 모든 사용자 데이터입니다. 주의해서 변경하세요.</string>
+    <string name="send_target">iOS로 보내기</string>
+    <string name="send_no_files_app">iOS에서 파일 앱을 한 번 연 다음 다시 보내세요.</string>
+    <string name="send_folder">Android에서</string>
+    <plurals name="send_files_done">
+        <item quantity="one">내 iPhone › Android에서 %2$d개 파일 중 %1$d개</item>
+        <item quantity="other">내 iPhone › Android에서 %2$d개 파일 중 %1$d개</item>
+    </plurals>
+    <string name="send_to_android_channel">iOS에서 온 파일</string>
+    <string name="send_to_android_received">iOS에서 받음 (Download/iOS)</string>
+</resources>

@@ -3,7 +3,6 @@
 package dev.idroid.panel;
 
 import android.app.Activity;
-import android.app.AlertDialog;
 import android.content.res.ColorStateList;
 import android.graphics.Color;
 import android.graphics.Typeface;
@@ -15,12 +14,16 @@ import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.accessibility.AccessibilityEvent;
+import android.view.accessibility.AccessibilityNodeInfo;
 import android.widget.Button;
 import android.widget.CompoundButton;
 import android.widget.FrameLayout;
 import android.widget.ImageButton;
+import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ProgressBar;
+import android.widget.ScrollView;
 import android.widget.Switch;
 import android.widget.TextView;
 
@@ -53,12 +56,28 @@ final class Ui {
         info = a.getColor(R.color.info);
         warn = a.getColor(R.color.warn);
         error = a.getColor(R.color.error);
-        radius = dp(12);
-        rowHeight = dp(52);
+        radius = dp(22);
+        rowHeight = dp(58);
     }
 
     int dp(float v) {
         return Math.round(TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v, a.getResources().getDisplayMetrics()));
+    }
+
+    private static int shade(int color, float blackRatio) {
+        int a = Color.alpha(color);
+        int r = (int) (Color.red(color) * (1f - blackRatio));
+        int g = (int) (Color.green(color) * (1f - blackRatio));
+        int b = (int) (Color.blue(color) * (1f - blackRatio));
+        return Color.argb(a, r, g, b);
+    }
+
+    private static int tint(int color, float whiteRatio) {
+        int a = Color.alpha(color);
+        int r = (int) (Color.red(color) + (255 - Color.red(color)) * whiteRatio);
+        int g = (int) (Color.green(color) + (255 - Color.green(color)) * whiteRatio);
+        int b = (int) (Color.blue(color) + (255 - Color.blue(color)) * whiteRatio);
+        return Color.argb(a, r, g, b);
     }
 
     /**
@@ -130,12 +149,14 @@ final class Ui {
     }
 
     /**
-     * The same card, its outline in {@code stroke} where that is not 0.
+     * The same card, its outline in {@code stroke} where that is not 0: the one the start
+     * notice is framed with, so that the page reads as one warning rather than two cards.
      */
     LinearLayout card(LinearLayout body, String heading, int stroke) {
         if (heading != null) {
-            TextView h = label(body, heading.toUpperCase(AppLanguage.locale(a)), 13, textSecondary);
-            h.setPadding(dp(16), dp(24), dp(16), 0);
+            TextView h = label(body, heading, 13, textSecondary);
+            h.setPadding(dp(18), dp(14), dp(18), dp(2));
+            h.setTag("setting:" + heading);
         }
         LinearLayout g = new LinearLayout(a);
         g.setOrientation(LinearLayout.VERTICAL);
@@ -147,7 +168,7 @@ final class Ui {
         g.setClipToOutline(true);
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT);
-        lp.topMargin = dp(heading != null ? 8 : 20);
+        lp.topMargin = dp(heading != null ? 6 : 12);
         body.addView(g, lp);
         return g;
     }
@@ -173,8 +194,8 @@ final class Ui {
             actions.addView(r, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1));
             ImageButton info = new ImageButton(a);
             info.setBackground(ripple());
-            info.setImageResource(android.R.drawable.ic_menu_info_details);
-            info.setScaleType(ImageButton.ScaleType.CENTER);
+            info.setImageResource(R.drawable.ic_ui_info);
+            info.setScaleType(ImageButton.ScaleType.CENTER_INSIDE);
             info.setColorFilter(accent);
             info.setContentDescription(a.getString(R.string.settings_help_button, label));
             info.setTooltipText(info.getContentDescription());
@@ -196,15 +217,70 @@ final class Ui {
         group.addView(createRow(label, detail, control, dp(8), dp(16), click));
     }
 
+    /** HyperOS-style home row with a rounded colour icon. */
+    TextView leadingRow(LinearLayout group, int iconRes, int color,
+                        String title, String detail, String value, View.OnClickListener click) {
+        if (group.getChildCount() > 0) separator(group, dp(63));
+
+        LinearLayout trailing = new LinearLayout(a);
+        trailing.setGravity(Gravity.CENTER_VERTICAL);
+        if (value != null && !value.isEmpty()) {
+            TextView valueView = label(trailing, value, 15, textSecondary);
+            valueView.setMaxWidth(dp(168));
+            valueView.setSingleLine(true);
+            valueView.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        }
+        if (click != null) trailing.addView(chevron());
+
+        LinearLayout row = createRow(title, detail, trailing, dp(11), dp(16), click);
+        ImageView leading = new ImageView(a);
+        leading.setImageResource(iconRes);
+        leading.setColorFilter(Color.WHITE);
+        leading.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
+        leading.setPadding(0, 0, 0, 0);
+        GradientDrawable bg = new GradientDrawable();
+        bg.setShape(GradientDrawable.RECTANGLE);
+        bg.setCornerRadius(dp(11));
+        bg.setColor(color);
+        leading.setBackground(bg);
+        LinearLayout.LayoutParams iconParams = new LinearLayout.LayoutParams(dp(35), dp(35));
+        iconParams.rightMargin = dp(12);
+        row.addView(leading, 0, iconParams);
+        group.addView(row);
+        return detail != null
+                ? (TextView) ((LinearLayout) row.getChildAt(1)).getChildAt(1)
+                : null;
+    }
+
     private LinearLayout createRow(String label, String detail, View trailing,
                                    int padV, int padRight, View.OnClickListener click) {
         LinearLayout r = new LinearLayout(a);
+        if (label != null) r.setTag("setting:" + label);
         r.setGravity(Gravity.CENTER_VERTICAL);
         r.setPadding(dp(16), padV, padRight, padV);
         r.setMinimumHeight(rowHeight);
         if (click != null) {
             r.setBackground(ripple());
             r.setOnClickListener(click);
+            r.setOnTouchListener((v, event) -> {
+                switch (event.getActionMasked()) {
+                    case android.view.MotionEvent.ACTION_DOWN:
+                        v.animate().cancel();
+                        v.animate().scaleX(0.985f).scaleY(0.985f).setDuration(70)
+                                .setInterpolator(new android.view.animation.DecelerateInterpolator(1.5f)).start();
+                        break;
+                    case android.view.MotionEvent.ACTION_UP:
+                    case android.view.MotionEvent.ACTION_CANCEL:
+                        v.animate().cancel();
+                        v.animate().scaleX(1f).scaleY(1f).setDuration(120)
+                                .setInterpolator(new android.view.animation.DecelerateInterpolator())
+                                .start();
+                        break;
+                    default:
+                        break;
+                }
+                return false;
+            });
         }
         LinearLayout texts = new LinearLayout(a);
         texts.setOrientation(LinearLayout.VERTICAL);
@@ -238,13 +314,19 @@ final class Ui {
     /** A line of a check: a mark in the colour of the verdict, what was checked, the finding. */
     void check(LinearLayout body, CharSequence label, String finding, int color) {
         LinearLayout row = new LinearLayout(a);
-        TextView mark = new TextView(a);
-        mark.setText(color == ok ? "✓" : color == error ? "✕" : color == info ? "i" : "!");
-        mark.setTextColor(color);
-        mark.setTextSize(TypedValue.COMPLEX_UNIT_SP, 18);
-        mark.setTypeface(Typeface.DEFAULT_BOLD);
-        mark.setMinWidth(dp(28));
-        row.addView(mark);
+        row.setTag("setting:" + label);
+        ImageView mark = new ImageView(a);
+        int icon = color == ok ? R.drawable.ic_ui_check_circle
+                : color == error ? R.drawable.ic_ui_error
+                : color == info ? R.drawable.ic_ui_info
+                : R.drawable.ic_ui_warning;
+        mark.setImageResource(icon);
+        mark.setColorFilter(color);
+        mark.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
+        LinearLayout.LayoutParams markParams =
+                new LinearLayout.LayoutParams(dp(26), dp(26));
+        markParams.rightMargin = dp(10);
+        row.addView(mark, markParams);
         LinearLayout words = new LinearLayout(a);
         words.setOrientation(LinearLayout.VERTICAL);
         TextView l = new TextView(a);
@@ -260,6 +342,25 @@ final class Ui {
         words.addView(f);
         row.addView(words, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1));
         body.addView(row, wrap(dp(16)));
+    }
+
+    /**
+     * A row of a card that says something rather than going somewhere: its label and a line
+     * under it, with no chevron and nothing to tap (the start notice's "what to expect").
+     */
+    void noteRow(LinearLayout group, CharSequence title, CharSequence detail) {
+        separator(group);
+        LinearLayout r = new LinearLayout(a);
+        r.setOrientation(LinearLayout.VERTICAL);
+        r.setPadding(dp(16), dp(12), dp(16), dp(12));
+        TextView l = label(r, title, 16, textPrimary);
+        l.setTypeface(Typeface.DEFAULT_BOLD);
+        l.setText(words(title));
+        if (detail != null) {
+            TextView d = label(r, detail, 14, warn);
+            d.setText(words(detail));
+        }
+        group.addView(r);
     }
 
     /** A block of code: monospaced, selectable, on the card's own colour. */
@@ -335,19 +436,24 @@ final class Ui {
 
     /** The hairline above a row, inset from the card's edge, when the card already has one. */
     private void separator(LinearLayout group) {
+        separator(group, dp(16));
+    }
+
+    private void separator(LinearLayout group, int leftMarginPx) {
         if (group.getChildCount() == 0) return;
         View v = new View(a);
+        v.setTag("home_separator");
         v.setBackgroundColor(line);
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 1);
-        lp.leftMargin = dp(16);
+        lp.leftMargin = leftMarginPx;
         group.addView(v, lp);
     }
 
-    private TextView chevron() {
-        TextView chevron = new TextView(a);
-        chevron.setText("›");
-        chevron.setTextSize(TypedValue.COMPLEX_UNIT_SP, 22);
-        chevron.setTextColor(textSecondary);
+    private ImageView chevron() {
+        ImageView chevron = new ImageView(a);
+        chevron.setImageResource(R.drawable.ic_ui_chevron);
+        chevron.setColorFilter(textSecondary);
+        chevron.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
         chevron.setPadding(dp(8), 0, 0, dp(2));
         // The row's own words say where it goes; the glyph itself is punctuation to a reader.
         chevron.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
@@ -387,19 +493,166 @@ final class Ui {
     }
 
     /**
-     * A single-choice list on the app's own dark card, its chosen item in the accent's
-     * colour: what the settings' "rendering quality", "interface size" and GPU mode use,
-     * instead of the system's light dialog.
+     * A custom bottom-sheet single-choice picker in the app's glass/rounded visual language:
+     * no framework Dialogs.Modal list items, a grabber, accent check on the selected row and a
+     * slide-up/fade animation. Used by every settings dropdown.
      */
-    AlertDialog choose(CharSequence title, String[] labels, int checked, ChoiceChoice picked) {
-        AlertDialog.Builder b = Dialogs.builder(a);
-        if (title != null) b.setTitle(title);
-        b.setSingleChoiceItems(labels, checked, (dialog, which) -> {
-            dialog.dismiss();
-            picked.onChoice(which);
+    android.app.Dialog choose(CharSequence title, String[] labels, int checked, ChoiceChoice picked) {
+        final android.app.Dialog dialog = new android.app.Dialog(a);
+        dialog.requestWindowFeature(android.view.Window.FEATURE_NO_TITLE);
+        dialog.setCanceledOnTouchOutside(true);
+
+        FrameLayout wrap = new FrameLayout(a);
+        wrap.setPadding(dp(10), 0, dp(10), dp(14));
+
+        LinearLayout sheet = new LinearLayout(a);
+        sheet.setOrientation(LinearLayout.VERTICAL);
+        sheet.setBackground(sheet(dp(26)));
+        sheet.setClipToOutline(true);
+        sheet.setPadding(dp(6), dp(8), dp(6), dp(8));
+
+        View grab = new View(a);
+        GradientDrawable grabBg = new GradientDrawable();
+        grabBg.setColor(line);
+        grabBg.setCornerRadius(dp(2));
+        grab.setBackground(grabBg);
+        LinearLayout.LayoutParams glp = new LinearLayout.LayoutParams(dp(38), dp(4));
+        glp.gravity = Gravity.CENTER_HORIZONTAL;
+        glp.topMargin = dp(2);
+        glp.bottomMargin = dp(6);
+        sheet.addView(grab, glp);
+
+        if (title != null && title.length() > 0) {
+            TextView head = new TextView(a);
+            head.setText(title);
+            head.setTextSize(TypedValue.COMPLEX_UNIT_SP, 17);
+            head.setTextColor(textPrimary);
+            head.setTypeface(Typeface.DEFAULT_BOLD);
+            head.setGravity(Gravity.CENTER);
+            head.setPadding(dp(16), dp(8), dp(16), dp(10));
+            sheet.addView(head);
+        }
+
+        ScrollView choices = new ScrollView(a);
+        choices.setVerticalScrollBarEnabled(false);
+        LinearLayout list = new LinearLayout(a);
+        list.setOrientation(LinearLayout.VERTICAL);
+        choices.addView(list, new FrameLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT));
+        if (labels.length > 8) {
+            LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT, dp(54 * 8));
+            sheet.addView(choices, clp);
+        } else {
+            sheet.addView(choices, new LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+        }
+
+        for (int i = 0; i < labels.length; i++) {
+            final int which = i;
+            boolean selected = i == checked;
+            LinearLayout row = new LinearLayout(a);
+            row.setGravity(Gravity.CENTER_VERTICAL);
+            row.setMinimumHeight(dp(52));
+            row.setPadding(dp(16), dp(11), dp(14), dp(11));
+            row.setBackground(ripple());
+            row.setContentDescription(labels[i]);
+            row.setSelected(selected);
+            row.setAccessibilityDelegate(new View.AccessibilityDelegate() {
+                @Override
+                public void onInitializeAccessibilityNodeInfo(View host, AccessibilityNodeInfo info) {
+                    super.onInitializeAccessibilityNodeInfo(host, info);
+                    info.setClassName("android.widget.RadioButton");
+                    info.setCheckable(true);
+                    info.setChecked(selected);
+                }
+
+                @Override
+                public void onInitializeAccessibilityEvent(View host, AccessibilityEvent event) {
+                    super.onInitializeAccessibilityEvent(host, event);
+                    event.setClassName("android.widget.RadioButton");
+                    event.setChecked(selected);
+                }
+            });
+            TextView label = new TextView(a);
+            label.setText(labels[i]);
+            label.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16);
+            label.setTextColor(selected ? accent : textPrimary);
+            if (selected) label.setTypeface(Typeface.DEFAULT_BOLD);
+            row.addView(label, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1));
+            if (selected) {
+                ImageView mark = new ImageView(a);
+                mark.setImageResource(R.drawable.ic_ui_check_circle);
+                mark.setColorFilter(accent);
+                mark.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
+                row.addView(mark, new LinearLayout.LayoutParams(dp(22), dp(22)));
+            }
+            row.setOnClickListener(v -> {
+                if (dialog.isShowing()) dialog.dismiss();
+                picked.onChoice(which);
+            });
+            list.addView(row, new LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+        }
+
+        View divider = new View(a);
+        divider.setBackgroundColor(line);
+        LinearLayout.LayoutParams dlp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, Math.max(1, dp(0.5f)));
+        dlp.leftMargin = dp(14);
+        dlp.rightMargin = dp(14);
+        dlp.topMargin = dp(4);
+        sheet.addView(divider, dlp);
+
+        TextView cancel = new TextView(a);
+        cancel.setText(android.R.string.cancel);
+        cancel.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16);
+        cancel.setTextColor(accent);
+        cancel.setTypeface(Typeface.DEFAULT_BOLD);
+        cancel.setGravity(Gravity.CENTER);
+        cancel.setMinHeight(dp(52));
+        cancel.setBackground(ripple());
+        cancel.setOnClickListener(v -> dialog.dismiss());
+        sheet.addView(cancel, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, dp(52)));
+
+        FrameLayout.LayoutParams sheetLp = new FrameLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        sheetLp.gravity = Gravity.BOTTOM;
+        wrap.addView(sheet, sheetLp);
+        dialog.setContentView(wrap);
+
+        android.view.Window w = dialog.getWindow();
+        if (w != null) {
+            w.setBackgroundDrawable(new ColorDrawable(0));
+            w.setGravity(Gravity.BOTTOM);
+            w.setWindowAnimations(R.style.Animation_Idroid_Sheet);
+            android.view.WindowManager.LayoutParams lp = w.getAttributes();
+            lp.width = android.view.WindowManager.LayoutParams.MATCH_PARENT;
+            lp.height = android.view.WindowManager.LayoutParams.WRAP_CONTENT;
+            lp.gravity = Gravity.BOTTOM;
+            lp.dimAmount = 0.28f;
+            lp.flags |= android.view.WindowManager.LayoutParams.FLAG_DIM_BEHIND;
+            // Frost the activity behind the sheet (Android 12+ / HyperOS cross-window blur).
+            if (android.os.Build.VERSION.SDK_INT >= 31) {
+                lp.flags |= android.view.WindowManager.LayoutParams.FLAG_BLUR_BEHIND;
+                w.setBackgroundBlurRadius(dp(22));
+            }
+            w.setAttributes(lp);
+        }
+        // Also blur the activity itself so the frosted backdrop works even if the OEM
+        // disables cross-window blur.
+        final View backdrop = a.getWindow() != null ? a.getWindow().getDecorView() : null;
+        if (android.os.Build.VERSION.SDK_INT >= 31 && backdrop != null) {
+            Dialogs.blurBackdrop(backdrop, dp(10));
+        }
+        dialog.setOnDismissListener(d -> {
+            if (android.os.Build.VERSION.SDK_INT >= 31 && backdrop != null) {
+                Dialogs.unblurBackdrop(backdrop);
+            }
         });
-        b.setNegativeButton(android.R.string.cancel, null);
-        return b.show();
+        dialog.show();
+        return dialog;
     }
 
     interface ChoiceChoice {

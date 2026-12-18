@@ -1,0 +1,13 @@
+reg rw on: result 0 errno 0
+reg rw off: result 0 errno 0
+reg ro on: result 0 errno 0
+reg wo on: result 0 errno 0
+dir on: result 0 errno 0
+fifo on: result 0 errno 0
+devnull on: result -1 errno 19
+pipe read: result -1 errno 9
+pipe write: result -1 errno 9
+socket: result -1 errno 9
+kqueue: result -1 errno 9
+bad fd: result -1 errno 9
+end: reached

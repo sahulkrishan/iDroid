@@ -13,11 +13,10 @@ import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
-import java.util.concurrent.TimeUnit;
 
 /**
  * This device's languages, region, clock format, appearance and text size, motion
- * and bold text settings for iOS, before
+ * and bold text settings for iOS, and Reduce Transparency where the CPU draws it, before
  * each boot: `fwprep locale` (tools/fwprep/locale.go) writes the ones Android has changed
  * since it last wrote them, so a choice made in iOS's own Settings stays until Android's
  * changes. Without it iOS runs on UTC, in US English.
@@ -57,7 +56,7 @@ final class Locales {
             StringBuilder kbs = new StringBuilder();
             for (int i = 0; i < all.size(); i++) {
                 Locale k = all.get(i);
-                String lang = k.getLanguage(), region = k.getCountry();
+                String lang = iosLang(k), region = k.getCountry();
                 if (!lang.matches("[a-z]{2,3}") || !region.matches("[A-Z]{2}") || !SIMPLE_KEYBOARDS.contains(lang)) continue;
                 if (kbs.length() > 0) kbs.append(',');
                 kbs.append(lang).append('_').append(region);
@@ -75,12 +74,44 @@ final class Locales {
             cmd.add(night == Configuration.UI_MODE_NIGHT_YES ? "yes" : "no");
         }
         accessibility(host, cmd);
+        run(cmd, ProcessBuilder.Redirect.to(new File(root.getParentFile(), "fwprep-locale.log")));
+    }
+
+    /**
+     * iOS's Reduce Transparency where this boot draws on the CPU (`cpu`), undone back on the
+     * GPU: on the CPU each blur and glass material behind the Dock, folders, Control Center,
+     * notifications and the keyboard is drawn pixel by pixel. Not Android's setting, and known
+     * only once the GPU's host has started, after apply() ran beside it: `fwprep locale` again
+     * for it alone, only where its stamp says otherwise (as fwprep itself decides: a "no" is
+     * written only over a "yes" of this), so most boots start no process for it. Like the rest
+     * it can be turned off in iOS's Settings, and stays off.
+     */
+    static void reduceTransparency(Context c, File root, boolean cpu) {
+        File fwprep = new File(c.getApplicationInfo().nativeLibraryDir, "libfwprep.so");
+        if (!fwprep.exists()) return;
+        String last = "";
+        try {
+            byte[] raw = java.nio.file.Files.readAllBytes(new File(root, "private/var/idroid/locale.json").toPath());
+            last = new org.json.JSONObject(new String(raw, java.nio.charset.StandardCharsets.UTF_8))
+                    .optString("reducetransparency", "");
+        } catch (IOException | org.json.JSONException e) {
+            // No stamp yet, or one fwprep will write again.
+        }
+        String want = cpu ? "yes" : "no";
+        if (want.equals(last) || !cpu && !"yes".equals(last)) return;
+        List<String> cmd = new ArrayList<>();
+        java.util.Collections.addAll(cmd, fwprep.getPath(), "locale", "-root", root.getPath(),
+                "-reducetransparency", want);
+        run(cmd, ProcessBuilder.Redirect.appendTo(new File(root.getParentFile(), "fwprep-locale.log")));
+    }
+
+    private static void run(List<String> cmd, ProcessBuilder.Redirect log) {
         try {
             Process p = new ProcessBuilder(cmd)
                     .redirectErrorStream(true)
-                    .redirectOutput(new File(root.getParentFile(), "fwprep-locale.log"))
+                    .redirectOutput(log)
                     .start();
-            if (!p.waitFor(15, TimeUnit.SECONDS)) p.destroy();
+            if (!BootWait.exited(p, 15)) p.destroy();
             else if (p.exitValue() != 0) Log.w(TAG, "fwprep locale failed (files/fwprep-locale.log)");
         } catch (IOException e) {
             Log.w(TAG, "cannot hand Android's locale to iOS", e);
@@ -138,9 +169,17 @@ final class Locales {
             "en", "de", "fr", "es", "it", "pt", "nl", "sv", "da", "nb", "fi", "pl", "cs", "sk", "hu", "ro",
             "tr", "ru", "uk", "el", "hr", "ca", "id", "ms", "vi"));
 
+    /** ISO 639 code for iOS: older Android/JDK runtimes return legacy "in" for Indonesian. */
+    private static String iosLang(Locale l) {
+        String lang = l.getLanguage();
+        if (lang.isEmpty()) return "";
+        return "in".equals(lang) ? "id" : lang;
+    }
+
     /** iOS's AppleLocale: language, script, region as en_US or zh-Hans_CN. */
     static String iosLocale(Locale l) {
-        String s = l.getLanguage().isEmpty() ? "en" : l.getLanguage();
+        String s = iosLang(l);
+        if (s.isEmpty()) s = "en";
         if (!l.getScript().isEmpty()) s += "-" + l.getScript();
         if (!l.getCountry().isEmpty()) s += "_" + l.getCountry();
         return s;

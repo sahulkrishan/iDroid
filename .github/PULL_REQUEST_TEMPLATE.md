@@ -1,6 +1,8 @@
 <!--
 Thank you for the pull request. An automated review reads this description, and
 the maintainer decides from it, so what is written here saves a round.
+Every pull request is read: @-mention the maintainer only for a disagreement,
+a decision or coordination, not to ask for a review or a merge.
 Delete the sections and comments that do not apply.
 -->
 

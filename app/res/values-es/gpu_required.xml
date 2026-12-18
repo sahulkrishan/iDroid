@@ -1,0 +1,17 @@
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<resources>
+    <string name="gpu_required">iOS necesita una GPU que pueda dibujar para él, y la de este dispositivo no puede. Lo que está instalado se conserva.</string>
+    <string name="gpu_unsupported">La GPU no puede dibujar para iOS: este dispositivo no es compatible.</string>
+    <string name="gpu_required_before">Las versiones anteriores dibujaban iOS con el procesador en este dispositivo sin preguntar. Ahora lo decides tú, al final de esta página. Lo que está instalado se conserva.</string>
+    <string name="gpu_required_android">El renderizado por hardware necesita Android 11 o posterior: este dispositivo no es compatible.</string>
+    <string name="gpu_required_build">Esta compilación de la app no admite GPU.</string>
+    <string name="gpu_required_report">Para informar sobre la GPU de este dispositivo, copia los datos de abajo.</string>
+    <string name="gpu_cpu_anyway">Usar el renderizado por CPU de todos modos</string>
+    <string name="gpu_cpu_title">¿Usar el renderizado por CPU?</string>
+    <string name="gpu_cpu_detail">Este dispositivo no es compatible. Al dibujar con el procesador en lugar de la GPU, iOS se entrecorta, muestra pocos fotogramas por segundo y algunas pantallas y apps no se dibujan bien.\n\nEs lo esperado, no un error: no se investigarán los problemas de velocidad o de dibujo en este dispositivo.</string>
+    <string name="gpu_cpu_confirm">Usar de todos modos</string>
+    <string name="gpu_cpu_wait">Usar de todos modos (%1$d)</string>
+    <string name="settings_cpu_rendering">Renderizado por CPU (no compatible)</string>
+    <string name="settings_cpu_rendering_detail">iOS se inicia aunque la GPU de este dispositivo no pueda dibujar para él. Es lento; son de esperar problemas de velocidad o de dibujo.</string>
+    <string name="settings_cpu_rendering_lighter">Para aliviar el procesador, el iPhone se dibuja a 2× y se activa Reducir transparencia en iOS. Se aplica en el próximo arranque del iPhone.</string>
+</resources>

@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<resources>
+    <string name="clip_send">Отправить текст в iOS</string>
+    <string name="clip_get">Скопировать текст из iOS</string>
+    <string name="clip_ok">Текст скопирован</string>
+    <string name="clip_failed">Нет текста или буфер обмена недоступен</string>
+    <string name="clip_long">Текст превышает 4087 байт UTF-8</string>
+    <string name="clip_title">Буфер обмена</string>
+    <string name="clip_detail">Передача текста через Помощник iDroid</string>
+</resources>

@@ -61,6 +61,28 @@
     <string name="mac_desktop_mode_mirror_sdk_desc">Android 8.0–9용 SDK 입력 방식의 호환 화면 미러링</string>
     <string name="mac_desktop_mode_external">외부 디스플레이 / DeX</string>
     <string name="mac_desktop_mode_external_desc">scrcpy 없이 USB-C HDMI/DP, DeX 또는 개발자 데스크톱 디스플레이에 직접 연결</string>
+    <string name="mac_desktop_video_codec">동영상 코덱</string>
+    <string name="mac_desktop_video_codec_h265">H.265 (HEVC)</string>
+    <string name="mac_desktop_video_codec_h265_desc">압축 효율이 높아 글자가 더 선명하고 색상 변화가 부드럽습니다(지원 기기에서 권장)</string>
+    <string name="mac_desktop_video_codec_h264">H.264 (AVC)</string>
+    <string name="mac_desktop_video_codec_h264_desc">구형 기기의 인코더와 가장 폭넓게 호환됩니다</string>
+    <string name="mac_desktop_video_codec_av1">AV1</string>
+    <string name="mac_desktop_video_codec_av1_desc">AV1 하드웨어 인코더가 있는 기기에서 압축 효율이 가장 높습니다</string>
+
+    <string name="mac_desktop_video_bitrate">동영상 비트 전송률</string>
+    <string name="mac_desktop_video_bitrate_24">24 Mbps</string>
+    <string name="mac_desktop_video_bitrate_24_desc">대역폭을 적게 사용해 무선 ADB 연결에 적합합니다</string>
+    <string name="mac_desktop_video_bitrate_40">40 Mbps</string>
+    <string name="mac_desktop_video_bitrate_40_desc">세부 묘사와 색상의 선명도가 균형을 이룹니다(권장)</string>
+    <string name="mac_desktop_video_bitrate_60">60 Mbps</string>
+    <string name="mac_desktop_video_bitrate_60_desc">USB 연결에서 QHD 및 WQXGA 해상도를 높은 화질로 표시합니다</string>
+    <string name="mac_desktop_video_bitrate_80">80 Mbps</string>
+    <string name="mac_desktop_video_bitrate_80_desc">USB 연결에서 가장 높은 화질을 제공합니다</string>
+
+    <string name="mac_desktop_full_range_color">BT.709 전체 색상 범위</string>
+    <string name="mac_desktop_full_range_color_on">색이 바래 보이지 않도록 BT.709 전체 범위(0–255)로 출력을 요청합니다(color-range=1, color-standard=1)</string>
+    <string name="mac_desktop_full_range_color_off">인코더의 기본 색상 범위와 색 변환 행렬을 사용합니다</string>
+
     <string name="mac_desktop_swap_alt_cmd">Alt ↔ Cmd 바꾸기</string>
     <string name="mac_desktop_swap_alt_cmd_on">Alt는 Command(⌘), Meta/Win은 Option(⌥)으로 동작합니다. Windows/Linux 키보드에 편리합니다</string>
     <string name="mac_desktop_swap_alt_cmd_off">표준 배치: Alt → Option(⌥), Meta/Win/Cmd → Command(⌘)</string>

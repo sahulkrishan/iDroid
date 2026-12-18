@@ -1,0 +1,14 @@
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<resources>
+    <string name="files_root_files">我的 iPhone</string>
+    <string name="files_root_files_summary">iOS「檔案」App 的儲存空間</string>
+    <string name="files_root_mobile">iOS 使用者資料夾</string>
+    <string name="files_root_mobile_summary">包含所有 iOS 使用者資料，修改時請小心</string>
+    <string name="send_target">傳送到 iOS</string>
+    <string name="send_no_files_app">請先在 iOS 開啟一次「檔案」App，再重新傳送。</string>
+    <plurals name="send_files_done">
+        <item quantity="other">共 %2$d 個檔案，已將 %1$d 個存入「我的 iPhone › From Android」</item>
+    </plurals>
+    <string name="send_to_android_channel">來自 iOS 的檔案</string>
+    <string name="send_to_android_received">已接收來自 iOS 的檔案（Download/iOS）</string>
+</resources>

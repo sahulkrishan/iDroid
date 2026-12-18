@@ -27,6 +27,14 @@ int main(void) {
   close(f);
   symlink("sub/file", "/tmp/clone-test/src/link");
 
+  // A staged bundle can contain nested extensions alongside ordinary files.
+  bad += mkdir("/tmp/clone-test/src/PlugIns", 0755) != 0;
+  bad += mkdir("/tmp/clone-test/src/PlugIns/Widget.appex", 0755) != 0;
+  bad += mkdir("/tmp/clone-test/src/PlugIns/Widget.appex/Resources", 0755) != 0;
+  f = open("/tmp/clone-test/src/PlugIns/Widget.appex/Resources/title", O_CREAT | O_WRONLY, 0644);
+  bad += f < 0 || write(f, "Title", 5) != 5;
+  if (f >= 0) close(f);
+
   int r = clonefile("/tmp/clone-test/src", "/tmp/clone-test/dst", 0);
   struct stat a, b;
   stat("/tmp/clone-test/src/sub/file", &a);
@@ -42,6 +50,10 @@ int main(void) {
          target, dd.st_mode & 0777);
   bad += r || rs || b.st_size != a.st_size || (b.st_mode & 0777) != 0640 || strcmp(target, "sub/file") ||
          (dd.st_mode & 0777) != 0700;
+  f = open("/tmp/clone-test/dst/PlugIns/Widget.appex/Resources/title", O_RDONLY);
+  char title[5];
+  bad += f < 0 || read(f, title, sizeof title) != sizeof title || memcmp(title, "Title", sizeof title);
+  if (f >= 0) close(f);
 
   r = clonefile("/tmp/clone-test/src", "/tmp/clone-test/dst", 0);
   printf("onto an existing name: %d (%s)\n", r, r ? "refused" : "accepted");

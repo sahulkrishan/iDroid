@@ -1,0 +1,7 @@
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<resources>
+    <string name="safe_start">以安全模式啟動</string>
+    <string name="safe_detail">請先儲存工作。本次啟動會使用 CPU 算繪，略過相機設定，並忽略自訂的核心參數和啟動指令。下次重新啟動時會使用原本的設定。</string>
+    <string name="safe_failed">無法以安全模式啟動。</string>
+    <string name="safe_setup">請先完成 iDroid 設定，再以安全模式啟動。</string>
+</resources>

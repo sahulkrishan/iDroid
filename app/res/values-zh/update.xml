@@ -1,0 +1,5 @@
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<resources>
+    <!-- 应用自身的更新：GitHub 对一个出口地址的检查次数限制（UpdateCheck）。 -->
+    <string name="update_rate_limited">GitHub 一小时内对来自这个网络的检查次数已用完（同一出口地址由很多人共用，VPN 上尤其如此），请稍后再试。</string>
+</resources>

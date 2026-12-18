@@ -24,6 +24,24 @@
 set -e
 cd "$(dirname "$0")/.."
 . scripts/device.sh
+# HID queue tests need a real panel. Give each its own kernel, scratch and loopback port
+# on every target; never stop another system or prepare its Data volume for this test.
+case " $* " in
+  *' /usr/local/bin/hidkeyboard '*|*' /usr/local/bin/hidmouse '*|*' /usr/local/bin/hidgamepad '*)
+    case " $* " in
+      *' --panel-port '*|*' --scratch '*) echo 'HID tests supply their own panel and scratch' >&2; exit 1 ;;
+      *' /usr/local/bin/hidmouse '*) testname=hidmouse ;;
+      *' /usr/local/bin/hidgamepad '*) testname=hidgamepad ;;
+      *) testname=hidkeyboard ;;
+    esac
+    run=$DEV/run-$testname
+    port=$((40000 + $$ % 20000))
+    dsh "test -e '$D/root/sbin/launchd' && mkdir -p '$run' '$D/root/usr/local/bin'"
+    dput build/android/ikernel "$run/ikernel"
+    dput "build/guest/$testname" "$D/root/usr/local/bin/$testname"
+    dsh "IDROID_PANEL_BIND=127.0.0.1 '$run/ikernel' --root '$D/root' --scratch '$run' --panel-port $port $* $port"
+    exit ;;
+esac
 if [ "${IDROID_TARGET:-shell}" = app ]; then
   if [ "${IDROID_PREPARE:-}" != skip ]; then
     dsh "[ -e $D/root/sbin/launchd ]" || { echo "the app has no firmware on $ANDROID_SERIAL (scripts/demo.sh)" >&2; exit 1; }

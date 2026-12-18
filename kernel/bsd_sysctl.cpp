@@ -6,13 +6,16 @@
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <sys/auxv.h>
+#include <sys/random.h>
 #include <sys/uio.h>
 #include <unistd.h>
 
+#include <pthread.h>
 #include <cstdio>
 #include <cstring>
 #include <ctime>
 
+#include "bluetooth.h"
 #include "commpage.h"
 #include "cpu_topo.h"
 #include "darwin.h"
@@ -31,6 +34,7 @@
 namespace idroid { extern char g_exe_path[1024]; }
 namespace idroid::trap {
 Sys resolve4(const uint64_t* a);
+Sys dns4(const uint64_t* a);
 Sys net_mib(const int* name, unsigned n, uint64_t oldp, uint64_t oldlenp);
 namespace {
 
@@ -71,6 +75,12 @@ struct timeval32x { int64_t sec; int32_t usec; int32_t pad; };
 timeval32x g_boottime;
 const timeval32x kZeroTimeval{};
 
+char g_boot_session_uuid[37];
+
+const char* boot_session_uuid() {
+  return g_boot_session_uuid;
+}
+
 const Entry kEntries[] = {
     {"kern.ostype", {1, 1}, [] { return str("Darwin"); }},
     {"kern.osrelease", {1, 2}, [] { return str("27.2.0"); }},
@@ -81,6 +91,7 @@ const Entry kEntries[] = {
     {"kern.maxvnodes", {1, 5}, [] { return i32(150000); }},
     {"kern.maxproc", {1, 6}, [] { return i32(2000); }},
     {"kern.maxfiles", {1, 7}, [] { return i32(150000); }},
+    {"kern.ipc.maxsockbuf", {0}, [] { return i32(d::kSbMax); }},
     {"kern.argmax", {1, 8}, [] { return i32(1048576); }},
     {"kern.securelevel", {1, 9}, [] { return i32(0); }},
     {"kern.hostname", {1, 10}, [] { return str(loader::is_macos() ? "Mac" : identity::get().hostname); }},
@@ -95,16 +106,18 @@ const Entry kEntries[] = {
     {"kern.osproductversioncompat", {0}, [] { return str(identity::get().os_version); }},
     {"kern.osreleasetype", {0}, [] { return str("User"); }},
     {"kern.secure_kernel", {0}, [] { return i32(1); }},
-    // Report 0 even for bluetoothd: in VM mode (1) bluetoothd stays idle without initializing its
-    // CoreBluetooth controller, breaking Settings' Bluetooth toggle and CoreBluetooth TCC prompts.
-    {"kern.hv_vmm_present", {0}, [] { return i32(0); }},
+    // Without a controller bluetoothd would exit on chip boot failure and
+    // launchd would restart it forever. In a VM it stays up, idle (#1128).
+    {"kern.hv_vmm_present", {0}, [] {
+      return i32(identity::ios() && bluetooth::daemon(g_exe_path) && !bluetooth::socket_path);
+    }},
     {"kern.willshutdown", {0}, [] { return i32(0); }},
     {"kern.development", {0}, [] { return i32(0); }},
     {"kern.num_tasks", {0}, [] { return i32(4096); }},
     {"kern.num_threads", {0}, [] { return i32(20480); }},
     {"kern.wq_max_threads", {0}, [] { return i32(512); }},
     {"kern.uuid", {0}, [] { return str("2E2AB47B-9C29-3D5B-9F11-2F6E6C2C1A27"); }},
-    {"kern.bootsessionuuid", {0}, [] { return str("6F1B2B7C-34A4-4E0C-9B0A-1D4D8E2A9C10"); }},
+    {"kern.bootsessionuuid", {0}, [] { return str(boot_session_uuid()); }},
     {"kern.osvariant_status", {0}, [] { return i64(0); }},
     {"kern.dyld_system_flags", {0}, [] { return i64(0); }},
     {"kern.monotonicclock", {0}, [] { return i32(1); }},
@@ -167,11 +180,19 @@ const Entry kEntries[] = {
     {"hw.perflevel0.logicalcpu", {0}, [] { return i32(cpu_topo::info().p_cpus); }},
     {"hw.perflevel0.physicalcpu_max", {0}, [] { return i32(cpu_topo::info().p_cpus); }},
     {"hw.perflevel0.logicalcpu_max", {0}, [] { return i32(cpu_topo::info().p_cpus); }},
+    {"hw.perflevel0.cpusperl2", {0}, [] { return i32(cpu_topo::info().p_cpus); }},
+    {"hw.perflevel0.l1icachesize", {0}, [] { return i32(131072); }},
+    {"hw.perflevel0.l1dcachesize", {0}, [] { return i32(65536); }},
+    {"hw.perflevel0.l2cachesize", {0}, [] { return i32(4194304); }},
     {"hw.perflevel1.name", {0}, [] { return str("Efficiency"); }},
     {"hw.perflevel1.physicalcpu", {0}, [] { return i32(cpu_topo::info().e_cpus); }},
     {"hw.perflevel1.logicalcpu", {0}, [] { return i32(cpu_topo::info().e_cpus); }},
     {"hw.perflevel1.physicalcpu_max", {0}, [] { return i32(cpu_topo::info().e_cpus); }},
     {"hw.perflevel1.logicalcpu_max", {0}, [] { return i32(cpu_topo::info().e_cpus); }},
+    {"hw.perflevel1.cpusperl2", {0}, [] { return i32(cpu_topo::info().e_cpus); }},
+    {"hw.perflevel1.l1icachesize", {0}, [] { return i32(131072); }},
+    {"hw.perflevel1.l1dcachesize", {0}, [] { return i32(65536); }},
+    {"hw.perflevel1.l2cachesize", {0}, [] { return i32(4194304); }},
     {"hw.optional.arm64", {0}, [] { return i32(1); }},
     {"hw.optional.neon", {0}, [] { return i32(1); }},
     {"hw.optional.floatingpoint", {0}, [] { return i32(1); }},
@@ -232,6 +253,9 @@ const Entry kEntries[] = {
     {"machdep.wake_abstime", {0}, [] { return i64(0); }},
     {"machdep.wake_conttime", {0}, [] { return i64(0); }},
     {"security.mac.amfi.developer_mode_status", {0}, [] { return i32(1); }},
+    // The package tree survives disabling Sileo. Only the boot option authorizes its service.
+    {"kern.idroid.packages", {0}, [] { return i32(proc::g_sileo_enabled); }},
+    {"kern.idroid.bluetooth", {0}, [] { return i32(bluetooth::socket_path != nullptr); }},
     {"security.mac.sandbox.sentinel", {0}, [] { return str(".sb-00000000"); }},
 };
 constexpr int kCount = sizeof kEntries / sizeof kEntries[0];
@@ -331,6 +355,8 @@ Sys read_proc_cputype(int32_t target, uint64_t oldp, uint64_t oldlenp, uint64_t 
   return read_value(cpu_type, oldp, oldlenp);
 }
 
+constexpr int kDns4Oid = 0x1ffa;  // net.idroid.dns4 (bypassing g_dyn)
+constexpr char kDns4Name[] = "net.idroid.dns4";
 constexpr char kMotionName[] = "net.idroid.motion";
 constexpr int kMotionOid = 0x1ffb;
 
@@ -367,8 +393,23 @@ constexpr char kLocationWaitName[] = "net.idroid.location.wait";
 // Whether this process's program may read net.idroid.location: its signature carries
 // sensors::kReaderEntitlement. Asked again only after an exec has put another program here.
 bool location_reader() {
+  static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
   static char checked[sizeof g_exe_path];
   static bool allowed;
+  static bool atfork_registered = []() {
+    pthread_atfork(nullptr, nullptr, []() {
+      pthread_mutex_init(&mu, nullptr);
+      checked[0] = 0;
+      allowed = false;
+    });
+    return true;
+  }();
+  (void)atfork_registered;
+  pthread_mutex_lock(&mu);
+  struct Unlock {
+    pthread_mutex_t* m;
+    ~Unlock() { pthread_mutex_unlock(m); }
+  } guard{&mu};
   if (strcmp(checked, g_exe_path) != 0) {
     char value[8];
     allowed = trap::entitlement(g_exe_path, sensors::kReaderEntitlement, value, sizeof value);
@@ -381,7 +422,7 @@ bool location_reader() {
 // read only, and only by a program entitled to it (EPERM for any other: an app gets where
 // it is from locationd, as the user lets it). The value: u32 count of fixes, u32 0, i64 age
 // in ms (since Android made the fix), then sensors::Fix. ENOENT before the first fix.
-Sys location_value(const uint64_t* a, bool blocking_wait = false) {
+Sys location_value(const uint64_t* a, bool blocking_wait, ThreadHost* th) {
   struct __attribute__((packed)) Value {
     uint32_t generation, zero;
     int64_t age_ms;
@@ -408,7 +449,7 @@ Sys location_value(const uint64_t* a, bool blocking_wait = false) {
   uint32_t generation = 0;
   int64_t age_ms = 0;
   bool ok = blocking_wait
-                ? sensors::wait_location(seen_gen, timeout_ms, &v.fix, &generation, &age_ms)
+                ? sensors::wait_location(seen_gen, timeout_ms, &v.fix, &generation, &age_ms, th)
                 : sensors::location(&v.fix, &generation, &age_ms);
   if (!ok) return Sys::fail(blocking_wait ? d::EAGAIN_ : d::ENOENT_);
   v.generation = generation;
@@ -513,6 +554,40 @@ Sys kern_proc_pid(int32_t pid, uint64_t oldp, uint64_t oldlenp) {
   return Sys::ok();
 }
 
+// sysctl.name ({0, 1, oid...}) and sysctl.oidfmt ({0, 4, oid...}) of a variable ikernel
+// has, written in pieces as XNU writes them (sysctl_reply.h write_pieces).
+Sys oid_meta(int which, const int* oid, unsigned n, uint64_t oldp, uint64_t oldlenp) {
+  const Entry* e = by_oid(oid, n);
+  if (!e) return Sys::fail(d::ENOENT_);
+  sysctl_detail::Piece pieces[2 * 12 + 1];  // CTL_MAXNAME (12) components, the dots, the NUL
+  size_t count = 0;
+  uint32_t kind = 0;
+  if (which == 1) {
+    // The dotted name, which sysctl(8) prints.
+    count = sysctl_detail::name_pieces(e->name, pieces, sizeof pieces / sizeof *pieces);
+    if (!count) return Sys::fail(d::ENOENT_);
+  } else {
+    // The kind (CTLFLAG_RD | the CTLTYPE of the value given), then the format and its
+    // NUL, which sysctl(8) reads before the value.
+    const Value v = e->get();
+    uint32_t type = 5;  // CTLTYPE_OPAQUE
+    const char* format = "";
+    switch (v.type) {
+      case T::kStr: type = 3; format = "A"; break;  // CTLTYPE_STRING
+      case T::kI32: type = 2; format = "I"; break;  // CTLTYPE_INT
+      case T::kI64: type = 4; format = "Q"; break;  // CTLTYPE_QUAD
+      case T::kOpaque:
+        if (!strcmp(e->name, "kern.boottime")) format = "S,timeval";
+        break;
+    }
+    kind = 0x80000000u | type;  // CTLFLAG_RD
+    pieces[count++] = {&kind, sizeof kind};
+    pieces[count++] = {format, strlen(format) + 1};
+  }
+  int err = sysctl_detail::write_pieces(oldp, oldlenp, pieces, count, copy_in, copy_out);
+  return err ? Sys::fail(err) : Sys::ok();
+}
+
 // KERN_PROCARGS2: int argc, executable path, NUL, argv[0], NUL, trailing NUL.
 // Matches XNU's sysctl_procargsx: read-only, live process only, and caller must
 // be root or match the target's effective UID.
@@ -529,13 +604,14 @@ Sys kern_procargs2(int32_t pid, uint64_t oldp, uint64_t oldlenp, uint64_t newp) 
   if (pid <= 0 || !proc::info_of_pid(pid, &info) || info.exited) return Sys::fail(d::EINVAL_);
   const proc::Cred& caller = proc::cred();
   if (caller.euid != 0 && info.cred.euid != caller.euid) return Sys::fail(d::EINVAL_);
-  char data[4 + path::kMax * 2 + 1] = {};
+  char data[4 + path::kMax * 2 + 1];
   if (!proc::path_of(pid, data + 4, path::kMax)) return Sys::fail(d::EINVAL_);
   int32_t argc = 1;
   memcpy(data, &argc, sizeof argc);
   size_t len = strlen(data + 4) + 1;
   memcpy(data + 4 + len, data + 4, len);
   uint64_t size = 4 + 2 * len + 1;
+  data[size - 1] = 0;
   if (!oldp) return copy_out(oldlenp, &size, sizeof size) ? Sys::ok() : Sys::fail(d::EFAULT_);
   uint64_t out_len = cap < size ? cap : size;
   if (!copy_out(oldp, data, out_len)) return Sys::fail(d::EFAULT_);
@@ -545,7 +621,7 @@ Sys kern_procargs2(int32_t pid, uint64_t oldp, uint64_t oldlenp, uint64_t newp) 
 }  // namespace
 
 // sysctl(int* name, u_int namelen, void* oldp, size_t* oldlenp, void* newp, size_t newlen)
-Sys sysctl(Ctx&, const uint64_t* a) {
+Sys sysctl(Ctx& c, const uint64_t* a) {
   if (!g_boottime.sec) g_boottime.sec = time(nullptr) - 60;
   const int* name = reinterpret_cast<const int*>(a[0]);
   unsigned n = static_cast<unsigned>(a[1]);
@@ -566,6 +642,10 @@ Sys sysctl(Ctx&, const uint64_t* a) {
     }
     if (nl == sizeof(kResolve4Name) - 1 && !memcmp(nm, kResolve4Name, nl)) {
       int oid = kResolve4Oid;
+      return reply_oid(&oid, sizeof oid);
+    }
+    if (nl == sizeof(kDns4Name) - 1 && !memcmp(nm, kDns4Name, nl)) {
+      int oid = kDns4Oid;
       return reply_oid(&oid, sizeof oid);
     }
     if (nl == sizeof(kMotionName) - 1 && !memcmp(nm, kMotionName, nl))
@@ -604,12 +684,15 @@ Sys sysctl(Ctx&, const uint64_t* a) {
     else oid[0] = kSyntheticBase + static_cast<int>(e - kEntries);
     return reply_oid(oid, on * sizeof(int));
   }
+  if (n >= 3 && name[0] == 0 && (name[1] == 1 || name[1] == 4))
+    return oid_meta(name[1], name + 2, n - 2, a[2], a[3]);
   if (n == 1 && name[0] == kResolve4Oid) return resolve4(a);
+  if (n == 1 && name[0] == kDns4Oid) return dns4(a);
   if ((n == 1 || n == 2) && name[0] == kProcCpuType)
     return read_proc_cputype(n == 2 ? name[1] : proc::self_pid(), a[2], a[3], a[4]);
   if (n == 1 && name[0] == kMotionOid) return motion_value(a);
-  if (n == 1 && name[0] == kLocationOid) return location_value(a, false);
-  if (n == 1 && name[0] == kLocationWaitOid) return location_value(a, true);
+  if (n == 1 && name[0] == kLocationOid) return location_value(a, false, c.th);
+  if (n == 1 && name[0] == kLocationWaitOid) return location_value(a, true, c.th);
   if (n == 1 && name[0] >= kDynBase && name[0] < kDynBase + g_ndyn) {
     Dyn& dv = g_dyn[name[0] - kDynBase];
     if (a[4]) {
@@ -642,19 +725,20 @@ Sys sysctl(Ctx&, const uint64_t* a) {
 }
 
 // sysctlbyname(const char* name, size_t namelen, void* oldp, size_t* oldlenp, void* newp, size_t newlen)
-Sys sysctlbyname(Ctx&, const uint64_t* a) {
+Sys sysctlbyname(Ctx& c, const uint64_t* a) {
   if (!g_boottime.sec) g_boottime.sec = time(nullptr) - 60;
   const char* nm = reinterpret_cast<const char*>(a[0]);
   if (a[1] == sizeof(kIfCountName) - 1 && !memcmp(nm, kIfCountName, a[1]))
     return net_mib(kIfCountOid, 5, a[2], a[3]);
   if (a[1] == sizeof(kResolve4Name) - 1 && !memcmp(nm, kResolve4Name, a[1])) return resolve4(a);
+  if (a[1] == sizeof(kDns4Name) - 1 && !memcmp(nm, kDns4Name, a[1])) return dns4(a);
   if (a[1] == sizeof(kProcCpuTypeName) - 1 && !memcmp(nm, kProcCpuTypeName, a[1]))
     return read_proc_cputype(proc::self_pid(), a[2], a[3], a[4]);
   if (a[1] == sizeof(kMotionName) - 1 && !memcmp(nm, kMotionName, a[1])) return motion_value(a);
   if (a[1] == sizeof(kLocationName) - 1 && !memcmp(nm, kLocationName, a[1]))
-    return location_value(a, false);
+    return location_value(a, false, c.th);
   if (a[1] == sizeof(kLocationWaitName) - 1 && !memcmp(nm, kLocationWaitName, a[1]))
-    return location_value(a, true);
+    return location_value(a, true, c.th);
   const Entry* e = by_name(nm, a[1]);
   if (!e) {
     Dyn* dv = dyn_find(nm, a[1]);
@@ -678,6 +762,25 @@ Sys sysctlbyname(Ctx&, const uint64_t* a) {
   }
   if (a[4]) return Sys::ok();
   return read_value(*e, a[2], a[3]);
+}
+
+void init_boot_session_uuid() {
+  if (g_boot_session_uuid[0]) return;
+  uint8_t b[16]{};
+  if (getrandom(b, sizeof b, 0) != static_cast<ssize_t>(sizeof b)) {
+    struct timespec ts{};
+    clock_gettime(CLOCK_REALTIME, &ts);
+    uint64_t s1 = static_cast<uint64_t>(ts.tv_nsec) ^ (static_cast<uint64_t>(getpid()) << 32);
+    uint64_t s2 = static_cast<uint64_t>(ts.tv_sec) ^ 0x9e3779b97f4a7c15ULL;
+    memcpy(b, &s1, 8);
+    memcpy(b + 8, &s2, 8);
+  }
+  b[6] = static_cast<uint8_t>((b[6] & 0x0f) | 0x40);  // UUID version 4
+  b[8] = static_cast<uint8_t>((b[8] & 0x3f) | 0x80);  // RFC 4122 variant 1
+  snprintf(g_boot_session_uuid, sizeof g_boot_session_uuid,
+           "%02X%02X%02X%02X-%02X%02X-%02X%02X-%02X%02X-%02X%02X%02X%02X%02X%02X",
+           b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+           b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]);
 }
 
 }  // namespace idroid::trap

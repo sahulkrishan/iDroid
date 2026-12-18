@@ -1,0 +1,185 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: basic049 <198170029+basic049@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 15:11:50 +0800
+Subject: [PATCH] Runtime: reuse stack arrays for input-attachment descriptor
+ writes
+
+When a render pass binds its colour attachments as input attachments (set 3)
+the runtime built a Vec of image infos and another Vec of WriteDescriptorSet
+per pass. The ABI bounds input colour slots by IN_PLACE_COLORS, so hold both
+arrays in fixed-size stack arrays instead of allocating. An empty update
+calls back with an empty slice without initializing the arrays. Add tests
+over all 16 sparse slot subsets.
+
+Verified: the isolated tree on main's 46-patch base passes the render_encoder
+tests (2 passed); in the integration tree targeted regression 12/12,
+render_pass 10/10 and clippy --all-targets --all-features -D warnings passed.
+A standalone host microbenchmark counts the temporary Rust allocations of
+descriptor preparation: 2 -> 0 per non-empty update over 200,000 iterations
+(the count includes no Vulkan call). No guest-visible performance measurement.
+
+Upstream-Status: Pending
+Signed-off-by: basic049 <198170029+basic049@users.noreply.github.com>
+---
+ .../src/render_encoder.rs                     | 80 +++++++++++--------
+ .../src/tests/input_writes.rs                 | 50 ++++++++++++
+ 2 files changed, 98 insertions(+), 32 deletions(-)
+ create mode 100644 crates/metal2vulkan-runtime/src/tests/input_writes.rs
+
+diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
+index c890a603782fedbd5c280a3d255750b8cb02e553..975dbc45bef4ee1a18c3d2d45910ef23c77e3d4b 100644
+--- a/crates/metal2vulkan-runtime/src/render_encoder.rs
++++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
+@@ -3192,41 +3192,20 @@ impl RenderCommandEncoder {
+             // Binding `c` the view of colour `c` (including second planes below `IN_PLACE_COLORS`)
+             // where the pass renders it as its own input, in the general layout it renders it in;
+             // the others stay unwritten, as no read takes them (a partially bound binding).
+-            let mut infos: Vec<(u32, [vk::DescriptorImageInfo; 1])> = (self.pass.colors.iter())
++            let views = (self.pass.colors.iter())
++                .map(Option::as_ref)
++                .chain(self.pass.planes.iter().map(Some))
+                 .take(IN_PLACE_COLORS as usize)
+                 .enumerate()
+                 .filter_map(|(color, t)| {
+-                    let t = t.as_ref().filter(|t| crate::render_pass::own_input(t))?;
+-                    let info = vk::DescriptorImageInfo::default()
+-                        .image_view(t.attachment.view)
+-                        .image_layout(vk::ImageLayout::GENERAL);
+-                    Some((color as u32, [info]))
+-                })
+-                .collect();
+-            let metal = self.pass.colors.len();
+-            for (j, t) in self.pass.planes.iter().enumerate() {
+-                if metal + j >= IN_PLACE_COLORS as usize {
+-                    break;
+-                }
+-                if crate::render_pass::own_input(t) {
+-                    let info = vk::DescriptorImageInfo::default()
+-                        .image_view(t.attachment.view)
+-                        .image_layout(vk::ImageLayout::GENERAL);
+-                    infos.push(((metal + j) as u32, [info]));
+-                }
+-            }
+-            let writes: Vec<vk::WriteDescriptorSet> = (infos.iter())
+-                .map(|(color, info)| {
+-                    vk::WriteDescriptorSet::default()
+-                        .dst_set(set)
+-                        .dst_binding(*color)
+-                        .descriptor_type(vk::DescriptorType::INPUT_ATTACHMENT)
+-                        .image_info(info)
+-                })
+-                .collect();
+-            // SAFETY: the set is the command buffer's, which no pending work names; each view is
+-            // a colour attachment's of the pass, which the command buffer keeps until it retires.
+-            unsafe { core.device.update_descriptor_sets(&writes, &[]) };
++                    let t = t.filter(|t| crate::render_pass::own_input(t))?;
++                    Some((color as u32, t.attachment.view))
++                });
++            with_input_writes(set, views, |writes| {
++                // SAFETY: the set is the command buffer's, which no pending work names; each view
++                // is a colour attachment's, kept by the command buffer until it retires.
++                unsafe { core.device.update_descriptor_sets(writes, &[]) };
++            });
+             self.inputs = Some(set);
+             self.inputs_bound = false;
+         }
+@@ -7016,6 +6995,43 @@ fn store_converted(
+ #[path = "tests/render_offsets.rs"]
+ mod offset_tests;
+ 
++#[cfg(test)]
++#[path = "tests/input_writes.rs"]
++mod input_write_tests;
++
++/// The single set-3 update of a pass: at most the ABI's input colour slots, with holes left
++/// unwritten. Both descriptor arrays live through `write`, without temporary heap storage.
++fn with_input_writes(
++    set: vk::DescriptorSet,
++    mut views: impl Iterator<Item = (u32, vk::ImageView)>,
++    write: impl FnOnce(&[vk::WriteDescriptorSet<'_>]),
++) {
++    let Some(first) = views.next() else {
++        write(&[]);
++        return;
++    };
++    let mut infos = [(0, [vk::DescriptorImageInfo::default()]); IN_PLACE_COLORS as usize];
++    let mut count = 0;
++    for (at, (color, view)) in std::iter::once(first).chain(views).enumerate() {
++        infos[at] = (
++            color,
++            [vk::DescriptorImageInfo::default()
++                .image_view(view)
++                .image_layout(vk::ImageLayout::GENERAL)],
++        );
++        count = at + 1;
++    }
++    let mut writes = [vk::WriteDescriptorSet::default(); IN_PLACE_COLORS as usize];
++    for (at, (color, info)) in writes.iter_mut().zip(&infos[..count]) {
++        *at = vk::WriteDescriptorSet::default()
++            .dst_set(set)
++            .dst_binding(*color)
++            .descriptor_type(vk::DescriptorType::INPUT_ATTACHMENT)
++            .image_info(info);
++    }
++    write(&writes[..count]);
++}
++
+ impl Drop for RenderCommandEncoder {
+     fn drop(&mut self) {
+         self.end();
+diff --git a/crates/metal2vulkan-runtime/src/tests/input_writes.rs b/crates/metal2vulkan-runtime/src/tests/input_writes.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..05de1b8bfe000ef3e72d4e1e08d741cf5f703ea9
+--- /dev/null
++++ b/crates/metal2vulkan-runtime/src/tests/input_writes.rs
+@@ -0,0 +1,50 @@
++// SPDX-License-Identifier: GPL-2.0-or-later OR LGPL-3.0-or-later
++use super::with_input_writes;
++use ash::vk::{self, Handle};
++use metal2vulkan::pipeline::IN_PLACE_COLORS;
++
++#[test]
++fn input_updates_keep_sparse_bindings_and_live_image_infos() {
++    let set = vk::DescriptorSet::from_raw(71);
++    // Every subset includes the empty, full, first-only and last-only updates. The view
++    // values distinguish slots and catch a packed array being used as binding numbers.
++    for mask in 0..1u32 << IN_PLACE_COLORS {
++        let views = (0..IN_PLACE_COLORS)
++            .filter(|color| mask & (1 << color) != 0)
++            .map(|color| (color, vk::ImageView::from_raw(100 + u64::from(color))));
++        let mut calls = 0;
++        with_input_writes(set, views, |writes| {
++            calls += 1;
++            assert_eq!(writes.len(), mask.count_ones() as usize);
++            let mut found = 0;
++            for write in writes {
++                assert_eq!(write.dst_set, set);
++                assert_eq!(write.dst_array_element, 0);
++                assert_eq!(write.descriptor_count, 1);
++                assert_eq!(
++                    write.descriptor_type.as_raw(),
++                    vk::DescriptorType::INPUT_ATTACHMENT.as_raw()
++                );
++                assert!(write.p_next.is_null());
++                let color = write.dst_binding;
++                assert!(color < IN_PLACE_COLORS);
++                assert_eq!(found & (1 << color), 0);
++                found |= 1 << color;
++                // SAFETY: with_input_writes keeps one initialized image info per write alive
++                // until this callback returns, as vkUpdateDescriptorSets requires.
++                let info = unsafe { &*write.p_image_info };
++                assert_eq!(info.image_view.as_raw(), 100 + u64::from(color));
++                assert_eq!(
++                    info.image_layout.as_raw(),
++                    vk::ImageLayout::GENERAL.as_raw()
++                );
++                assert_eq!(info.sampler, vk::Sampler::null());
++            }
++            assert_eq!(found, mask);
++            assert!(writes
++                .windows(2)
++                .all(|pair| pair[0].dst_binding < pair[1].dst_binding));
++        });
++        assert_eq!(calls, 1);
++    }
++}

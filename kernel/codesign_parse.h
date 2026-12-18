@@ -6,6 +6,7 @@
 
 #include <unistd.h>
 
+#include <cerrno>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -81,9 +82,15 @@ struct ParsedSig {
   char ident[256];
   char team[64];
   uint64_t slice_offset;
+  uint64_t superblob_file_off;  // file offset of CS_SuperBlob (for on-demand CS_OPS_BLOB)
+  uint64_t cd_file_off;         // file offset of chosen SHA-256 CodeDirectory (for on-demand CDHash)
+  uint32_t cd_flags;
   uint8_t cdhash[20];
   bool has_cdhash;
-  uint8_t* superblob;  // CS_SuperBlob (0xfade0cc0) for CS_OPS_BLOB
+  uint32_t cd_off;     // byte offset of chosen SHA-256 CodeDirectory within superblob
+  uint32_t cd_len;     // byte length of chosen SHA-256 CodeDirectory
+  bool cd_pending;     // true when cdhash is deferred until ensure_cdhash()
+  uint8_t* superblob;  // CS_SuperBlob (0xfade0cc0) when keep_superblob=true; nullptr otherwise
   uint32_t superblob_len;
   uint8_t* ents;       // XML entitlements blob, with its header
   uint32_t ents_len;
@@ -99,9 +106,117 @@ inline void free_parsed_sig(ParsedSig* s) {
   s->superblob = nullptr;
   s->ents = nullptr;
   s->der = nullptr;
+  s->superblob_file_off = 0;
   s->superblob_len = 0;
   s->ents_len = 0;
   s->der_len = 0;
+  s->cd_file_off = 0;
+  s->cd_off = 0;
+  s->cd_len = 0;
+  s->cd_pending = false;
+}
+
+inline bool pread_all(int fd, void* buf, size_t len, uint64_t off) {
+  auto* dst = static_cast<uint8_t*>(buf);
+  size_t done = 0;
+  while (done < len) {
+    ssize_t n = pread(fd, dst + done, len - done, static_cast<off_t>(off + done));
+    if (n < 0) {
+      if (errno == EINTR) continue;
+      return false;
+    }
+    if (n == 0) {
+      errno = EIO;
+      return false;
+    }
+    done += static_cast<size_t>(n);
+  }
+  return true;
+}
+
+enum class CdhashResult {
+  kOk,       // s->cdhash populated (s->has_cdhash == true)
+  kAbsent,   // image has no SHA-256 CodeDirectory
+  kIoError,  // deferred read from fd failed (caller should propagate error, not all-zero hash)
+};
+
+// Computes the SHA-256 CDHash lazily when parse_macho_signature() was called with
+// eager_cdhash=false. When keep_superblob=false, callers pass an open `fd` to the image
+// so the CodeDirectory can be read on demand without retaining the whole superblob in RAM.
+inline CdhashResult ensure_cdhash_status(ParsedSig* s, int fd = -1) {
+  if (!s) return CdhashResult::kAbsent;
+  if (s->has_cdhash) return CdhashResult::kOk;
+  if (!s->cd_pending || s->cd_len == 0 || s->cd_len > kMaxSigBytes) {
+    s->cd_pending = false;
+    return CdhashResult::kAbsent;
+  }
+  uint8_t digest[32];
+  if (s->superblob) {
+    if (s->cd_off > s->superblob_len || s->cd_len > s->superblob_len - s->cd_off) {
+      s->cd_pending = false;
+      return CdhashResult::kAbsent;
+    }
+    sha256(s->superblob + s->cd_off, s->cd_len, digest);
+  } else {
+    if (fd < 0) {
+      errno = EBADF;
+      return CdhashResult::kIoError;
+    }
+    uint8_t* buf = static_cast<uint8_t*>(malloc(s->cd_len));
+    if (!buf) {
+      errno = ENOMEM;
+      return CdhashResult::kIoError;
+    }
+    bool ok = pread_all(fd, buf, s->cd_len, s->cd_file_off);
+    const int saved_err = errno;
+    if (ok) sha256(buf, s->cd_len, digest);
+    free(buf);
+    if (!ok) {
+      errno = saved_err;
+      return CdhashResult::kIoError;
+    }
+  }
+  memcpy(s->cdhash, digest, 20);
+  s->has_cdhash = true;
+  s->cd_pending = false;
+  return CdhashResult::kOk;
+}
+
+inline bool ensure_cdhash(ParsedSig* s, int fd = -1) {
+  return ensure_cdhash_status(s, fd) == CdhashResult::kOk;
+}
+
+// Reads the embedded CS_SuperBlob on demand when keep_superblob=false.
+// Caller owns *out (free()). On failure, sets *io_err (if non-null) to a Linux errno.
+inline bool read_superblob(int fd, const ParsedSig& s, uint8_t** out, int* io_err = nullptr) {
+  if (!out) return false;
+  *out = nullptr;
+  if (s.superblob_len < 12 || s.superblob_len > kMaxSigBytes) {
+    if (io_err) *io_err = ENOENT;
+    return false;
+  }
+  if (fd < 0) {
+    if (io_err) *io_err = EBADF;
+    return false;
+  }
+  uint8_t* buf = static_cast<uint8_t*>(malloc(s.superblob_len));
+  if (!buf) {
+    if (io_err) *io_err = ENOMEM;
+    return false;
+  }
+  if (!pread_all(fd, buf, s.superblob_len, s.superblob_file_off)) {
+    const int e = errno ? errno : EIO;
+    free(buf);
+    if (io_err) *io_err = e;
+    return false;
+  }
+  if (be32(buf) != 0xfade0cc0) {
+    free(buf);
+    if (io_err) *io_err = EIO;
+    return false;
+  }
+  *out = buf;
+  return true;
 }
 
 inline void copy_bounded_cstr(char* dst, size_t cap, const uint8_t* src, size_t max_len) {
@@ -121,25 +236,67 @@ inline void replace_blob(uint8_t** dst, uint32_t* dst_len, const uint8_t* src, u
   *dst_len = len;
 }
 
+// Extracts the preferred SHA-256 CDHash (first 20 bytes) from a Mach-O LC_CODE_SIGNATURE
+// SuperBlob at `sig_file_offset` of `sig_size` bytes in `fd`. Returns true if found.
+inline bool parse_cdhash_at(int fd, uint64_t sig_file_offset, uint32_t sig_size,
+                            uint8_t cdhash_out[20]) {
+  if (!cdhash_out || sig_size < 12 || sig_size > kMaxSigBytes) return false;
+  uint8_t* blob = static_cast<uint8_t*>(malloc(sig_size));
+  if (!blob) return false;
+  bool has_cdhash = false;
+  if (pread(fd, blob, sig_size, static_cast<off_t>(sig_file_offset)) ==
+          static_cast<ssize_t>(sig_size) &&
+      be32(blob) == 0xfade0cc0) {
+    uint32_t count = be32(blob + 8);
+    const uint32_t max_count = (sig_size - 12) / 8;
+    if (count > max_count) count = max_count;
+    bool best_sha256 = false;
+    for (uint32_t k = 0; k < count; ++k) {
+      const uint32_t type = be32(blob + 12 + k * 8);
+      const uint32_t boff = be32(blob + 16 + k * 8);
+      if (boff > sig_size || sig_size - boff < 8) continue;
+      const uint8_t* b = blob + boff;
+      const uint32_t magic = be32(b), blen = be32(b + 4);
+      if (blen < 8 || blen > sig_size - boff) continue;
+      if (magic == 0xfade0c02 && (type == 0 || (type >= 0x1000 && type < 0x1005))) {
+        const uint8_t htype = blen > 37 ? b[37] : 0;
+        if (htype == 2 && (!has_cdhash || !best_sha256)) {
+          uint8_t digest[32];
+          sha256(b, blen, digest);
+          memcpy(cdhash_out, digest, 20);
+          has_cdhash = true;
+          best_sha256 = true;
+        }
+      }
+    }
+  }
+  free(blob);
+  return has_cdhash;
+}
+
 // Reads the signature of a (thin or fat) arm64e Mach-O from `fd`.
-inline bool parse_macho_signature(int fd, ParsedSig* s) {
+// When eager_cdhash is false, SHA-256 hashing of the CodeDirectory is deferred until
+// ensure_cdhash(s, fd) is called. When keep_superblob is false, the raw superblob is
+// freed immediately and only its file offsets/lengths are recorded for on-demand reads.
+inline bool parse_macho_signature(int fd, ParsedSig* s, bool eager_cdhash = true,
+                                  bool keep_superblob = true) {
   uint8_t h[32];
   uint64_t base = 0;
   bool ok = false;
-  if (pread(fd, h, 32, 0) != 32) return false;
+  if (!pread_all(fd, h, 32, 0)) return false;
   if (be32(h) == 0xCAFEBABE) {  // fat: pick arm64
     uint32_t n = be32(h + 4);
     bool found_arch = false;
     for (uint32_t i = 0; i < n && i < 8; ++i) {
       uint8_t a[20];
-      if (pread(fd, a, 20, 8 + i * 20) != 20) break;
+      if (!pread_all(fd, a, 20, 8 + i * 20)) break;
       if (be32(a) == 0x0100000C) {
         base = be32(a + 8);
         found_arch = true;
         if ((be32(a + 4) & 0xff) == 2) break;
       }
     }
-    if (!found_arch || pread(fd, h, 32, static_cast<off_t>(base)) != 32) return false;
+    if (!found_arch || !pread_all(fd, h, 32, base)) return false;
   }
   if (le32(h) != 0xFEEDFACF) return false;
 
@@ -148,7 +305,7 @@ inline bool parse_macho_signature(int fd, ParsedSig* s) {
   if (sz == 0 || sz > kMaxSigBytes) return false;
   uint8_t* cmds = static_cast<uint8_t*>(malloc(sz));
   if (!cmds) return false;
-  if (pread(fd, cmds, sz, static_cast<off_t>(base + 32)) == static_cast<ssize_t>(sz)) {
+  if (pread_all(fd, cmds, sz, base + 32)) {
     for (uint32_t i = 0, off = 0; i < ncmds && off + 8 <= sz; ++i) {
       uint32_t cmd = le32(cmds + off), csz = le32(cmds + off + 4);
       if (csz < 8 || csz > sz - off) break;
@@ -156,12 +313,14 @@ inline bool parse_macho_signature(int fd, ParsedSig* s) {
         uint32_t dataoff = le32(cmds + off + 8), datasize = le32(cmds + off + 12);
         if (datasize >= 12 && datasize <= kMaxSigBytes) {
           uint8_t* blob = static_cast<uint8_t*>(malloc(datasize));
-          if (blob &&
-              pread(fd, blob, datasize, static_cast<off_t>(base + dataoff)) ==
-                  static_cast<ssize_t>(datasize) &&
+          if (blob && pread_all(fd, blob, datasize, base + dataoff) &&
               be32(blob) == 0xfade0cc0) {
             uint32_t slen = be32(blob + 4);
-            if (slen >= 12 && slen <= datasize) replace_blob(&s->superblob, &s->superblob_len, blob, slen);
+            if (slen >= 12 && slen <= datasize) {
+              s->superblob_file_off = base + dataoff;
+              s->superblob_len = slen;
+              if (keep_superblob) replace_blob(&s->superblob, &s->superblob_len, blob, slen);
+            }
             uint32_t count = be32(blob + 8);
             uint32_t max_count = (datasize - 12) / 8;
             if (count > max_count) count = max_count;
@@ -177,6 +336,7 @@ inline bool parse_macho_signature(int fd, ParsedSig* s) {
                 if (type == 0) {
                   if (blen >= 24) {
                     uint32_t version = be32(b + 8), ioff = be32(b + 20);
+                    s->cd_flags = be32(b + 12);
                     if (ioff < blen) copy_bounded_cstr(s->ident, sizeof s->ident, b + ioff, blen - ioff);
                     if (version >= 0x20200 && blen >= 52) {
                       uint32_t toff = be32(b + 48);
@@ -185,11 +345,20 @@ inline bool parse_macho_signature(int fd, ParsedSig* s) {
                   }
                   ok = true;
                 }
-                if (htype == 2 && (!s->has_cdhash || !best_sha256)) {
-                  uint8_t digest[32];
-                  sha256(b, blen, digest);
-                  memcpy(s->cdhash, digest, 20);
-                  s->has_cdhash = true;
+                if (htype == 2 && !best_sha256) {
+                  if (!eager_cdhash && boff <= s->superblob_len &&
+                      blen <= s->superblob_len - boff) {
+                    s->cd_off = boff;
+                    s->cd_len = blen;
+                    s->cd_file_off = base + dataoff + boff;
+                    s->cd_pending = true;
+                  } else {
+                    uint8_t digest[32];
+                    sha256(b, blen, digest);
+                    memcpy(s->cdhash, digest, 20);
+                    s->has_cdhash = true;
+                    s->cd_pending = false;
+                  }
                   best_sha256 = true;
                 }
               } else if (magic == 0xfade7171) {
@@ -299,6 +468,62 @@ inline void normalize_app_identity(const char* guest_path, ParsedSig* s) {
       }
     }
   }
+}
+
+// CS_OPS_STATUS flag bits and CS_OPS_VALIDATION_CATEGORY values (XNU osfmk/kern/cs_blobs.h).
+// CS_DYLD_PLATFORM (0x02000000, now CS_NO_UNTRUSTED_HELPERS) stays in kCsBaseFlags because
+// iDroid maps the platform /usr/lib/dyld for third-party applications too.
+inline constexpr uint32_t kCsBaseFlags =
+    0x1u |        // CS_VALID
+    0x100u |      // CS_HARD
+    0x200u |      // CS_KILL
+    0x800u |      // CS_RESTRICT
+    0x1000u |     // CS_ENFORCEMENT
+    0x2000u |     // CS_REQUIRE_LV
+    0x4000u |     // CS_ENTITLEMENTS_VALIDATED
+    0x2000000u |  // CS_DYLD_PLATFORM / CS_NO_UNTRUSTED_HELPERS
+    0x20000000u;  // CS_SIGNED
+inline constexpr uint32_t kCsPlatformBinary = 0x4000000u;  // CS_PLATFORM_BINARY
+inline constexpr uint32_t kCsAdhocFlag = 0x2u;
+
+// XNU osfmk/kern/cs_blobs.h CS_VALIDATION_CATEGORY_* ABI values:
+//   1 = PLATFORM, 2 = TESTFLIGHT, 3 = DEVELOPMENT, 4 = APP_STORE, 5 = ENTERPRISE.
+inline constexpr uint32_t kValidationCategoryPlatform = 1u;
+inline constexpr uint32_t kValidationCategoryDevelopment = 3u;
+inline constexpr uint32_t kValidationCategoryAppStore = 4u;
+
+// True for immutable OS/firmware locations (excluding /System/Volumes/Data, where user
+// apps and data live on macOS).
+inline bool is_system_binary_path(const char* guest_path) {
+  if (!guest_path || guest_path[0] != '/') return false;
+  auto has_dir = [&](const char* dir, size_t len) {
+    return strncmp(guest_path, dir, len) == 0 && (guest_path[len] == '/' || guest_path[len] == '\0');
+  };
+  if (has_dir("/System", 7)) return !has_dir("/System/Volumes/Data", 20);
+  if (has_dir("/usr", 4)) return !has_dir("/usr/local", 10);
+  return has_dir("/bin", 4) || has_dir("/sbin", 5);
+}
+
+// True for OS/firmware binaries and Apple's migrated system apps (which carry no developer
+// Team ID). Third-party apps signed with a developer, App Store, or sideload Team ID
+// outside immutable system directories are non-platform binaries.
+inline bool is_platform_binary(const char* guest_path, const ParsedSig& sig) {
+  if (is_system_binary_path(guest_path)) return true;
+  return sig.team[0] == '\0';
+}
+
+inline uint32_t status_flags_for(const char* guest_path, const ParsedSig& sig) {
+  return is_platform_binary(guest_path, sig) ? (kCsBaseFlags | kCsPlatformBinary) : kCsBaseFlags;
+}
+
+// Non-ad-hoc third-party binaries carrying a Team ID fall back to App Store (4) as an
+// approximation: without CMS certificate verification, a Team ID alone cannot distinguish
+// App Store, Developer ID, and Enterprise signatures.
+inline uint32_t validation_category_for(const char* guest_path, const ParsedSig& sig) {
+  if (is_platform_binary(guest_path, sig)) return kValidationCategoryPlatform;
+  if (strcmp(sig.team, "IDROIDAPPS") == 0 || (sig.cd_flags & kCsAdhocFlag) != 0)
+    return kValidationCategoryDevelopment;
+  return kValidationCategoryAppStore;
 }
 
 }  // namespace idroid::trap::codesign_parse

@@ -125,6 +125,7 @@ func buildSyntheticUDIF(t *testing.T, chunks []synthChunk) []byte {
 	copy(mish[:4], "mish")
 	be.PutUint32(mish[200:], uint32(len(chunks)+1))
 	for i, ch := range chunks {
+		be.PutUint64(mish[16:], max(be.Uint64(mish[16:]), ch.sector+ch.sectors))
 		off := uint64(data.Len())
 		if ch.offset != nil {
 			off = *ch.offset

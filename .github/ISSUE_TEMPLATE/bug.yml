@@ -13,6 +13,7 @@ body:
         - Most stuck first boots are answered already: read the [known issues](https://github.com/tiann/iDroid/blob/main/KNOWN-ISSUES.md) first.
         - Search [every issue, closed ones too](https://github.com/tiann/iDroid/issues?q=is%3Aissue). For the same problem, add your logs to the issue that is there.
         - Questions, requests for a device and ideas go to [Discussions](https://github.com/tiann/iDroid/discussions).
+        - Every issue is read, and a mention does not move it ahead: @-mention the maintainer only for a disagreement, a decision or coordination.
 
   - type: checkboxes
     id: checks
@@ -70,7 +71,7 @@ body:
     attributes:
       label: Logs
       description: |
-        Long-press iDroid's icon → **Settings** → **Share logs**, and drop the ZIP file here. Share them after the problem and before opening the app again: each boot overwrites the log. A report without them is closed until they are added.
+        Long-press iDroid's icon → **Settings** → **Feedback and diagnostics** → **Share logs**, and drop the ZIP file here. Share them after the problem and before opening the app again: each boot overwrites the log. A report without them is closed until they are added.
       placeholder: Drop idroid-logs-*.zip here
     validations:
       required: true

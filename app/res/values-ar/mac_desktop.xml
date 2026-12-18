@@ -1,0 +1,113 @@
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<resources>
+    <string name="mac_desktop_title">سطح المكتب على حاسوب</string>
+    <string name="mac_desktop_summary_off">استخدم macOS بملء الشاشة على حاسوب عبر scrcpy أو شاشة خارجية</string>
+    <string name="mac_desktop_summary_on">جاهز · %1$s</string>
+    <string name="mac_desktop_summary_connected">الشاشة متصلة · %1$s</string>
+
+    <string name="mac_desktop_status_heading">فحص البيئة</string>
+    <string name="mac_desktop_check_android">Android وإدخال UHID</string>
+    <string name="mac_desktop_check_android_uhid">Android %1$s (API %2$d): شاشة افتراضية + فأرة ولوحة مفاتيح UHID مدعومة</string>
+    <string name="mac_desktop_check_android_mirror">Android %1$s (API %2$d): يُنصح بوضع «النسخ المطابق + UHID» أو «شاشة خارجية» (يلزم Android 15 أو أحدث لفأرة UHID على شاشة افتراضية)</string>
+    <string name="mac_desktop_check_android_sdk">Android %1$s (API %2$d): وضع «شاشة افتراضية (SDK)» أو «شاشة خارجية» (يلزم Android 11 أو أحدث لـ UHID والصوت)</string>
+    <string name="mac_desktop_check_android_mirror_sdk">Android %1$s (API %2$d): وضع «النسخ المطابق (SDK)» أو «شاشة خارجية» (يلزم Android 10 أو أحدث للشاشة الافتراضية، وAndroid 11 أو أحدث لـ UHID والصوت)</string>
+    <string name="mac_desktop_check_dev">خيارات المطورين</string>
+    <string name="mac_desktop_check_dev_on">مفعّلة</string>
+    <string name="mac_desktop_check_dev_off">متوقفة: فعّلها من «حول الهاتف» (انقر «رقم الإصدار» 7 مرات) لاستخدام ADB وscrcpy</string>
+    <string name="mac_desktop_check_adb">تصحيح أخطاء USB</string>
+    <string name="mac_desktop_check_adb_on">مفعّل</string>
+    <string name="mac_desktop_check_adb_off">متوقف: شغّل تصحيح أخطاء USB في خيارات المطورين ليتمكن scrcpy من الاتصال من حاسوب</string>
+    <string name="mac_desktop_check_display">شاشة خارجية</string>
+    <string name="mac_desktop_check_display_found">متصلة: %1$s</string>
+    <string name="mac_desktop_check_display_none">لا توجد شاشة متصلة بعد — صِل شاشة عبر USB-C HDMI/DP أو شغّل scrcpy على حاسوبك</string>
+
+    <string name="mac_desktop_setup_heading">إعداد الحاسوب (scrcpy)</string>
+    <string name="mac_desktop_setup_body">ثبّت scrcpy (يُنصح بالإصدار 3.3 أو أحدث) وADB على حاسوبك، ثم صِل هاتفك عبر USB أو ADB اللاسلكي. فعّل «سطح المكتب على حاسوب» أو انقر «بدء» قبل تشغيل أمر بدقة مخصصة. اختر نظام تشغيل حاسوبك أعلى مربع الأمر:</string>
+    <string name="mac_desktop_setup_install_label">تثبيت scrcpy</string>
+    <string name="mac_desktop_setup_linux_note">إذا كانت توزيعة Linux لديك توفّر إصدارًا أقدم من scrcpy (&lt; 3.3)، فنزّل أحدث إصدار من GitHub.</string>
+    <string name="mac_desktop_setup_releases">فتح إصدارات scrcpy</string>
+    <string name="mac_desktop_setup_done">ثبّتُّ scrcpy</string>
+    <string name="mac_desktop_setup_reopen">دليل إعداد الحاسوب</string>
+    <string name="mac_desktop_setup_reopen_detail">تعليمات تثبيت scrcpy وADB (انقر لعرضها مجددًا)</string>
+
+    <string name="mac_desktop_launch_heading">التشغيل والأمر</string>
+    <string name="mac_desktop_launch_cmd_label">أمر التشغيل</string>
+    <string name="mac_desktop_launch_tip_macos">يستخدم مفتاح Option الأيمن مفتاحَ اختصار خاصًا بـ scrcpy، لتذهب مفاتيح Cmd وCtrl وOption الأيسر إلى macOS. إذا أبلغ scrcpy عن عدة أجهزة ADB (مثل USB ولاسلكي)، فأضف ‎-d (لـ USB) أو ‎-e (للاسلكي).</string>
+    <string name="mac_desktop_launch_tip_pc">يستخدم مفتاح Ctrl الأيمن مفتاحَ اختصار خاصًا بـ scrcpy، لتذهب مفاتيح Ctrl وAlt وSuper/Win إلى macOS. إذا أبلغ scrcpy عن عدة أجهزة ADB (مثل USB ولاسلكي)، فأضف ‎-d (لـ USB) أو ‎-e (للاسلكي).</string>
+    <string name="mac_desktop_launch_external_note">صِل شاشتك عبر USB-C HDMI/DP أو فعّل DeX أو وضع سطح المكتب، ثم انقر «بدء». ينتقل macOS تلقائيًا إلى الشاشة الخارجية ويحوّل شاشة هذا الهاتف إلى لوحة لمس.</string>
+    <string name="mac_desktop_copy">نسخ</string>
+    <string name="mac_desktop_copied">نُسخ</string>
+    <string name="mac_desktop_share">مشاركة</string>
+    <string name="mac_desktop_share_title">مشاركة أمر scrcpy</string>
+    <string name="mac_desktop_start">بدء</string>
+    <string name="mac_desktop_restarting">جارٍ إعادة تشغيل macOS…</string>
+
+    <string name="mac_desktop_options_heading">العرض والإدخال</string>
+    <string name="mac_desktop_enable">تفعيل سطح المكتب على حاسوب</string>
+    <string name="mac_desktop_enable_on">يستخدم تفضيلات الدقة والإدخال أدناه عند إقلاع macOS</string>
+    <string name="mac_desktop_enable_off">متوقف: يستخدم أبعاد الشاشة الافتراضية أو الشاشة الخارجية</string>
+    <string name="mac_desktop_resolution">الدقة ونسبة العرض إلى الارتفاع</string>
+    <string name="mac_desktop_resolution_auto_detail">تلقائي · يطابق الشاشة المستهدفة (%1$s)</string>
+    <string name="mac_desktop_resolution_custom_detail">مخصص · %1$s</string>
+    <string name="mac_desktop_custom_title">دقة مخصصة</string>
+    <string name="mac_desktop_custom_hint">بكسلات الوضع الأفقي (العرض 640–3840، الارتفاع 480–2560، تُقرَّب إلى قيم زوجية)</string>
+    <string name="mac_desktop_custom_width">العرض (بكسل)</string>
+    <string name="mac_desktop_custom_height">الارتفاع (بكسل)</string>
+
+    <string name="mac_desktop_mode">وضع الاتصال</string>
+    <string name="mac_desktop_mode_virtual_uhid">شاشة افتراضية + UHID</string>
+    <string name="mac_desktop_mode_virtual_uhid_desc">نافذة حاسوب بملء الشاشة بنسبة عرض إلى ارتفاع مطابقة، مع لوحة مفاتيح وفأرة UHID عتادية (Android 15 أو أحدث)</string>
+    <string name="mac_desktop_mode_mirror_uhid">النسخ المطابق + UHID</string>
+    <string name="mac_desktop_mode_mirror_uhid_desc">لوحة مفاتيح وفأرة UHID كاملتان على Android 11–14 (يُطفئ شاشة الهاتف)</string>
+    <string name="mac_desktop_mode_virtual_sdk">شاشة افتراضية (SDK)</string>
+    <string name="mac_desktop_mode_virtual_sdk_desc">نافذة حاسوب افتراضية مع فأرة ولوحة مفاتيح SDK (Android 10–14)</string>
+    <string name="mac_desktop_mode_mirror_sdk">النسخ المطابق (SDK)</string>
+    <string name="mac_desktop_mode_mirror_sdk_desc">نسخ مطابق متوافق للشاشة مع إدخال SDK لإصدارات Android 8.0–9</string>
+    <string name="mac_desktop_mode_external">شاشة خارجية / DeX</string>
+    <string name="mac_desktop_mode_external_desc">اتصال مباشر عبر USB-C HDMI/DP أو DeX أو شاشة سطح المكتب للمطورين دون scrcpy</string>
+
+    <string name="mac_desktop_video_codec">ترميز الفيديو</string>
+    <string name="mac_desktop_video_codec_h265">H.265 (HEVC)</string>
+    <string name="mac_desktop_video_codec_h265_desc">ضغط أكثر كفاءة لنصوص أوضح وتدرجات لونية أدق (يُنصح به إذا كان مدعومًا)</string>
+    <string name="mac_desktop_video_codec_h264">H.264 (AVC)</string>
+    <string name="mac_desktop_video_codec_h264_desc">الأوسع توافقًا مع برامج الترميز في الأجهزة القديمة</string>
+    <string name="mac_desktop_video_codec_av1">AV1</string>
+    <string name="mac_desktop_video_codec_av1_desc">أعلى كفاءة ضغط على الأجهزة التي تدعم ترميز AV1 عتاديًا</string>
+
+    <string name="mac_desktop_video_bitrate">معدل البت للفيديو</string>
+    <string name="mac_desktop_video_bitrate_24">24 ميغابت/ثانية</string>
+    <string name="mac_desktop_video_bitrate_24_desc">يستهلك نطاقًا تردديًا أقل، ويناسب اتصال ADB اللاسلكي</string>
+    <string name="mac_desktop_video_bitrate_40">40 ميغابت/ثانية</string>
+    <string name="mac_desktop_video_bitrate_40_desc">توازن بين دقة التفاصيل ووضوح الألوان (يُنصح به)</string>
+    <string name="mac_desktop_video_bitrate_60">60 ميغابت/ثانية</string>
+    <string name="mac_desktop_video_bitrate_60_desc">جودة عالية بدقة QHD أو WQXGA عبر USB</string>
+    <string name="mac_desktop_video_bitrate_80">80 ميغابت/ثانية</string>
+    <string name="mac_desktop_video_bitrate_80_desc">أعلى جودة للصورة عبر USB</string>
+
+    <string name="mac_desktop_full_range_color">ألوان BT.709 بالنطاق الكامل</string>
+    <string name="mac_desktop_full_range_color_on">يطلب إخراج ألوان BT.709 بالنطاق الكامل من 0 إلى 255 للحد من بهتان الألوان (color-range=1, color-standard=1)</string>
+    <string name="mac_desktop_full_range_color_off">يستخدم إعدادات برنامج الترميز الافتراضية لنطاق الألوان ومصفوفتها</string>
+
+    <string name="mac_desktop_swap_alt_cmd">تبديل Alt ↔ Cmd</string>
+    <string name="mac_desktop_swap_alt_cmd_on">يعمل Alt كمفتاح Command (⌘) ويعمل Meta/Win كمفتاح Option (⌥) — مفيد مع لوحات مفاتيح Windows/Linux</string>
+    <string name="mac_desktop_swap_alt_cmd_off">التعيين القياسي: Alt → Option (⌥)، وMeta/Win/Cmd → Command (⌘)</string>
+    <string name="mac_desktop_natural_scroll">التمرير الطبيعي</string>
+    <string name="mac_desktop_natural_scroll_on">يطابق اتجاه التمرير حركة الأصابع على لوحة اللمس</string>
+    <string name="mac_desktop_natural_scroll_off">اتجاه التمرير القياسي لعجلة فأرة الحاسوب</string>
+    <string name="mac_desktop_hide_overlay">إخفاء زر لوحة المفاتيح على الشاشة</string>
+    <string name="mac_desktop_hide_overlay_on">يُخفي زر ⌨ العائم ما دامت لوحة مفاتيح فعلية متصلة</string>
+    <string name="mac_desktop_hide_overlay_off">يُبقي زر ⌨ العائم على الشاشة عند تفعيله في الإعدادات</string>
+    <string name="mac_desktop_forward_audio">تمرير الصوت إلى الحاسوب</string>
+    <string name="mac_desktop_forward_audio_on">يبث صوت macOS عبر scrcpy إلى سماعات حاسوبك</string>
+    <string name="mac_desktop_forward_audio_off">يُبقي الصوت على الهاتف (--no-audio)</string>
+    <string name="mac_desktop_turn_screen_off">إطفاء شاشة الهاتف</string>
+    <string name="mac_desktop_turn_screen_off_on">يُطفئ شاشة الهاتف أثناء النسخ المطابق (--turn-screen-off)</string>
+    <string name="mac_desktop_turn_screen_off_off">يُبقي شاشة الهاتف مضاءة أثناء النسخ المطابق</string>
+    <string name="mac_desktop_footer">تُطبَّق الدقة ونسبة العرض إلى الارتفاع عند بدء macOS أو إعادة تشغيله.</string>
+
+    <string name="mac_desktop_restart_title">إعادة تشغيل macOS بدقة %1$s؟</string>
+    <string name="mac_desktop_restart_body">يعمل macOS حاليًا بدقة %1$s. هل تريد إعادة تشغيله الآن لتسري الدقة ونسبة العرض إلى الارتفاع الجديدتان؟</string>
+    <string name="mac_desktop_restart_body_unknown">يعمل macOS بالفعل من جلسة سابقة. هل تريد إعادة تشغيله الآن لتسري الدقة %1$s؟</string>
+    <string name="mac_desktop_restart_now">إعادة التشغيل والبدء</string>
+    <string name="mac_desktop_open_without_restart">فتح الجلسة الحالية</string>
+</resources>

@@ -1,0 +1,30 @@
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<resources>
+    <string name="net_lan">الشبكة المحلية</string>
+    <string name="net_lan_on">مسموح · أدِر الوصول من إعدادات Android</string>
+    <string name="net_lan_off">السماح لتطبيقات النظام الضيف بالاتصال بالأجهزة على شبكتك المحلية</string>
+    <string name="net_check">تشخيص الشبكة</string>
+    <string name="net_check_detail">فحص اتصال Android وDNS وHTTPS في النظام الضيف</string>
+    <string name="net_host">Android · %s</string>
+    <string name="net_validated">تم التحقق من الإنترنت</string>
+    <string name="net_unverified">لم يُتحقق من الإنترنت</string>
+    <string name="net_unknown">الحالة غير معروفة</string>
+    <string name="net_offline">لا توجد شبكة نشطة</string>
+    <string name="net_consent">لم تُختبر شبكة النظام الضيف بعد. تشغيل فحص داخل %1$s؟ سيفحص الواجهة، ويحلّ اسم example.com، ويرسل طلب HTTPS HEAD إلى https://example.com/ دون ملفات تعريف الارتباط أو بيانات اعتماد أو ملفات. يمكن للموقع رؤية عنوان IP العام الخاص بك.</string>
+    <string name="net_run">تشغيل الفحص</string>
+    <string name="net_not_running">لم يُختبر النظام الضيف. شغّل النظام المحدد وحاول مرة أخرى.</string>
+    <string name="net_unavailable">لا توجد نتيجة من النظام الضيف. تأكد من أن النظام الضيف يشغّل الإصدار الحالي من مساعد iDroid.</string>
+    <string name="net_in_progress">جارٍ فحص %s…</string>
+    <string name="net_busy">لا يزال فحص سابق قيد التشغيل في %s. حاول مرة أخرى لاحقًا.</string>
+    <string name="net_previous">الفحص السابق\n\n%s</string>
+    <string name="net_report">%1$s · example.com\nالواجهة (en0 IPv4) · %2$s\nDNS · %3$s\nHTTPS · %4$s</string>
+    <string name="net_ok">نجح</string>
+    <string name="net_failed">فشل</string>
+    <string name="net_timeout">انتهت المهلة</string>
+    <string name="net_skipped">لم يُختبر</string>
+    <string name="net_http">متصل، لكن الخادم أعاد حالة غير 2xx</string>
+    <string name="net_tls">خطأ في TLS أو الشهادة</string>
+    <string name="net_context">VPN · %1$s\nDNS الخاص · %2$s</string>
+    <string name="net_enabled">مفعّل</string>
+    <string name="net_disabled">متوقف</string>
+</resources>

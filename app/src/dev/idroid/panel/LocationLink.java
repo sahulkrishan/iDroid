@@ -33,6 +33,7 @@ final class LocationLink {
     static final int REQUEST = 41;                // Activity.requestPermissions' code
     private static final long INTERVAL_MS = 1000;
     private static final String ASKED = "location-asked";  // the "panel" preferences' key
+    private static final String WIFI_ASKED = "wifi-location-asked";
 
     private static LocationListener listener;
 
@@ -48,6 +49,21 @@ final class LocationLink {
         android.content.SharedPreferences prefs = a.getSharedPreferences("panel", Context.MODE_PRIVATE);
         if (prefs.getBoolean(ASKED, false)) return;
         prefs.edit().putBoolean(ASKED, true).apply();
+        a.requestPermissions(new String[] {Manifest.permission.ACCESS_FINE_LOCATION,
+                Manifest.permission.ACCESS_COARSE_LOCATION}, REQUEST);
+    }
+
+    /**
+     * Asks for the fine location permission WifiLink needs to read the connected network's
+     * real SSID/BSSID. Kept separate from ask() so a denial for iOS location does not hide
+     * the Wi-Fi name prompt on macOS.
+     */
+    static void askWifi(Activity a) {
+        if (a.checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED)
+            return;
+        android.content.SharedPreferences prefs = a.getSharedPreferences("panel", Context.MODE_PRIVATE);
+        if (prefs.getBoolean(WIFI_ASKED, false)) return;
+        prefs.edit().putBoolean(WIFI_ASKED, true).apply();
         a.requestPermissions(new String[] {Manifest.permission.ACCESS_FINE_LOCATION,
                 Manifest.permission.ACCESS_COARSE_LOCATION}, REQUEST);
     }

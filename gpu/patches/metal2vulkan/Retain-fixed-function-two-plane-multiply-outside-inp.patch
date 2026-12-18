@@ -1,0 +1,343 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: zzkkkz <aaaccc2001@outlook.com>
+Date: Wed, 16 Dec 2026 20:04:06 +0800
+Subject: [PATCH] Retain fixed-function two-plane multiply outside
+ input-attachment slots
+
+Enabling RasterizationOrderColorAttachmentAccess on mixed-capability devices
+(such as Mesa Turnip with feedback loops and raster_order) turned off
+extended_blend::fixed_plane_multiply device-wide so slots 0..3 use ordered
+shader-emulated blending. However, input_attachments only covers color slots
+0..IN_PLACE_COLORS-1 (0..3), so an RGB10A8_2P_XR10 DestinationColor/Zero/Add
+multiply targeting color slot 4+ (or a bare pass without input attachments)
+was previously refused even though the base could render it via fixed-function
+blending.
+
+When a DestinationColor/Zero/Add two-plane multiply cannot read its
+destination color in place (e.g. color slot >= IN_PLACE_COLORS, bare passes,
+or arrayed fetches), fall back to the fixed-function two-plane multiply in
+lowering (extended_unorm_color::plan) and emit the matching Vulkan blend
+state in linking (extended_blend::extended_blend_with via link/graphics.rs).
+Bump SEMANTICS_VERSION 2488 -> 2489 and add a slot-4 mixed-capability
+regression test in engine_extended_range/targets.rs.
+
+Upstream-Status: Pending
+Signed-off-by: Misaka-Zhao <129380099+Misaka-Zhao@users.noreply.github.com>
+Signed-off-by: weishu <twsxtd@gmail.com>
+---
+ crates/metal2vulkan/src/cache/mod.rs          |   2 +-
+ .../lower/stage_io/extended_unorm_color.rs    |  22 +++
+ .../src/pipeline/extended_blend.rs            |  15 +-
+ .../src/pipeline/link/graphics.rs             |   9 +-
+ .../tests/engine_extended_range/targets.rs    | 181 ++++++++++++++++--
+ 5 files changed, 208 insertions(+), 21 deletions(-)
+
+diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
+index 681c53885180e1499e8199cf238e327d26dbc09c..43392ae23293aea3c8f40fb353f1cc68de52074f 100644
+--- a/crates/metal2vulkan/src/cache/mod.rs
++++ b/crates/metal2vulkan/src/cache/mod.rs
+@@ -60,7 +60,7 @@ mod tests;
+ /// unchanged version, and its bless records the version. Independent of the crate's version and of
+ /// [`ARTIFACT_FORMAT_VERSION`]. The commit that bumps it says what changed; this comment keeps no
+ /// history.
+-pub const SEMANTICS_VERSION: u32 = 2488;
++pub const SEMANTICS_VERSION: u32 = 2489;
+ 
+ /// The byte-layout version of encoded artifacts (`CompiledFunction::to_bytes` and the
+ /// [`PipelineArtifact`] encodings). Every encoded artifact carries it, and a decode under another
+diff --git a/crates/metal2vulkan/src/lower/stage_io/extended_unorm_color.rs b/crates/metal2vulkan/src/lower/stage_io/extended_unorm_color.rs
+index 038b7ca414951b539d23d05a15e69e4cb9c247ab..13999f391e1006bb62e04c12ec8992ee1355177e 100644
+--- a/crates/metal2vulkan/src/lower/stage_io/extended_unorm_color.rs
++++ b/crates/metal2vulkan/src/lower/stage_io/extended_unorm_color.rs
+@@ -104,6 +104,12 @@ pub(super) fn plan(
+         let pf = e.pixel_format;
+         if covered_on(pf, &b, e.first_alpha, cx.profile) {
+             cx.precision.extend(notes(pf, &b));
++        } else if plane_multiply(pf, &b)
++            && !cx.inputs.multisampled
++            && !can_read_color_in_place(cx, color)
++        {
++            // A bare pass or a slot beyond the in-place inputs still has fixed-function multiply.
++            cx.precision.extend(notes(pf, &b));
+         } else if shader_blend_supported(pf, &b, e.first_alpha, cx.profile) {
+             match plan_shader_blend(cx, color, e, &b) {
+                 Ok(()) => {}
+@@ -128,6 +134,22 @@ pub(super) fn plan(
+     }))
+ }
+ 
++fn can_read_color_in_place(cx: &SelectCx<'_>, color: u32) -> bool {
++    let tile_image = cx.inputs.tile_image_attachments;
++    if tile_image
++        && !cx
++            .profile
++            .fields()
++            .enabled
++            .features
++            .contains(&VkFeature::ShaderTileImageColorReadAccess)
++    {
++        return false;
++    }
++    !cx.inputs.arrayed_fetches.contains(&color)
++        && cx.inputs.input_attachments.get(&color) == Some(&SampledType::Float)
++}
++
+ fn refused_blend(e: ExtendedUnormColor) -> Error {
+     match e.plane {
+         Some(_) => Unsupported::format_use(FormatCause::TwoPlaneBlend),
+diff --git a/crates/metal2vulkan/src/pipeline/extended_blend.rs b/crates/metal2vulkan/src/pipeline/extended_blend.rs
+index 89fbe7d74ead0c228d02595183fbde0bf4457662..57722be8813953f94fbdc040e39625b6bb8a5e8b 100644
+--- a/crates/metal2vulkan/src/pipeline/extended_blend.rs
++++ b/crates/metal2vulkan/src/pipeline/extended_blend.rs
+@@ -548,6 +548,19 @@ pub(crate) fn extended_blend_for(
+     a: &ColorAttachmentDescriptor,
+     first_alpha: bool,
+     p: &DeviceProfile,
++) -> Result<Option<ExtendedBlend>, Error> {
++    extended_blend_with(a, first_alpha, false, p)
++}
++
++/// [`extended_blend_for`] where `allow_fixed_multiply` lets `RGB10A8_2P_XR10`'s
++/// `DestinationColor` / `Zero` / `Add` multiply use fixed-function blending even on profiles with
++/// `RasterizationOrderColorAttachmentAccess`, when the destination color cannot be read in place
++/// through an input attachment (such as color slot 4+ or a `bare` pass).
++pub(crate) fn extended_blend_with(
++    a: &ColorAttachmentDescriptor,
++    first_alpha: bool,
++    allow_fixed_multiply: bool,
++    p: &DeviceProfile,
+ ) -> Result<Option<ExtendedBlend>, Error> {
+     use vk::BlendFactor as V;
+     // Metal 4's placeholders resolve to their slot's own default first.
+@@ -566,7 +579,7 @@ pub(crate) fn extended_blend_for(
+         return Err(refused());
+     }
+     let b = ExtendedUnormBlend::of(a);
+-    if fixed_plane_multiply(pf, &b, p) {
++    if fixed_plane_multiply(pf, &b, p) || (allow_fixed_multiply && plane_multiply(pf, &b)) {
+         return Ok(Some(ExtendedBlend {
+             state: BlendState {
+                 src_color: V::SRC_ALPHA,
+diff --git a/crates/metal2vulkan/src/pipeline/link/graphics.rs b/crates/metal2vulkan/src/pipeline/link/graphics.rs
+index cdce9a104077b6da957bd81d986080acd4d9072a..a34d43b371014760ccfd86a05dfb12aeb1e48cd5 100644
+--- a/crates/metal2vulkan/src/pipeline/link/graphics.rs
++++ b/crates/metal2vulkan/src/pipeline/link/graphics.rs
+@@ -483,11 +483,18 @@ pub fn graphics_state(
+                                 }
+                                 true
+                             });
++                        let allow_fixed_multiply = !shader_blend
++                            && fs.is_some_and(|f| {
++                                let b = crate::pipeline::lower_inputs::ExtendedUnormBlend::of(a);
++                                crate::pipeline::extended_blend::plane_multiply(a.pixel_format, &b)
++                                    && !f.in_place_colors.contains(&color)
++                            });
+                         let blend = match written_here && color_writes::extended_unorm_blended(a) {
+                             true if shader_blend => None,
+-                            true => crate::pipeline::extended_blend::extended_blend_for(
++                            true => crate::pipeline::extended_blend::extended_blend_with(
+                                 a,
+                                 first_alpha,
++                                allow_fixed_multiply,
+                                 p,
+                             )?,
+                             false => None,
+diff --git a/crates/metal2vulkan/src/tests/engine_extended_range/targets.rs b/crates/metal2vulkan/src/tests/engine_extended_range/targets.rs
+index 3edba802600d1807d5877bb4b89d4e6975156c9a..256b201ec8e9c9ac1300f44453c60628aef9fc42 100644
+--- a/crates/metal2vulkan/src/tests/engine_extended_range/targets.rs
++++ b/crates/metal2vulkan/src/tests/engine_extended_range/targets.rs
+@@ -1326,27 +1326,57 @@ fn uncovered_two_plane_and_bgr10_blends_use_in_place_input_attachments() {
+         }
+ 
+         // Without `input_attachments` (dynamic rendering / feedback-loop path, or `bare` pass),
+-        // even on a profile with `AttachmentFeedbackLoopLayout` AND
+-        // `RasterizationOrderColorAttachmentAccess`, the pipeline MUST stay refused.
++        // or with an arrayed fetch on color 0: two-plane multiply falls back to fixed-function
++        // blending, while every other uncovered blend MUST stay refused.
+         let bare_inputs = fragment_inputs(&r, &ordered);
+-        let e = compile_with(&bc, "rt6_fill_rgba16float", &ordered, &bare_inputs)
+-            .expect_err("without input_attachments must refuse");
+-        assert!(
+-            matches!(&e, Error::Unsupported(u)
+-                if u.cause == Some(Cause::Format(FormatCause::TwoPlaneBlend))),
+-            "bare {name}: {e:?}"
+-        );
+-
+-        // With arrayed fetch on color 0, input attachments cannot serve it: must stay refused.
+         let mut arrayed_inputs = inputs.clone();
+         arrayed_inputs.arrayed_fetches.insert(0);
+-        let e = compile_with(&bc, "rt6_fill_rgba16float", &ordered, &arrayed_inputs)
+-            .expect_err("arrayed fetch must refuse");
+-        assert!(
+-            matches!(&e, Error::Unsupported(u)
+-                if u.cause == Some(Cause::Format(FormatCause::TwoPlaneBlend))),
+-            "arrayed {name}: {e:?}"
+-        );
++        if name == "multiply" {
++            for (kind, fb_inputs) in [("bare", &bare_inputs), ("arrayed", &arrayed_inputs)] {
++                let f = compile_with(&bc, "rt6_fill_rgba16float", &ordered, fb_inputs)
++                    .unwrap_or_else(|e| panic!("ordered {kind} multiply: {e}"));
++                assert!(f.interface.in_place_colors.is_empty(), "ordered {kind} multiply");
++                assert!(
++                    f.precision
++                        .contains(&PrecisionNote::ExtendedRangeBlendWindow),
++                    "ordered {kind} multiply"
++                );
++                let l = link(&[&v_ordered, &f], &render(&r), &ordered)
++                    .unwrap_or_else(|e| panic!("ordered {kind} multiply link: {e}"));
++                let states = &l.graphics.as_ref().unwrap().color_attachments;
++                let rgb = states[0].unwrap().blend.unwrap();
++                assert_eq!(
++                    (rgb.src_color, rgb.dst_color, rgb.color_op),
++                    (V::SRC_ALPHA, V::ONE_MINUS_SRC_COLOR, vk::BlendOp::ADD),
++                    "ordered {kind} multiply"
++                );
++                let alpha = states[3].expect("alpha plane at 3").blend.unwrap();
++                assert_eq!(
++                    (alpha.src_color, alpha.dst_color, alpha.color_op),
++                    want_plane_blend,
++                    "ordered {kind} multiply alpha"
++                );
++                let w = relocate(&f, &l.table).expect("relocate");
++                check_words_valid(&w, &f.requirements, &ordered)
++                    .unwrap_or_else(|e| panic!("ordered {kind} multiply L3: {e}"));
++            }
++        } else {
++            let e = compile_with(&bc, "rt6_fill_rgba16float", &ordered, &bare_inputs)
++                .expect_err("without input_attachments must refuse");
++            assert!(
++                matches!(&e, Error::Unsupported(u)
++                    if u.cause == Some(Cause::Format(FormatCause::TwoPlaneBlend))),
++                "bare {name}: {e:?}"
++            );
++
++            let e = compile_with(&bc, "rt6_fill_rgba16float", &ordered, &arrayed_inputs)
++                .expect_err("arrayed fetch must refuse");
++            assert!(
++                matches!(&e, Error::Unsupported(u)
++                    if u.cause == Some(Cause::Format(FormatCause::TwoPlaneBlend))),
++                "arrayed {name}: {e:?}"
++            );
++        }
+     }
+ 
+     // 2. When 4 color attachments push the alpha plane to attachment 4 (`>= IN_PLACE_COLORS`),
+@@ -2391,3 +2421,118 @@ fn bgra10xr_uncovered_blends_lower_in_shader() {
+     let words = relocate(&f, &linked.table).expect("relocate");
+     check_words_valid(&words, &f.requirements, p).expect("valid SPIR-V");
+ }
++
++/// On a mixed-capability profile exposing both `AttachmentFeedbackLoopLayout` and
++/// `RasterizationOrderColorAttachmentAccess` without coherent tile images (such as Mesa Turnip),
++/// `input_attachments` only covers color slots 0..3 (`IN_PLACE_COLORS`). An `RGB10A8_2P_XR10`
++/// `DestinationColor`/`Zero`/`Add` multiply targeting color slot 4 retains its fixed-function
++/// blend in both lowering and linking rather than failing pipeline creation, while other uncovered
++/// blends at slot 4 remain refused.
++#[test]
++fn two_plane_multiply_at_color_slot_4_keeps_fixed_blend_on_mixed_profile() {
++    use crate::device::{Device, VkExtension};
++    use crate::device::requirements::VkFeature;
++    use crate::metal::{BlendFactor as F, BlendOperation as O};
++    use crate::pipeline::artifact::PrecisionNote;
++    use vk::BlendFactor as V;
++    let groups = match llvm_assemble(&engine_dir().join("color_groups.ll")) {
++        Ok(b) => b,
++        Err(AssembleError::Missing(why)) => {
++            eprintln!("SKIPPED: {why}");
++            return;
++        }
++        Err(AssembleError::Rejected(why)) => panic!("llvm-as rejected color_groups.ll: {why}"),
++    };
++    let mut desc = crate::pipeline::testing::description("lavapipe").expect("lavapipe");
++    desc.extensions
++        .insert(VkExtension::ExtAttachmentFeedbackLoopLayout);
++    desc.features.insert(VkFeature::AttachmentFeedbackLoopLayout);
++    desc.extensions
++        .insert(VkExtension::ExtRasterizationOrderAttachmentAccess);
++    desc.features
++        .insert(VkFeature::RasterizationOrderColorAttachmentAccess);
++    desc.features
++        .remove(&VkFeature::ShaderTileImageColorReadAccess);
++    let device = Device::from_queries(desc).expect("mixed device");
++    let mixed = device.profile().clone();
++
++    let mut r = RenderLinkInputs::new();
++    for slot in 0..4 {
++        r.color_attachments[slot] = Some(ColorAttachmentDescriptor::new(PixelFormat::RGBA8Unorm));
++    }
++    let mut mul = ColorAttachmentDescriptor::new(PixelFormat::RGB10A82PXR10);
++    mul.blending_enabled = true;
++    mul.source_rgb_blend_factor = F::DestinationColor;
++    mul.destination_rgb_blend_factor = F::Zero;
++    mul.rgb_blend_operation = O::Add;
++    mul.source_alpha_blend_factor = F::DestinationColor;
++    mul.destination_alpha_blend_factor = F::Zero;
++    mul.alpha_blend_operation = O::Add;
++    r.color_attachments[4] = Some(mul);
++
++    let mut inputs = fragment_inputs(&r, &mixed);
++    inputs.input_attachments =
++        crate::pipeline::color_writes::input_attachments(&r.color_attachments, false, &mixed);
++    assert!(
++        !inputs.input_attachments.contains_key(&4),
++        "slot 4 sits past IN_PLACE_COLORS: {:?}",
++        inputs.input_attachments
++    );
++
++    let v = compile(&groups, "cg_cover", &mixed).expect("vertex");
++    let f = compile_with(&groups, "cg_five", &mixed, &inputs)
++        .expect("slot-4 two-plane multiply must fall back to fixed-function blend");
++    assert!(
++        f.interface.in_place_colors.is_empty(),
++        "slot-4 fixed multiply uses no in-place color"
++    );
++    assert!(
++        f.precision
++            .contains(&PrecisionNote::ExtendedRangeBlendWindow),
++        "slot-4 fixed multiply notes ExtendedRangeBlendWindow"
++    );
++    let l = link(&[&v, &f], &render(&r), &mixed).expect("slot-4 two-plane multiply link");
++    let states = &l.graphics.as_ref().expect("graphics").color_attachments;
++    let rgb = states[4]
++        .expect("slot-4 color attachment")
++        .blend
++        .expect("slot-4 fixed multiply blend");
++    assert_eq!(
++        (rgb.src_color, rgb.dst_color, rgb.color_op),
++        (V::SRC_ALPHA, V::ONE_MINUS_SRC_COLOR, vk::BlendOp::ADD)
++    );
++    assert_eq!((rgb.src_alpha, rgb.dst_alpha), (V::ZERO, V::ZERO));
++    let alpha = states[5]
++        .expect("slot-5 alpha plane attachment")
++        .blend
++        .expect("slot-5 alpha plane blend");
++    assert_eq!(
++        (alpha.src_color, alpha.dst_color, alpha.color_op),
++        (V::DST_COLOR, V::ZERO, vk::BlendOp::ADD)
++    );
++    for s in [&*v, &*f] {
++        let w = relocate(s, &l.table).expect("relocate");
++        check_words_valid(&w, &s.requirements, &mixed).expect("slot-4 multiply L3");
++    }
++
++    // Non-multiply uncovered blend at slot 4 stays refused.
++    let mut dst_over = r.clone();
++    let c4 = dst_over.color_attachments[4].as_mut().unwrap();
++    c4.source_rgb_blend_factor = F::OneMinusDestinationAlpha;
++    c4.destination_rgb_blend_factor = F::One;
++    c4.source_alpha_blend_factor = F::OneMinusDestinationAlpha;
++    c4.destination_alpha_blend_factor = F::One;
++    let mut dst_inputs = fragment_inputs(&dst_over, &mixed);
++    dst_inputs.input_attachments = crate::pipeline::color_writes::input_attachments(
++        &dst_over.color_attachments,
++        false,
++        &mixed,
++    );
++    let e = compile_with(&groups, "cg_five", &mixed, &dst_inputs)
++        .expect_err("slot-4 destination-over must still refuse");
++    assert!(
++        matches!(&e, Error::Unsupported(u)
++            if u.cause == Some(Cause::Format(FormatCause::TwoPlaneBlend))),
++        "slot-4 destination-over: {e:?}"
++    );
++}

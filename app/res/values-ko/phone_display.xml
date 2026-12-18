@@ -6,6 +6,7 @@
     <string name="phone_zoom">인터페이스 크기</string>
     <string name="phone_quality">렌더링 품질</string>
     <string name="phone_points">너비 %1$d pt · 포인트가 적을수록 인터페이스가 커집니다</string>
+    <string name="phone_points_native">너비 %1$d pt · 3×에서 이 화면의 해상도와 같습니다</string>
     <string name="phone_next_boot">저장됨. Android 앱 설정에서 iDroid를 강제 종료한 뒤 다시 열면 적용됩니다. 기본값은 3×에서 390 pt입니다.</string>
     <string name="phone_quality_auto">자동 · 부팅 시 Android 배터리 절약 모드이면 2×, 아니면 3×</string>
     <string name="phone_quality_no_clock">상태 표시줄에 시계 없음</string>

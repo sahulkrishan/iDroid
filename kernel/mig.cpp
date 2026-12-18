@@ -19,6 +19,7 @@
 #include "identity.h"
 #include "log.h"
 #include "maps_reader.h"
+#include "path.h"
 #include "vm.h"
 #include "threads.h"
 #include "ipc.h"
@@ -55,8 +56,9 @@ const char* routine_name(uint32_t id) {
 
 template <typename T>
 T arg(const Request& rq, uint32_t off) {  // offset into the inline data (after NDR)
-  T v;
-  memcpy(&v, rq.data + off, sizeof v);
+  T v{};
+  // A request too short for the field reads as zero: never a byte past what was sent.
+  if (off <= rq.data_size && rq.data_size - off >= sizeof v) memcpy(&v, rq.data + off, sizeof v);
   return v;
 }
 
@@ -273,7 +275,7 @@ void read_task_mem(int32_t hpid, uint64_t* vsize_out, uint64_t* rss_out, uint64_
   }
   uint64_t host_vsize = 0, rss = 0, hwm = 0;
   char path[48];
-  if (hpid > 0) snprintf(path, sizeof path, "/proc/%d/status", hpid);
+  if (hpid > 0) path::format_proc_pid(path, sizeof path, hpid, "/status");
   else memcpy(path, "/proc/self/status", 18);
   int fd = open(path, O_RDONLY | O_CLOEXEC);
   if (fd >= 0) {
@@ -297,7 +299,7 @@ void read_task_mem(int32_t hpid, uint64_t* vsize_out, uint64_t* rss_out, uint64_
     }
   }
   if (!rss) {
-    if (hpid > 0) snprintf(path, sizeof path, "/proc/%d/statm", hpid);
+    if (hpid > 0) path::format_proc_pid(path, sizeof path, hpid, "/statm");
     else memcpy(path, "/proc/self/statm", 17);
     int sfd = open(path, O_RDONLY | O_CLOEXEC);
     if (sfd >= 0) {
@@ -419,7 +421,8 @@ uint64_t limit_bytes_remaining_for_rss(uint64_t rss) {
   uint64_t limit = total / 2;
   if (limit < (1536ull << 20)) limit = 1536ull << 20;
   uint64_t remaining = limit > rss ? limit - rss : 0;
-  if (proc::memorystatus_level() < 25) {
+  const auto pressure = proc::memory_pressure();
+  if (pressure.incomplete || pressure.level < 25) {
     uint64_t host_avail = 0;
     if (proc::host_mem_available_bytes(&host_avail) && host_avail < remaining) remaining = host_avail;
   }
@@ -514,9 +517,9 @@ uint32_t task_info(int32_t pid, int32_t flavor, int32_t* out, uint32_t cap) {
       if (cap < 8) return 0;
       proc::Cred cr{};
       if (pid < 0 || !proc::cred_of_pid(pid, &cr)) return 0;
-      int32_t asid = proc::asid_of_pid(pid);
-      int32_t v[8] = {trap::audit_auid_of(asid), static_cast<int32_t>(cr.euid), static_cast<int32_t>(cr.egid),
-                      static_cast<int32_t>(cr.ruid), static_cast<int32_t>(cr.rgid), pid, asid, 1};
+      auto audit = trap::audit_identity_of_pid(pid);
+      int32_t v[8] = {audit.auid, static_cast<int32_t>(cr.euid), static_cast<int32_t>(cr.egid),
+                      static_cast<int32_t>(cr.ruid), static_cast<int32_t>(cr.rgid), pid, audit.asid, 1};
       memcpy(out, v, 32);
       return 8;
     }
@@ -657,7 +660,9 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
   int32_t buf[128];
   // XNU osfmk/kern/ipc_tt.c & task.c: a restricted task_name port may only query basic
   // task_info flavors (not TASK_DYLD_INFO, special ports, VM ops, or task state changes).
-  if (kind == Kobj::kTaskName && rq.id != gen::MIG_task_info_from_user) {
+  // mach_port_extract_right on one is KERN_INVALID_TASK, below, as XNU answers.
+  if (kind == Kobj::kTaskName && rq.id != gen::MIG_task_info_from_user &&
+      rq.id != gen::MIG_mach_port_extract_right) {
     n = r.simple(KERN_INVALID_ARGUMENT);
     return 0;
   }
@@ -782,6 +787,74 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
       ILOG(kLoad, "task_set_special_port task %llu which %d name %#x", (unsigned long long)rq.kobj_data,
            arg<int32_t>(rq, 0), name);
       n = r.simple(ipc::special_port_set(static_cast<int>(rq.kobj_data), arg<int32_t>(rq, 0), name));
+      return 0;
+    }
+    case gen::MIG_task_threads_from_user: {
+      // task_threads(task) -> act_list (an OOL array of send rights, one to each thread),
+      // act_listCnt. Only this process's own threads are known, as for thread_suspend: another
+      // task's get KERN_INVALID_ARGUMENT. An app that scans its own threads (by their names,
+      // against a debugger or an injected library) does not check the result: with no routine
+      // it went on with an array that was never filled in.
+      if (kind != Kobj::kTask || static_cast<int>(rq.kobj_data) != ipc::current_task()) {
+        n = r.simple(KERN_INVALID_ARGUMENT);
+        return 0;
+      }
+      constexpr uint32_t kMaxThreads = 1024;
+      static thread_local uint32_t names[kMaxThreads];
+      static thread_local LiveThread live[kMaxThreads];
+      uint32_t count = 0;
+      uint32_t found = live_threads(live, kMaxThreads);
+      for (uint32_t i = 0; i < found; ++i) {
+        // A new send right each time, as XNU makes them; the reply moves them to the caller.
+        uint32_t name = ipc::kobject_copyout_send(live[i].key, Kobj::kThread);
+        if (name) names[count++] = name;
+      }
+      ILOG(kTrap, "  task_threads task %llu -> %u of %u threads", (unsigned long long)rq.kobj_data, count, found);
+      n = r.ool_ports(names, count, MACH_MSG_TYPE_MOVE_SEND, &count, 4);
+      return 0;
+    }
+    case gen::MIG_thread_create_running_from_user: {
+      // (flavor, new_stateCnt, new_state[new_stateCnt]) -> child_act. A thread of no pthread,
+      // started at the state given: Netflix's NFWebCrypto obfuscation runtime makes one to read
+      // a socket option with and thread_terminate's it, and derives the key of its strings from
+      // what was read. XNU takes ARM_THREAD_STATE64, or ARM_THREAD_STATE carrying it after its
+      // arm_state_hdr; any other flavor or a short count is KERN_INVALID_ARGUMENT.
+      if (kind != Kobj::kTask) {
+        n = r.simple(KERN_INVALID_ARGUMENT);
+        return 0;
+      }
+      if (static_cast<int>(rq.kobj_data) != ipc::current_task()) {
+        ILOG(kMissing, "thread_create_running in another task");
+        n = r.simple(5 /*KERN_FAILURE*/);
+        return 0;
+      }
+      uint32_t flavor = rq.data_size >= 8 ? arg<uint32_t>(rq, 0) : 0;
+      uint32_t count = rq.data_size >= 8 ? arg<uint32_t>(rq, 4) : 0;
+      if (count > 1296 || rq.data_size < 8 + 4ull * count) {  // THREAD_STATE_MAX
+        n = r.simple(-304 /*MIG_BAD_ARGUMENTS*/);
+        return 0;
+      }
+      constexpr uint32_t kWords = sizeof(threads::GuestState) / 4;  // ARM_THREAD_STATE64_COUNT
+      uint32_t head = flavor == 1 ? 2 : 0;
+      if ((flavor != 6 && flavor != 1) || count < head + kWords ||
+          (head && (arg<uint32_t>(rq, 8) != 6 || arg<uint32_t>(rq, 12) != kWords))) {
+        n = r.simple(KERN_INVALID_ARGUMENT);
+        return 0;
+      }
+      threads::GuestState st;
+      memcpy(&st, rq.data + 8 + 4 * head, sizeof st);
+      uint32_t name = ipc::kobject_port(Kobj::kThread, 0);
+      if (int err = threads::spawn_state(st, name)) {
+        logf("ikernel: thread_create_running: %s", strerror(err));
+        ipc::kobject_destroy(name);
+        ipc::port_deallocate(name);
+        n = r.simple(6 /*KERN_RESOURCE_SHORTAGE*/);
+        return 0;
+      }
+      ILOG(kTrap, "  thread_create_running: port %#x pc %#llx sp %#llx", name,
+           (unsigned long long)st.pc, (unsigned long long)st.sp);
+      uint32_t disp = MACH_MSG_TYPE_MOVE_SEND;
+      n = r.ports(&name, &disp, 1);
       return 0;
     }
     case gen::MIG_task_info_from_user: {
@@ -1234,22 +1307,16 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
         int hp = proc::host_pid_of(target_pid);
         if (hp <= 0) { n = r.simple(KERN_INVALID_ARGUMENT); return 0; }
         char maps_path[64];
-        snprintf(maps_path, sizeof maps_path, "/proc/%d/maps", hp);
+        path::format_proc_pid(maps_path, sizeof maps_path, hp, "/maps");
         int fd = open(maps_path, O_RDONLY | O_CLOEXEC);
         if (fd >= 0) {
-          memobj::MapsReader reader(want, vm::kGuestLo, vm::guest_hi());
-          static thread_local char text[1 << 16];
-          for (;;) {
-            ssize_t got = read(fd, text, sizeof text);
-            if (got <= 0) break;
-            if (reader.take(text, static_cast<size_t>(got))) {
-              lo = reader.lo;
-              hi = reader.hi;
-              off = reader.offset;
-              prot = reader.prot;
-              shared = reader.shared;
-              break;
-            }
+          memobj::Region region{};
+          if (memobj::region_from_maps_fd(fd, want, &region)) {
+            lo = region.lo;
+            hi = region.hi;
+            off = region.offset;
+            prot = region.prot;
+            shared = region.shared;
           }
           close(fd);
         }
@@ -1359,8 +1426,17 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
     case gen::MIG_mach_port_extract_right: {
       // (name, msgt_name) -> the right, taken from the caller's space as a message would
       // (MOVE_RECEIVE, MAKE_SEND, COPY_SEND, ...) and handed back in the reply.
+      // Another task's: the right comes into this space first (Firefox's IPC broker takes its
+      // content processes' ports this way, ipc_channel_posix.cc BrokerExtractSendRight).
+      // A task name port's or a thread's: KERN_INVALID_TASK, as XNU's space conversion fails.
+      // This task's own: checked, then taken by the reply as it stands.
       uint32_t name = arg<uint32_t>(rq, 0), disp = arg<uint32_t>(rq, 4);
-      if (static_cast<int>(rq.kobj_data) != ipc::current_task()) { n = r.simple(KERN_INVALID_ARGUMENT); return 0; }
+      if (kind != Kobj::kTask) { n = r.simple(16 /*KERN_INVALID_TASK*/); return 0; }
+      if (int kr = ipc::port_extract_right(static_cast<int>(rq.kobj_data), rq.kobj_pid, name, disp,
+                                           &name, &disp)) {
+        n = r.simple(kr);
+        return 0;
+      }
       n = r.ports(&name, &disp, 1);
       return 0;
     }
@@ -1425,14 +1501,22 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
       return 0;
     }
     case gen::MIG_mach_port_get_context_from_user: {
-      // (name) -> context (this task's own ports)
+      // (name) -> context (this task's own ports: another task's names are other ports here)
+      if (kind == Kobj::kTask && static_cast<int>(rq.kobj_data) != ipc::current_task()) {
+        n = r.simple(KERN_INVALID_ARGUMENT);
+        return 0;
+      }
       uint64_t ctx = 0;
       int kr = ipc::port_get_context(arg<uint32_t>(rq, 0), &ctx);
       n = kr ? r.simple(kr) : r.simple(KERN_SUCCESS, &ctx, 8);
       return 0;
     }
     case gen::MIG_mach_port_set_context: {
-      // (name: u32, context: u64 at offset 4 after NDR)
+      // (name: u32, context: u64 at offset 4 after NDR); this task's own ports, as above
+      if (kind == Kobj::kTask && static_cast<int>(rq.kobj_data) != ipc::current_task()) {
+        n = r.simple(KERN_INVALID_ARGUMENT);
+        return 0;
+      }
       n = r.simple(ipc::port_set_context(arg<uint32_t>(rq, 0), arg<uint64_t>(rq, 4)));
       return 0;
     }
@@ -1454,6 +1538,14 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
     case gen::MIG_thread_resume:
       n = r.simple(thread_resume_port(rq.remote));
       return 0;
+    case gen::MIG_thread_terminate: {  // how thread_create_running's threads end
+      n = r.simple(kind == Kobj::kThread ? thread_terminate_port(rq.remote) : KERN_INVALID_ARGUMENT);
+      // The libsystem stub moves the send right in (thread_act_consume_ref_t): XNU's copyin
+      // takes it from the caller's space, whatever the answer. A stub that copies it (an
+      // app's own) keeps it, a dead name once the thread has ended.
+      if ((rq.bits & 0x1f) == 17 /*MACH_MSG_TYPE_MOVE_SEND*/) ipc::port_deallocate(rq.remote);
+      return 0;
+    }
     case gen::MIG_thread_get_state_to_user: {
       // (flavor, old_stateCnt) -> old_stateCnt, old_state[old_stateCnt]
       uint32_t flavor = arg<uint32_t>(rq, 0), count = arg<uint32_t>(rq, 4);
@@ -1519,13 +1611,62 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
       n = r.simple(KERN_SUCCESS, reply, 4 * (cnt + 2));
       return 0;
     }
+    case gen::MIG_task_policy_get: {
+      // (flavor, count, get_default) -> policy_info[count], get_default
+      if ((rq.bits & MACH_MSGH_BITS_COMPLEX) || rq.data_size != 12) {
+        n = r.simple(-304 /*MIG_BAD_ARGUMENTS*/);
+        return 0;
+      }
+      uint32_t flavor = arg<uint32_t>(rq, 0), want = arg<uint32_t>(rq, 4), get_default = arg<uint32_t>(rq, 8);
+      int32_t role = 0;
+      if ((kind != Kobj::kTask && kind != Kobj::kTaskName) ||
+          !proc::task_role_of_pid(rq.kobj_pid, &role)) {
+        n = r.simple(KERN_INVALID_ARGUMENT);
+        return 0;
+      }
+      uint32_t cnt;
+      uint32_t info[2] = {};
+      switch (flavor) {
+        case 1: cnt = 1; info[0] = get_default ? 0 : static_cast<uint32_t>(role); break;  // TASK_CATEGORY_POLICY
+        case 8: case 9: cnt = 2; break;  // TASK_BASE_QOS_POLICY, TASK_OVERRIDE_QOS_POLICY
+        default: cnt = 0; break;
+      }
+      if (!cnt || want < cnt) {
+        n = r.simple(KERN_INVALID_ARGUMENT);
+        return 0;
+      }
+      uint32_t reply[4] = {cnt};
+      memcpy(reply + 1, info, 4 * cnt);
+      reply[1 + cnt] = get_default;
+      n = r.simple(KERN_SUCCESS, reply, 4 * (cnt + 2));
+      return 0;
+    }
+    case gen::MIG_task_policy_set: {
+      // (flavor, count, policy_info[count]): only the role is kept
+      uint32_t cnt = rq.data_size >= 8 ? arg<uint32_t>(rq, 4) : 0;
+      if ((rq.bits & MACH_MSGH_BITS_COMPLEX) || rq.data_size < 8 || cnt > 16 || rq.data_size != 8 + 4 * cnt) {
+        n = r.simple(-304 /*MIG_BAD_ARGUMENTS*/);
+        return 0;
+      }
+      if (arg<uint32_t>(rq, 0) == 1 && cnt >= 1 && kind == Kobj::kTask) {  // TASK_CATEGORY_POLICY
+        int32_t role = arg<int32_t>(rq, 8);
+        // XNU rejects a task setting its own category outside macOS.
+        if ((!identity::mac() && rq.kobj_pid == proc::self_pid()) || role < 1 || role > 7) {
+          n = r.simple(KERN_INVALID_ARGUMENT);
+          return 0;
+        }
+        if (role == 1 || role == 2 || role == 7)  // FOREGROUND, BACKGROUND, DEFAULT
+          proc::set_task_role_of_pid(rq.kobj_pid, role);
+      }
+      n = r.simple(KERN_SUCCESS);
+      return 0;
+    }
     default:
       break;
   }
   // Routines that only need success: set-calls and policy hints.
   switch (rq.id) {
     case gen::MIG_mach_port_assert_attributes:  // launchd checks its service ports' attributes
-    case gen::MIG_task_policy_set:
     case gen::MIG_thread_policy_set:
     case gen::MIG_thread_set_policy:
     case gen::MIG_thread_policy:

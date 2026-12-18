@@ -224,6 +224,26 @@ public final class BundleAssetsTest {
             check(BundleAssets.install(cleanApk, "assets/test/", blocks, false) == 2);
             check(java.util.Arrays.equals(payload, Files.readAllBytes(data)));
 
+            // 12. A failed replacement leaves both the installed file and its .new sibling alone.
+            Files.write(data, changed);
+            Path sibling = Files.write(blocks.toPath().resolve("data.new"), plist);
+            IOException failure = new IOException("chmod");
+            try {
+                BundleAssets.install(cleanApk, "assets/test/", blocks, false, (file, mode) -> {
+                    if (file.isFile() && file.length() == payload.length) throw failure;
+                });
+                throw new AssertionError();
+            } catch (IOException e) {
+                check(e == failure);
+            }
+            check(java.util.Arrays.equals(changed, Files.readAllBytes(data)));
+            check(java.util.Arrays.equals(plist, Files.readAllBytes(sibling)));
+            check(blocks.list().length == 3);
+            check(BundleAssets.install(cleanApk, "assets/test/", blocks, false) == 2);
+            check(java.util.Arrays.equals(payload, Files.readAllBytes(data)));
+            check(java.util.Arrays.equals(plist, Files.readAllBytes(sibling)));
+            check(blocks.list().length == 3);
+
             System.out.println("BundleAssetsTest passed: fresh, upgrade 0700/0600 repair, macOS layout, clip exec, traversal, stamp fast-skip");
         } finally {
             deleteTree(tmp);

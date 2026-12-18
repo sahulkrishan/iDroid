@@ -2,6 +2,22 @@
 <!-- iOS's files in Android's Files app (IosFiles), and files sent each way (SendActivity, SendToAndroid). -->
 <resources>
     <string name="files_root_files">On My iPhone</string>
+    <string name="files_mac_downloads">Mac Downloads</string>
+    <string name="files_mac_downloads_summary">The Downloads folder in Finder</string>
+    <string name="mac_downloads_detail">Open Downloads in Android Files to move files between Android and Finder</string>
+    <string name="mac_downloads_help">After setting up macOS, open the location list in Android Files and choose Mac Downloads.</string>
+    <string name="mac_dmg">Extract apps from a DMG</string>
+    <string name="mac_dmg_detail">Choose a disk image in Mac Downloads. Apps go into a new folder beside the image.</string>
+    <string name="mac_dmg_pick">Choose an image to extract. Apps will stay in Downloads until you move or open them in Finder.</string>
+    <string name="mac_dmg_none">Save a .dmg file in Downloads on the Mac, or copy one to Mac Downloads in Android Files.</string>
+    <string name="mac_dmg_busy">A disk image is being extracted. Try again when it is done.</string>
+    <string name="mac_dmg_working">Extracting apps from %1$s…</string>
+    <string name="mac_dmg_done">Open Downloads › %1$s in Finder and double-click an app to open it.</string>
+    <string name="mac_dmg_exists">Downloads already contains “%1$s”. Rename the disk image or move the existing item and try again.</string>
+    <string name="mac_dmg_no_apps">No .app folders at the top level of this disk image. Package installers are not supported.</string>
+    <string name="mac_dmg_unsupported">This image or one of its files is unsupported. Choose an unencrypted HFS+ or APFS disk image with app bundles at the top level.</string>
+    <string name="mac_dmg_space">Not enough storage to extract the apps. Free some space on Android and try again.</string>
+    <string name="mac_dmg_failed">Could not extract the apps. Check that the download finished and the disk image is intact.</string>
     <string name="files_root_files_summary">iOS Files app storage</string>
     <string name="files_root_mobile">iOS user folder</string>
     <string name="files_root_mobile_summary">All of iOS\'s user data: change with care</string>

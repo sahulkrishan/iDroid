@@ -1,0 +1,235 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: FengQiuFQ <251616687+FengQiuFQ@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 01:19:20 +0000
+Subject: [PATCH] Runtime: reject GPU calibration that predates command
+ submission
+
+On a V2505A the first timestamp written after calibration maps to more than 17 seconds before submission. Compare a new driver reading with a completed buffer rather than relying on extension support alone.
+
+With a whole calibration period of slack, correct an impossible reading against the latest end in the same round. Preserve the duration from raw ticks, the normal retry cadence and all submission and notification ordering.
+
+Upstream-Status: Pending
+Signed-off-by: FengQiuFQ <251616687+FengQiuFQ@users.noreply.github.com>
+iDroid: ff31f1f1603abd270023e1b15d1c59839ed367d5 (FengQiuFQ/MapleDroid-Next#112)
+---
+ crates/metal2vulkan-runtime/src/command.rs    | 12 ++++--
+ crates/metal2vulkan-runtime/src/complete.rs   | 31 ++++++++++++--
+ .../metal2vulkan-runtime/src/tests/times.rs   | 38 ++++++++++++++++++
+ crates/metal2vulkan-runtime/src/times.rs      | 40 +++++++++++++++----
+ 4 files changed, 106 insertions(+), 15 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/command.rs b/crates/metal2vulkan-runtime/src/command.rs
+index 1173c807923a580e2e96a9e8fd4a81a99f81cd2e..7ddd2461b433da79454684d06f5b65bc66ec081c 100644
+--- a/crates/metal2vulkan-runtime/src/command.rs
++++ b/crates/metal2vulkan-runtime/src/command.rs
+@@ -1304,7 +1304,8 @@ impl CommandBuffer {
+     /// the device's last pairing of its clock with the host's, and never later than the
+     /// completion the runtime observed. A device with clock calibration pairs by reading both
+     /// clocks together (`vkGetCalibratedTimestampsKHR`, or the EXT's, as the device starts and
+-    /// again at a completion once 100 ms have passed since the last). A device without it pairs
++    /// again at a completion once 100 ms have passed since the last). A device without it, or
++    /// a reading that places a GPU end a whole period before kernel start, pairs
+     /// by the completion: the latest end timestamp of the command buffers the runtime saw complete
+     /// together, at the host time it saw them, taken at the first completion and again at a
+     /// completion once 100 ms have passed. Where Metal reports the moment the GPU began, such a
+@@ -3027,11 +3028,14 @@ impl CbInner {
+ 
+     /// Its start and end timestamps, once its submission signalled having recorded both: none
+     /// where it took no pair, or where its pair reads as not available ([`Pair::times`]).
+-    pub(crate) fn stamps(&self, core: &Core) -> Option<(u64, u64)> {
+-        let pair = lock(&self.state).stamps?;
++    pub(crate) fn stamps(&self, core: &Core) -> Option<((u64, u64), u64)> {
++        let (pair, earliest) = {
++            let state = lock(&self.state);
++            (state.stamps?, state.times.kernel_start)
++        };
+         // SAFETY: the pair's pool is the device's, and only this command buffer's retirement
+         // resets its two queries, after this read.
+-        unsafe { pair.times(&core.device, &core.counters) }
++        unsafe { pair.times(&core.device, &core.counters) }.map(|times| (times, earliest))
+     }
+ }
+ 
+diff --git a/crates/metal2vulkan-runtime/src/complete.rs b/crates/metal2vulkan-runtime/src/complete.rs
+index 45a39195d5dbd8dc6f6831be46455f8a252ae7d6..c0f478d37322971e5bec8f552b4a7753a2f1dc1c 100644
+--- a/crates/metal2vulkan-runtime/src/complete.rs
++++ b/crates/metal2vulkan-runtime/src/complete.rs
+@@ -941,7 +941,7 @@ impl Retiree {
+ 
+     /// A completed command buffer's two timestamps, where it recorded both: the read does not
+     /// wait (`readback::timestamps`), so a pair a cancelled submission never wrote reads as none.
+-    fn stamps(&self, core: &Core) -> Option<(u64, u64)> {
++    fn stamps(&self, core: &Core) -> Option<((u64, u64), u64)> {
+         match &self.item {
+             Item::Command {
+                 cb,
+@@ -1057,6 +1057,7 @@ pub(crate) fn run(core: Arc<Core>) {
+     // passed since the last; on one without, taken at its first completion and again at a
+     // completion once the period has passed.
+     let mut calibration = Calibration::read(&core);
++    let mut check_reading = calibration.is_some();
+     // The latest end timestamp of a command buffer retired, and the value of the last held
+     // group's submission whose gap was counted (`Metrics::held_start_gap_nanos`).
+     let mut last_end: Option<u64> = None;
+@@ -1229,11 +1230,20 @@ pub(crate) fn run(core: Arc<Core>) {
+             let read = times::host_time();
+             #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+             done.enter(format!("reading {} retirees' timestamps", retire.len()));
+-            let stamps: Vec<Option<(u64, u64)>> =
+-                retire.iter().map(|retiree| retiree.stamps(&core)).collect();
++            // Take a lower bound with the queries under the same state lock. No extra
++            // timestamp read, lock or per-command allocation on the completion path.
++            let mut sample = None;
++            let stamps: Vec<_> = retire
++                .iter()
++                .map(|retiree| {
++                    let (pair, earliest) = retiree.stamps(&core)?;
++                    sample = Some((pair.1, earliest));
++                    Some(pair)
++                })
++                .collect();
+             let stamped = times::host_time();
+             let mut calibrated = stamped;
+-            if stamps.iter().any(Option::is_some)
++            if sample.is_some()
+                 && calibration.is_none_or(|last| {
+                     stamped.saturating_sub(last.host()) >= times::CALIBRATION_PERIOD
+                 })
+@@ -1243,6 +1253,7 @@ pub(crate) fn run(core: Arc<Core>) {
+                         #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+                         done.enter("reading the GPU clock's calibration".to_owned());
+                         let read = Calibration::read(&core);
++                        check_reading |= read.is_some();
+                         calibrated = times::host_time();
+                         read
+                     }
+@@ -1250,6 +1261,18 @@ pub(crate) fn run(core: Arc<Core>) {
+                 };
+                 calibration = taken.or(calibration);
+             }
++            if check_reading {
++                if let (Some(pair), Some((end, earliest))) = (&mut calibration, sample) {
++                    pair.check_end(
++                        &core.ticks,
++                        end,
++                        earliest,
++                        seen,
++                        stamps.iter().flatten().map(|s| s.1),
++                    );
++                    check_reading = false;
++                }
++            }
+             let round = Round::at(seen, read, stamped, calibrated);
+             let mut recycles = Vec::with_capacity(retire.len());
+             for (retiree, stamps) in retire.into_iter().zip(stamps) {
+diff --git a/crates/metal2vulkan-runtime/src/tests/times.rs b/crates/metal2vulkan-runtime/src/tests/times.rs
+index 574ebfcc118027aae21f161939380115cd50e767..60847e5f966c4709d5394d12b9ef65b18ad004e3 100644
+--- a/crates/metal2vulkan-runtime/src/tests/times.rs
++++ b/crates/metal2vulkan-runtime/src/tests/times.rs
+@@ -68,6 +68,44 @@ fn a_calibration_65_s_ahead_places_times_by_the_completion() {
+     );
+ }
+ 
++#[test]
++fn a_device_clock_ahead_of_its_queries_pairs_by_the_latest_end_in_the_round() {
++    let ticks = Ticks::new(52.083_332, 48);
++    let mut pair = calibration(327_524_000, 30_000_000_000);
++    let (first, last) = ((1_000, 1_096), (1_192, 1_288));
++    let seen = 30_000_200_000;
++    assert!(pair.at(&ticks, first.1) < 13_000_000_000);
++    pair.check_end(&ticks, first.1, 30_000_000_000, seen, [last.1, first.1]);
++    assert_eq!(
++        pair.place(&ticks, first, seen),
++        (seen - 15_000, seen - 10_000)
++    );
++    assert_eq!(pair.place(&ticks, last, seen), (seen - 5_000, seen));
++}
++
++#[test]
++fn a_reading_checks_against_kernel_start_not_completion_latency() {
++    let ticks = Ticks::new(1.0, 64);
++    let mut pair = calibration(5, 200_000_000);
++    let seen = 50_000_000_000;
++    for lower in [0, 199_000_000, 300_000_000, seen + 1] {
++        pair.check_end(&ticks, 5, lower, seen, [5]);
++        assert_eq!(pair.at(&ticks, 5), 200_000_000);
++    }
++    pair.check_end(&ticks, 5, 300_000_001, seen, [5]);
++    assert_eq!(pair.at(&ticks, 5), seen);
++}
++
++#[test]
++fn an_early_pairing_keeps_the_latest_end_across_tick_wrap() {
++    let ticks = Ticks::new(1.0, 32);
++    let mut pair = calibration(900_000_000, 5_000_000_000);
++    let seen = 5_001_000_000;
++    let before = u64::from(u32::MAX) - 7;
++    pair.check_end(&ticks, 6, 5_000_000_000, seen, [6, before]);
++    assert_eq!(pair.place(&ticks, (before, 6), seen), (seen - 14, seen));
++}
++
+ /// A device without clock calibration pairs its clocks at completions (`Calibration::seen`): the
+ /// round's latest end timestamp at the host time the round was seen. A later round seen sooner
+ /// after its end moves the pairing earlier, and a command buffer placed before the move keeps its
+diff --git a/crates/metal2vulkan-runtime/src/times.rs b/crates/metal2vulkan-runtime/src/times.rs
+index d27eee5b0509f858a02d818cfff6f5ccdc3c56a9..d2315670491c1ab79303b9df74509f2b4525890a 100644
+--- a/crates/metal2vulkan-runtime/src/times.rs
++++ b/crates/metal2vulkan-runtime/src/times.rs
+@@ -15,7 +15,8 @@
+ //! clock calibration (`VK_KHR_calibrated_timestamps`, else `VK_EXT_calibrated_timestamps`, whose
+ //! time domains hold both of [`TIME_DOMAINS`](crate::floor::TIME_DOMAINS)) pairs by reading both
+ //! clocks together: as the device starts, then at a completion once [`CALIBRATION_PERIOD`] has
+-//! passed since the last. A device without it pairs by the completion itself: the latest end
++//! passed since the last. A device without it, or a reading that puts a GPU end a whole
++//! period before kernel start, pairs by the completion itself: the latest end
+ //! timestamp of the completion thread's round with the host time the thread saw the round
+ //! complete, taken at its first completion, then at a completion once [`CALIBRATION_PERIOD`] has
+ //! passed since the last. The kernel times are the host time at commit and when the submit call
+@@ -285,16 +286,41 @@ impl Calibration {
+         ends: impl IntoIterator<Item = u64>,
+         seen: u64,
+     ) -> Option<Calibration> {
+-        let tick =
+-            ends.into_iter()
+-                .reduce(|latest, end| match core.ticks.nanos(latest, end) > 0.0 {
+-                    true => end,
+-                    false => latest,
+-                })?;
++        let tick = Self::latest(&core.ticks, ends)?;
+         core.counters.count(Metric::CompletionPairings);
+         Some(Calibration { tick, host: seen })
+     }
+ 
++    fn latest(ticks: &Ticks, ends: impl IntoIterator<Item = u64>) -> Option<u64> {
++        ends.into_iter().reduce(|latest, end| {
++            if ticks.nanos(latest, end) > 0.0 {
++                end
++            } else {
++                latest
++            }
++        })
++    }
++
++    /// Check a fresh driver reading before placing any command buffer of the round.
++    /// The calibrated device clock and written queries can have different origins.
++    /// Test the end, not the start: an earlier segment may already have run. Allow a
++    /// whole calibration period of slack for sampling skew. As with a late reading,
++    /// correct the pairing, never the query interval, and retry at the normal cadence.
++    pub(crate) fn check_end(
++        &mut self,
++        ticks: &Ticks,
++        end: u64,
++        earliest: u64,
++        seen: u64,
++        ends: impl IntoIterator<Item = u64>,
++    ) {
++        if earliest <= seen && earliest.saturating_sub(self.at(ticks, end)) > CALIBRATION_PERIOD {
++            if let Some(tick) = Self::latest(ticks, ends) {
++                *self = Calibration { tick, host: seen };
++            }
++        }
++    }
++
+     /// The host time it holds.
+     pub(crate) fn host(&self) -> u64 {
+         self.host

@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<resources>
+    <string name="panel_brightness">Яркость iDroid</string>
+    <string name="panel_brightness_follow">Как в системе</string>
+    <string name="panel_guest">Яркость гостевой системы</string>
+    <string name="panel_guest_detail">Используйте ползунок в Пункте управления вместо настроек выше во время работы гостевой системы. Влияет только на это окно.</string>
+</resources>

@@ -6,3 +6,4 @@ reims-vgpu https://github.com/steelbrain/reims-vgpu 35ae0d81e4ed4563c852cbee201f
 metal2vulkan https://github.com/steelbrain/metal2vulkan 13d88d6e636b3b8052906604d8ec29a11eb212ec
 libadrenotools https://github.com/bylaws/libadrenotools 8fae8ce254dfc1344527e05301e43f37dea2df80
 mesa https://gitlab.freedesktop.org/mesa/mesa.git fe24cbaefe403aad62f8f4705612a68cbf68cc9a
+panvk https://github.com/JimVulkan/mali-panvk f43437501d8cd8c0733327adaf87d818d86ce64b

@@ -1,0 +1,9 @@
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<resources>
+    <string name="settings_advanced_graphics">رسوميات متقدمة</string>
+    <string name="settings_developer_diagnostics">تشخيصات المطورين</string>
+    <string name="settings_help_button">مساعدة حول %1$s</string>
+    <string name="settings_refresh_help">الوضع التلقائي يتبع معدل التحديث الذي يسمح به Android. قد يوفّر حد 60 هرتز أو 30 هرتز الطاقة، لكنه قد يجعل الحركة أقل سلاسة. تسري التغييرات في المرة القادمة التي يبدأ فيها النظام الضيف.</string>
+    <string name="settings_turnip_help">لا ينطبق هذا الإعداد إلا عندما يستخدم iDroid برنامج تشغيل الرسوميات Turnip. إذا رأيت نقاطًا سوداء أو رسوميات مشوّهة، فاختر «آمن (بدون UBWC)» وأعد تشغيل النظام الضيف.</string>
+    <string name="settings_logs_help">انقر «مشاركة السجلات» لإنشاء ملف ZIP على هذا الجهاز واختيار مكان مشاركته. قد يحتوي الملف على تفاصيل الجهاز وأسماء الملفات وتقارير الأعطال. تحقّق من خلوّه من المعلومات الشخصية قبل نشره علنًا. قد يتضمن ملف ZIP آخر 64 كيلوبايت من سجل الإقلاع السابق.</string>
+</resources>

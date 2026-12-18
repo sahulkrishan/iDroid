@@ -1,0 +1,414 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Catalin Stochita <stochitacatalin@gmail.com>
+Date: Tue, 15 Dec 2026 18:27:16 +0200
+Subject: [PATCH] Raster order groups unordered where a small-floor host has no
+ pixel interlock
+
+A fragment function whose raster order group holds memory it reads and writes needs fragmentShaderPixelInterlock, and was refused on a device without it. ARM's Mali-G78 has none, and Core Animation's in-place copy (inplace_copy_lph), which backboardd composites with, is such a function: refused, the window server aborts ("Metal failed to build render pipeline").
+
+A consumer may now take such groups unordered (DeviceDescription::unordered_raster_order_groups, read into the profile as FragmentCaps::unordered_raster_order where the device has no interlock): the function compiles without the interlock and notes the new PrecisionNote::UnorderedRasterOrderGroup. Overlapping fragments of one draw may then interleave their accesses at a pixel; a draw whose primitives do not overlap (a full-screen copy) is exact, and draws stay ordered. The default is unchanged: refused.
+
+The runtime sets it under the small floor (M2V_SMALL_FLOOR) alone.
+
+SEMANTICS_VERSION, ARTIFACT_FORMAT_VERSION and RUNTIME_VERSION bump (a profile field, a precision note, a runtime choice).
+
+Upstream-Status: Pending
+Signed-off-by: Catalin Stochita <stochitacatalin@gmail.com>
+---
+ .../src/degradation.rs                        |  5 +++
+ crates/metal2vulkan-runtime/src/device.rs     |  6 +++
+ crates/metal2vulkan-runtime/src/floor.rs      |  6 ++-
+ .../src/observation_contract/comparison.rs    |  5 ++-
+ .../src/observation_contract/words.rs         |  1 +
+ crates/metal2vulkan/src/cache/codec.rs        |  1 +
+ crates/metal2vulkan/src/cache/mod.rs          |  6 +--
+ crates/metal2vulkan/src/device/derive.rs      |  2 +
+ crates/metal2vulkan/src/device/description.rs | 10 +++++
+ crates/metal2vulkan/src/device/metal.rs       |  2 +-
+ crates/metal2vulkan/src/device/profile.rs     |  4 ++
+ crates/metal2vulkan/src/lower/fragment/mod.rs |  2 +-
+ crates/metal2vulkan/src/lower/fragment/rog.rs | 22 +++++++---
+ crates/metal2vulkan/src/pipeline/artifact.rs  | 13 ++++++
+ .../src/tests/engine_identity_interlock.rs    | 44 +++++++++++++++++++
+ 15 files changed, 115 insertions(+), 14 deletions(-)
+
+diff --git a/crates/metal2vulkan-conformance/src/degradation.rs b/crates/metal2vulkan-conformance/src/degradation.rs
+index c52ffd018e10417384c8a56bd36f467b81e5acf9..4aa087b6162cefc398112800b7670a8c1a39d7c7 100644
+--- a/crates/metal2vulkan-conformance/src/degradation.rs
++++ b/crates/metal2vulkan-conformance/src/degradation.rs
+@@ -150,6 +150,8 @@ pub enum Degradation {
+     DeviceAlphaCoverage,
+     /// [`PrecisionNote::UnorderedFetchWithinDraw`].
+     UnorderedFetchWithinDraw,
++    /// [`PrecisionNote::UnorderedRasterOrderGroup`].
++    UnorderedRasterOrderGroup,
+     /// [`PrecisionNote::NativeLogicOperation`].
+     NativeLogicOperation,
+     /// [`PrecisionNote::DeviceDepthBias`].
+@@ -256,6 +258,7 @@ impl Degradation {
+         Degradation::CoverageReadsRoundedAlpha,
+         Degradation::DeviceAlphaCoverage,
+         Degradation::UnorderedFetchWithinDraw,
++        Degradation::UnorderedRasterOrderGroup,
+         Degradation::NativeLogicOperation,
+         Degradation::DeviceDepthBias,
+         Degradation::SwizzledOpaqueBlackBorder,
+@@ -354,6 +357,7 @@ impl Degradation {
+             Degradation::CoverageReadsRoundedAlpha => PrecisionNote::CoverageReadsRoundedAlpha,
+             Degradation::DeviceAlphaCoverage => PrecisionNote::DeviceAlphaCoverage,
+             Degradation::UnorderedFetchWithinDraw => PrecisionNote::UnorderedFetchWithinDraw,
++            Degradation::UnorderedRasterOrderGroup => PrecisionNote::UnorderedRasterOrderGroup,
+             Degradation::NativeLogicOperation => PrecisionNote::NativeLogicOperation,
+             Degradation::DeviceDepthBias => PrecisionNote::DeviceDepthBias,
+             Degradation::SwizzledOpaqueBlackBorder => PrecisionNote::SwizzledOpaqueBlackBorder,
+@@ -438,6 +442,7 @@ impl Degradation {
+             PrecisionNote::CoverageReadsRoundedAlpha => Degradation::CoverageReadsRoundedAlpha,
+             PrecisionNote::DeviceAlphaCoverage => Degradation::DeviceAlphaCoverage,
+             PrecisionNote::UnorderedFetchWithinDraw => Degradation::UnorderedFetchWithinDraw,
++            PrecisionNote::UnorderedRasterOrderGroup => Degradation::UnorderedRasterOrderGroup,
+             PrecisionNote::NativeLogicOperation => Degradation::NativeLogicOperation,
+             PrecisionNote::DeviceDepthBias => Degradation::DeviceDepthBias,
+             PrecisionNote::SwizzledOpaqueBlackBorder => Degradation::SwizzledOpaqueBlackBorder,
+diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
+index 4f21292d9e82e5474649328cc5470a2889760378..34cdc12574ccf5f6ca3b144603d8a2168b0af509 100644
+--- a/crates/metal2vulkan-runtime/src/device.rs
++++ b/crates/metal2vulkan-runtime/src/device.rs
+@@ -2140,6 +2140,12 @@ unsafe fn description(
+         unsafe { DeviceDescription::query(instance, raw, ApiVersion::from_packed(floor::VERSION)) };
+     described
+         .and_then(|description| description.with_enabled(&floor::shader_enables(capabilities)))
++        .map(|mut description| {
++            // A host of the small floor takes raster order groups unordered on a device
++            // without the fragment interlock ([`floor::small`]).
++            description.unordered_raster_order_groups = floor::small();
++            description
++        })
+         .map_err(Error::translation)
+ }
+ 
+diff --git a/crates/metal2vulkan-runtime/src/floor.rs b/crates/metal2vulkan-runtime/src/floor.rs
+index f802c103a43cf17fe2f25a9f08e86f37a1e26d37..7e193b550f85bb3ea94a49f7152b419f67d2403e 100644
+--- a/crates/metal2vulkan-runtime/src/floor.rs
++++ b/crates/metal2vulkan-runtime/src/floor.rs
+@@ -1004,7 +1004,11 @@ pub(crate) const ALPHA_TO_ONE: &[Feature] = &[feature!(core.alpha_to_one => Alph
+ /// [`SMALL_WORKGROUP`] threads, not Metal's 1024 (the translator caps a kernel's threadgroup by
+ /// the device's limit, and a dispatch of more is refused). A phone's system needs more of such
+ /// a device than these (it blends into `R32Float`, which the G78 does not), so the floor
+-/// itself stays where it is: [`REQUIRED`] and the limits are what they were.
++/// itself stays where it is: [`REQUIRED`] and the limits are what they were. A host of the
++/// small floor also takes a fragment function's raster order groups unordered where the device
++/// has no fragment interlock (the description's `unordered_raster_order_groups`; the G78 has
++/// none): Core Animation's in-place copies, which a window server composites with, then build,
++/// noted `UnorderedRasterOrderGroup`.
+ pub(crate) fn small() -> bool {
+     static SMALL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+     *SMALL.get_or_init(|| std::env::var_os("M2V_SMALL_FLOOR").is_some())
+diff --git a/crates/metal2vulkan-validation/src/observation_contract/comparison.rs b/crates/metal2vulkan-validation/src/observation_contract/comparison.rs
+index 18fca1e9f2244d092758441514df7c06331329c7..86af0971ef61438d0a7d6b38606d1b9b43160222 100644
+--- a/crates/metal2vulkan-validation/src/observation_contract/comparison.rs
++++ b/crates/metal2vulkan-validation/src/observation_contract/comparison.rs
+@@ -284,8 +284,8 @@ impl UlpTable {
+ ///   holds the draw's `half`, within half a code but at a NaN: a difference is a mismatch for
+ ///   review.
+ /// - `HalfOutputPrecision`, `DevicePointSize`, `LoopedSampleOutputs`, `NativeLogicOperation`,
+-///   `UnorderedFetchWithinDraw` and `UndefinedFetchInHelpers`: [`Allowance::Recorded`]. Each
+-///   note's documentation keeps a difference a mismatch for review.
++///   `UnorderedFetchWithinDraw`, `UnorderedRasterOrderGroup` and `UndefinedFetchInHelpers`:
++///   [`Allowance::Recorded`]. Each note's documentation keeps a difference a mismatch for review.
+ /// - `SwizzledOpaqueBlackBorder` and `DeviceOcclusionCount`: [`Allowance::Recorded`]. Metal states
+ ///   the answer (a border colour in the format's channels and then the swizzle; the number of
+ ///   samples that passed), and the device's departs from it: a difference is a mismatch for
+@@ -372,6 +372,7 @@ pub fn allowance(note: PrecisionNote) -> Allowance {
+         | N::DevicePointSize
+         | N::LoopedSampleOutputs
+         | N::UnorderedFetchWithinDraw
++        | N::UnorderedRasterOrderGroup
+         | N::UndefinedFetchInHelpers
+         | N::NativeLogicOperation
+         | N::SwizzledOpaqueBlackBorder
+diff --git a/crates/metal2vulkan-validation/src/observation_contract/words.rs b/crates/metal2vulkan-validation/src/observation_contract/words.rs
+index 8f6392de00cfad493c34c1554cb519ad635b7461..6dc08a4fb137601fab4c7d5fc751d3ebb686968a 100644
+--- a/crates/metal2vulkan-validation/src/observation_contract/words.rs
++++ b/crates/metal2vulkan-validation/src/observation_contract/words.rs
+@@ -325,6 +325,7 @@ pub fn reach(note: PrecisionNote) -> Reach {
+         | N::CoverageReadsRoundedAlpha
+         | N::DeviceAlphaCoverage
+         | N::UnorderedFetchWithinDraw
++        | N::UnorderedRasterOrderGroup
+         | N::UndefinedFetchInHelpers
+         | N::NativeLogicOperation
+         | N::SnormMinimumKept
+diff --git a/crates/metal2vulkan/src/cache/codec.rs b/crates/metal2vulkan/src/cache/codec.rs
+index 44367bb22457bc1bdb80f192aa4de0bbc6ccb925..fa000c558b315f2997419cdecffab849137eb54e 100644
+--- a/crates/metal2vulkan/src/cache/codec.rs
++++ b/crates/metal2vulkan/src/cache/codec.rs
+@@ -1429,6 +1429,7 @@ codec_enum! {
+         PlaneSampleConversion,
+         ExtendedRangeFetch,
+         UndefinedFetchInHelpers,
++        UnorderedRasterOrderGroup,
+     }
+     BindingSource {
+         Buffer(f0), Synthetic { stage, binding }, IdentityArray,
+diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
+index 2779185f71a391c918967093af505d4779ac20e7..4ef49d61c02e16863910374d81a6d160d9508980 100644
+--- a/crates/metal2vulkan/src/cache/mod.rs
++++ b/crates/metal2vulkan/src/cache/mod.rs
+@@ -60,7 +60,7 @@ mod tests;
+ /// unchanged version, and its bless records the version. Independent of the crate's version and of
+ /// [`ARTIFACT_FORMAT_VERSION`]. The commit that bumps it says what changed; this comment keeps no
+ /// history.
+-pub const SEMANTICS_VERSION: u32 = 2482;
++pub const SEMANTICS_VERSION: u32 = 2483;
+ 
+ /// The byte-layout version of encoded artifacts (`CompiledFunction::to_bytes` and the
+ /// [`PipelineArtifact`] encodings). Every encoded artifact carries it, and a decode under another
+@@ -70,7 +70,7 @@ pub const SEMANTICS_VERSION: u32 = 2482;
+ /// re-typed in an encoded type, its `codec` body or its `envelope`. A variant removed while its tag
+ /// stays unused needs no bump: an entry holding it fails to decode, which is a miss. The commit that
+ /// bumps it says what changed; this comment keeps no history.
+-pub const ARTIFACT_FORMAT_VERSION: u32 = 634;
++pub const ARTIFACT_FORMAT_VERSION: u32 = 635;
+ 
+ /// The version of what this crate gives a runtime for the runs of a compiled pipeline, beside the
+ /// compile: the device a run opens and what it enables, the Vulkan and Metal vocabularies a runtime
+@@ -93,7 +93,7 @@ pub const ARTIFACT_FORMAT_VERSION: u32 = 634;
+ /// changes no behaviour, and then updates that hash alone with the commit saying why, or changes
+ /// behaviour and also bumps this version. The commit that bumps it says what changed; this comment
+ /// keeps no history.
+-pub const RUNTIME_VERSION: u32 = 2630;
++pub const RUNTIME_VERSION: u32 = 2631;
+ 
+ /// Writes a digest as lowercase hex.
+ pub(crate) fn write_hex(f: &mut fmt::Formatter<'_>, name: &str, hash: &Hash256) -> fmt::Result {
+diff --git a/crates/metal2vulkan/src/device/derive.rs b/crates/metal2vulkan/src/device/derive.rs
+index 57322984f63b9ec0bc711ddeab66414de2be7bd7..4f9e5c7633b603c4c27fb9984df26e7e56bb4fa0 100644
+--- a/crates/metal2vulkan/src/device/derive.rs
++++ b/crates/metal2vulkan/src/device/derive.rs
+@@ -199,6 +199,8 @@ fn derive_fields(desc: &DeviceDescription) -> ProfileFields {
+         demote_to_helper: has(VkFeature::ShaderDemoteToHelperInvocation),
+         terminate_invocation: has(VkFeature::ShaderTerminateInvocation),
+         pixel_interlock: has(VkFeature::FragmentShaderPixelInterlock),
++        unordered_raster_order: desc.unordered_raster_order_groups
++            && !has(VkFeature::FragmentShaderPixelInterlock),
+         barycentric: has(VkFeature::FragmentShaderBarycentric),
+         stencil_export: ext(VkExtension::ExtShaderStencilExport),
+         sample_rate_shading: has(VkFeature::SampleRateShading),
+diff --git a/crates/metal2vulkan/src/device/description.rs b/crates/metal2vulkan/src/device/description.rs
+index 19519287686ab5c29bb5776ad60e366c7c8d7e54..ed9a4bf75452e6f8042004f0f90a526d8e90468a 100644
+--- a/crates/metal2vulkan/src/device/description.rs
++++ b/crates/metal2vulkan/src/device/description.rs
+@@ -62,6 +62,15 @@ pub struct DeviceDescription {
+     /// `maxBufferLength` and the runtime's heap sizes read them from the `Device`.
+     #[cfg_attr(feature = "serde", serde(default))]
+     pub allocation: AllocationLimits,
++    /// The consumer takes a fragment function's raster order groups unordered where the device
++    /// has no `fragmentShaderPixelInterlock`: the function compiles without the interlock, and
++    /// notes [`PrecisionNote::UnorderedRasterOrderGroup`](crate::PrecisionNote). False (the
++    /// default): such a function is refused (`Unsupported{RasterOrderGroups}`). A choice of the
++    /// consumer, not a fact of the device; read into the profile
++    /// ([`FragmentCaps::unordered_raster_order`](crate::device::FragmentCaps)), so artifacts of
++    /// the two choices differ.
++    #[cfg_attr(feature = "serde", serde(default))]
++    pub unordered_raster_order_groups: bool,
+ }
+ 
+ /// A device's allocation sizes, [`DeviceDescription::allocation`]: device facts that size
+@@ -108,6 +117,7 @@ impl DeviceDescription {
+             formats: FormatSupport::default(),
+             rgba4_opaque_black_swizzled: false,
+             khr_format_feature_flags2: false,
++            unordered_raster_order_groups: false,
+             allocation: AllocationLimits::default(),
+         }
+     }
+diff --git a/crates/metal2vulkan/src/device/metal.rs b/crates/metal2vulkan/src/device/metal.rs
+index aeca6d852342713c15df0905d03a4746b1bb8351..bccfedac4bd7ea47da1ab306346c19bdea16b200 100644
+--- a/crates/metal2vulkan/src/device/metal.rs
++++ b/crates/metal2vulkan/src/device/metal.rs
+@@ -259,7 +259,7 @@ fn unsupported_features(profile: &DeviceProfile) -> Vec<Unsupported> {
+             feature(VkFeature::ShaderFloat64),
+         ));
+     }
+-    if !f.fragment.pixel_interlock {
++    if !f.fragment.pixel_interlock && !f.fragment.unordered_raster_order {
+         out.push(Unsupported::needs_any_of(
+             Feature::RasterOrderGroups,
+             vec![vec![feature(VkFeature::FragmentShaderPixelInterlock)]],
+diff --git a/crates/metal2vulkan/src/device/profile.rs b/crates/metal2vulkan/src/device/profile.rs
+index 094f06e7c968d1d57c68d2b9241786756a5116f5..ba677f6e565b73a6e3b82c7f1a8aca6dcf1effd1 100644
+--- a/crates/metal2vulkan/src/device/profile.rs
++++ b/crates/metal2vulkan/src/device/profile.rs
+@@ -647,6 +647,10 @@ pub struct FragmentCaps {
+     pub demote_to_helper: bool,
+     pub terminate_invocation: bool,
+     pub pixel_interlock: bool,
++    /// Not a Vulkan feature: the description's
++    /// [`unordered_raster_order_groups`](crate::device::DeviceDescription), on a device without
++    /// `pixel_interlock` (false where it has one, which orders the groups).
++    pub unordered_raster_order: bool,
+     pub barycentric: bool,
+     pub stencil_export: bool,
+     pub sample_rate_shading: bool,
+diff --git a/crates/metal2vulkan/src/lower/fragment/mod.rs b/crates/metal2vulkan/src/lower/fragment/mod.rs
+index b484d22cbdda1d6dcb843b9af9d9f15ffaed9ef3..d16d301ad77e1015c6eed6b2da208338f3a65438 100644
+--- a/crates/metal2vulkan/src/lower/fragment/mod.rs
++++ b/crates/metal2vulkan/src/lower/fragment/mod.rs
+@@ -281,7 +281,7 @@ pub fn finish(cx: &mut SelectCx<'_>, m: &mut Meter) -> Result<(), Error> {
+     }
+     coverage::finish(cx)?;
+     let interlock = if rog::declared(cx) {
+-        Some(rog::mode(cx)?)
++        rog::mode(cx)?
+     } else {
+         None
+     };
+diff --git a/crates/metal2vulkan/src/lower/fragment/rog.rs b/crates/metal2vulkan/src/lower/fragment/rog.rs
+index 50f939d66a6e161f7378a6a612b0420dd1ccbf52..afe2dc1463e5a99917f5b2c6f5062161adaff1f3 100644
+--- a/crates/metal2vulkan/src/lower/fragment/rog.rs
++++ b/crates/metal2vulkan/src/lower/fragment/rog.rs
+@@ -47,7 +47,11 @@
+ //!
+ //! **Mode** ([`mode`]). `PixelInterlockOrderedEXT` where the profile has
+ //! `fragmentShaderPixelInterlock`: it orders every invocation covering the pixel, which covers
+-//! Metal's pixel- and sample-rate ordering. Otherwise the function is refused
++//! Metal's pixel- and sample-rate ordering. Where it has not and the consumer takes the groups
++//! unordered (the profile's `unordered_raster_order`), the body runs as any other function's, with
++//! no interlock, and the function notes `PrecisionNote::UnorderedRasterOrderGroup`: the
++//! overlapping fragments of one draw at a pixel may run their accesses interleaved, where Metal
++//! runs them in primitive order. Otherwise the function is refused
+ //! `Unsupported{RasterOrderGroups, AnyOf[[FragmentShaderPixelInterlock]]}`.
+ 
+ use std::collections::BTreeSet;
+@@ -56,6 +60,7 @@ use crate::air::abi::{MemberKind, OutputRole, ParamRole, StructRef};
+ use crate::device::requirements::VkFeature;
+ use crate::error::{Capability, Error, Feature, Unsupported};
+ use crate::lower::select::SelectCx;
++use crate::pipeline::artifact::PrecisionNote;
+ use crate::pipeline::sym::Stage;
+ use crate::spirv::ir::ExecMode;
+ 
+@@ -134,15 +139,20 @@ pub(super) fn declared(cx: &SelectCx<'_>) -> bool {
+     false
+ }
+ 
+-/// The interlock mode of a function in a raster order group, or its refusal. Called once the
+-/// stage interface is planned (`fragment::finish`).
+-pub(super) fn mode(cx: &SelectCx<'_>) -> Result<ExecMode, Error> {
++/// The interlock mode of a function in a raster order group (`None`: the groups taken unordered,
++/// noted), or its refusal. Called once the stage interface is planned (`fragment::finish`).
++pub(super) fn mode(cx: &mut SelectCx<'_>) -> Result<Option<ExecMode>, Error> {
+     if cx.stage != Stage::Fragment {
+         // Metal orders raster order groups between fragments only.
+         return Err(Unsupported::not_implemented(Feature::RasterOrderGroups).into());
+     }
+-    if cx.profile.fields().fragment.pixel_interlock {
+-        return Ok(ExecMode::PixelInterlockOrdered);
++    let fragment = cx.profile.fields().fragment;
++    if fragment.pixel_interlock {
++        return Ok(Some(ExecMode::PixelInterlockOrdered));
++    }
++    if fragment.unordered_raster_order {
++        cx.precision.insert(PrecisionNote::UnorderedRasterOrderGroup);
++        return Ok(None);
+     }
+     Err(Unsupported::needs_any_of(
+         Feature::RasterOrderGroups,
+diff --git a/crates/metal2vulkan/src/pipeline/artifact.rs b/crates/metal2vulkan/src/pipeline/artifact.rs
+index 0eace898d6f37b3e13192451aa032225df158d0d..8d263f1ff1a5c4c431c9dfb4aa72af4cacf763c4 100644
+--- a/crates/metal2vulkan/src/pipeline/artifact.rs
++++ b/crates/metal2vulkan/src/pipeline/artifact.rs
+@@ -1755,6 +1755,16 @@ pub enum PrecisionNote {
+     ///
+     /// Validation derives no tolerance from it: a difference stays a mismatch for review.
+     UnorderedFetchWithinDraw,
++    /// A fragment function in a raster order group on memory it reads and writes runs without the
++    /// fragment interlock, on a device without `fragmentShaderPixelInterlock` whose consumer takes
++    /// the groups unordered ([`DeviceDescription::unordered_raster_order_groups`](crate::device::DeviceDescription)).
++    /// Metal runs the group's accesses of the fragments that cover a pixel in primitive order;
++    /// here the overlapping fragments of one draw may interleave them, so a read-modify-write of
++    /// one may miss another's. Exact for a draw whose primitives do not overlap at a pixel (one
++    /// fullscreen triangle, a rectangle of two triangles, disjoint quads); draws stay ordered.
++    ///
++    /// Validation derives no tolerance from it: a difference stays a mismatch for review.
++    UnorderedRasterOrderGroup,
+     /// A render pipeline draws its private logic operation through Vulkan's `logicOp`
+     /// ([`GraphicsState::logic_op`](crate::pipeline::GraphicsState::logic_op)), the device's
+     /// native form, into an attachment whose codes Metal's operation takes otherwise: an
+@@ -2312,6 +2322,9 @@ impl PrecisionNote {
+             PrecisionNote::UnorderedFetchWithinDraw => {
+                 "metal2vulkan-degrade-unordered-fetch-within-draw"
+             }
++            PrecisionNote::UnorderedRasterOrderGroup => {
++                "metal2vulkan-degrade-unordered-raster-order-group"
++            }
+             PrecisionNote::NativeLogicOperation => "metal2vulkan-degrade-native-logic-operation",
+             PrecisionNote::CappedLodBias => "metal2vulkan-degrade-capped-lod-bias",
+             PrecisionNote::DeviceReconvergence => "metal2vulkan-degrade-device-reconvergence",
+diff --git a/crates/metal2vulkan/src/tests/engine_identity_interlock.rs b/crates/metal2vulkan/src/tests/engine_identity_interlock.rs
+index 4697d375db1bab3b41938c14c43ae4eb09f6cf00..87f17d3188a891d4bc436ed3e0bcc791009c81e5 100644
+--- a/crates/metal2vulkan/src/tests/engine_identity_interlock.rs
++++ b/crates/metal2vulkan/src/tests/engine_identity_interlock.rs
+@@ -13,6 +13,11 @@
+ //!   fragment stage notes `UnorderedFetchWithinDraw`. Its modules are word for
+ //!   word the same with and without the feature, so the interlock chose nothing of its form.
+ //!
++//! - `rog_buffer` on the profile without the feature whose consumer takes the groups unordered
++//!   (`DeviceDescription::unordered_raster_order_groups`) compiles with no interlock, its modules
++//!   L3-valid and its fragment stage noting `UnorderedRasterOrderGroup`; with the feature the
++//!   choice changes nothing, the interlock ordering the group.
++//!
+ //! `llvm-as` assembles the fixtures; a missing tool skips visibly. No GPU is used.
+ 
+ use crate::budget::Budget;
+@@ -47,7 +52,13 @@ fn library(ll: &str) -> Option<Library> {
+ /// Lavapipe's profile under the identity domains without rasterization-order color attachment
+ /// access, with `fragmentShaderPixelInterlock` where `interlock`.
+ fn device(interlock: bool) -> Device {
++    device_taking(interlock, false)
++}
++
++/// [`device`], whose consumer takes raster order groups unordered where `unordered`.
++fn device_taking(interlock: bool, unordered: bool) -> Device {
+     let mut desc = description("lavapipe").unwrap_or_else(|e| panic!("{e}"));
++    desc.unordered_raster_order_groups = unordered;
+     desc.features
+         .remove(&VkFeature::RasterizationOrderColorAttachmentAccess);
+     if !interlock {
+@@ -173,3 +184,36 @@ fn the_pixel_interlock_orders_a_raster_order_group_on_memory_alone_under_the_ide
+         "fetch_ordered's modules with and without the interlock"
+     );
+ }
++
++#[test]
++fn a_consumer_that_takes_raster_order_groups_unordered_compiles_them_without_the_interlock() {
++    let (Some(examples), Some(groups)) = (
++        library("../examples/runtime_examples.ll"),
++        library("fragment_rog.ll"),
++    ) else {
++        return;
++    };
++    let without = device_taking(false, true);
++    let p = pipeline(&without, &examples, &groups, "rog_buffer")
++        .unwrap_or_else(|e| panic!("rog_buffer taken unordered: {e}"));
++    let m = fragment(&p);
++    assert!(!interlocks(&m.spirv), "rog_buffer taken unordered: no interlock");
++    assert!(
++        (m.precision_notes).contains(&PrecisionNote::UnorderedRasterOrderGroup),
++        "rog_buffer taken unordered: {:?}",
++        m.precision_notes
++    );
++    for m in &p.stages {
++        check_words_valid(&m.spirv, &p.requirements, without.profile())
++            .unwrap_or_else(|e| panic!("rog_buffer taken unordered: {:?}: {e}", m.stage));
++    }
++
++    // With the interlock the choice changes nothing: the interlock orders the group.
++    let with = device_taking(true, true);
++    assert!(!with.profile().fragment().unordered_raster_order);
++    let ordered = pipeline(&with, &examples, &groups, "rog_buffer")
++        .unwrap_or_else(|e| panic!("rog_buffer with the interlock: {e}"));
++    assert!(interlocks(&fragment(&ordered).spirv), "rog_buffer runs in the interlock");
++    assert!(!(fragment(&ordered).precision_notes)
++        .contains(&PrecisionNote::UnorderedRasterOrderGroup));
++}

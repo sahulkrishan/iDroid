@@ -67,6 +67,9 @@ adb shell "sh $M/kill-fast.sh; host() { grep -q gpu-host /proc/\$1/cmdline 2>/de
 # buffers over 16.7 ms in two runs, all but one of them with such a kernel; 33 and 31 with the
 # render passes, the same picture.
 GPU="--gpu $SOCKET --gpu-not cameracaptured --system-env CA_DISABLE_PRECOMPILED_PIPELINES=1 --system-env CA_DISABLE_COMPRESSED_CG_IMAGES=1 --system-env RB_DISABLE_GPU=1 --system-env CA_DISABLE_COMPUTE_BLUR=1 --system-env CA_DISABLE_BACKDROP_COMPUTE=1 --system-env CA_DISABLE_COMPUTE_COPY_BASE_MIP=1 --system-env CA_DISABLE_COMPUTE_DOWNSAMPLE_BLUR=1"
+# Clamp vibrancy before blending. In the 8-bit framebuffer a light button's
+# press highlight can otherwise saturate both the glyph and its background.
+GPU="$GPU --system-env CA_VIBRANT_CLAMP_LIMIT=1"
 if [ "${1:-}" = --sw ]; then GPU=; shift; fi
 # iOS draws as often as this device's screen refreshes at its fastest (REFRESH=60 for the
 # rate a phone of this model has): with the GPU, where a frame is cheap enough for it.

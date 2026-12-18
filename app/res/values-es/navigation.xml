@@ -1,0 +1,25 @@
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<resources>
+    <string name="nav_wifi">Ajustes de Wi-Fi</string>
+    <string name="nav_location">Ajustes de ubicación</string>
+    <string name="nav_switch">Cambiar de sistema</string>
+    <string name="nav_restart">Mantén presionado para reiniciar iOS</string>
+    <string name="nav_unavailable">Acceso rápido no disponible</string>
+    <string name="nav_control">Centro de control</string>
+    <string name="nav_offline">Sin conexión</string>
+    <string name="nav_mobile">Datos móviles</string>
+    <string name="nav_ethernet">Ethernet</string>
+    <string name="nav_network">Red</string>
+    <string name="nav_online">En línea</string>
+    <string name="nav_limited">Sin verificar</string>
+    <string name="nav_enable_assist">Activar AssistiveTouch en iOS</string>
+    <string name="nav_control_hint">Toca para abrir el Centro de control; mantén presionado para abrir el Centro de notificaciones</string>
+    <string name="nav_title">Acciones rápidas del sistema invitado</string>
+    <string name="nav_detail">AssistiveTouch, Wi-Fi, ubicación y controles del sistema invitado</string>
+    <string name="nav_button">Botón flotante de acciones rápidas</string>
+    <string name="nav_button_detail">Toca para abrir las acciones rápidas del sistema invitado. Mantén presionado para ir a la pantalla de inicio de iOS. Arrastra para mover el botón.</string>
+    <string name="nav_confirm_restart">¿Reiniciar el sistema invitado iOS actual?</string>
+    <string name="nav_back">Atrás</string>
+    <string name="nav_switcher">Selector de apps</string>
+    <string name="nav_output">Salida multimedia de Android</string>
+</resources>

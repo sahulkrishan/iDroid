@@ -1,0 +1,117 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: khang <pk.duykhang@gmail.com>
+Date: Wed, 16 Dec 2026 16:55:55 +0700
+Subject: [PATCH] Collect deferred pipeline answers in a single table scan
+
+A take holds the device state lock and used to visit the entire table
+once per reply plus once more to finish. The bundle drains every 32
+deferred posts, which can put several ready replies in one take.
+
+Keep just the caller's answered slot indices in sequence order. The
+reservation limit bounds the array; for short reads, the smallest
+possible reply bounds how many indices to retain. Never skip a reply
+that does not fit. Cover low-slot reuse across partial drains.
+
+Upstream-Status: Pending
+Signed-off-by: khang <pk.duykhang@gmail.com>
+---
+ guest/kext/src/RgfxDeferredAnswers.hpp     | 45 +++++++++++++++-------
+ guest/kext/tests/deferred_answers_test.cpp | 27 +++++++++++++
+ 2 files changed, 59 insertions(+), 13 deletions(-)
+
+diff --git a/guest/kext/src/RgfxDeferredAnswers.hpp b/guest/kext/src/RgfxDeferredAnswers.hpp
+index 331f4a939fdbceadc3fdc9023ab6ce3bceac0669..715bfa0d3c516da2cca72436da7b673c235d78c1 100644
+--- a/guest/kext/src/RgfxDeferredAnswers.hpp
++++ b/guest/kext/src/RgfxDeferredAnswers.hpp
+@@ -124,21 +124,40 @@ public:
+ 	// `*count` the answers. The rest stay for a later take.
+ 	uint32_t take(uint32_t context, uint8_t *out, uint32_t capacity, uint32_t *count)
+ 	{
+-		uint32_t used = 0, taken = 0;
+-		for (;;) {
+-			Slot *first = nullptr;
+-			for (uint32_t i = 0; i < N; i++) {
+-				Slot &s = m_slots[i];
+-				if (s.context == context && context != 0 && s.answered &&
+-				    (first == nullptr || s.seqno < first->seqno))
+-					first = &s;
++		// reserve bounds one context's share. Order its ready indices once: a
++		// reused low slot may have a later seqno than one after it. Keep only the
++		// earliest replies a short read could take; each has at least a header.
++		uint32_t ready[PerContext ? PerContext : 1];
++		uint32_t n = 0;
++		const uint32_t limit = capacity / sizeof(RgfxMsgHeader);
++		if (context == 0 || limit == 0) {
++			*count = 0;
++			return 0;
++		}
++		for (uint32_t i = 0; i < N; i++) {
++			const Slot &s = m_slots[i];
++			if (s.context != context || !s.answered)
++				continue;
++			const uint64_t seqno = __atomic_load_n(&s.seqno, __ATOMIC_ACQUIRE);
++			uint32_t j = n;
++			while (j != 0 &&
++			       seqno < __atomic_load_n(&m_slots[ready[j - 1]].seqno, __ATOMIC_ACQUIRE)) {
++				ready[j] = ready[j - 1];
++				j--;
+ 			}
+-			if (first == nullptr || capacity - used < first->length)
++			ready[j] = i;
++			if (n < limit)
++				n++;
++		}
++
++		uint32_t used = 0, taken = 0;
++		for (; taken < n; taken++) {
++			Slot &s = m_slots[ready[taken]];
++			if (capacity - used < s.length)
+ 				break;
+-			memcpy(out + used, first->reply, first->length);
+-			used += first->length;
+-			taken++;
+-			first->context = 0;
++			memcpy(out + used, s.reply, s.length);
++			used += s.length;
++			s.context = 0;
+ 		}
+ 		*count = taken;
+ 		return used;
+diff --git a/guest/kext/tests/deferred_answers_test.cpp b/guest/kext/tests/deferred_answers_test.cpp
+index 7a8d3ee5354836ea9baad9976f4ccbf60c96151a..8d23ba77f0bb44b40cb240f59f3480b629e0e252 100644
+--- a/guest/kext/tests/deferred_answers_test.cpp
++++ b/guest/kext/tests/deferred_answers_test.cpp
+@@ -110,6 +110,33 @@ int main()
+ 	length = a.take(7, out, sizeof(out), &count);
+ 	check(count == 1 && length == sizeof(RgfxPipelineReflection), "taken then");
+ 
++	// A freed low slot can be reused ahead of older replies. A short take must still
++	// return the oldest whole answers, leaving the rest for the next call.
++	{
++		Answers b;
++		int low = b.reserve(7);
++		int mid = b.reserve(7);
++		int high = b.reserve(7);
++		check(low >= 0 && mid >= 0 && high >= 0, "three slots reserved");
++		stamp(b, low, 20);
++		stamp(b, mid, 21);
++		stamp(b, high, 22);
++		check(answer(b, 20, 120) && answer(b, 22, 122), "two replies with a gap");
++		check(b.take(7, out, sizeof(RgfxPipelineReflection), &count) ==
++		          sizeof(RgfxPipelineReflection) && count == 1, "first slot freed");
++		int reused = b.reserve(7);
++		check(reused == low, "low slot reused");
++		stamp(b, reused, 23);
++		check(answer(b, 23, 123) && answer(b, 21, 121), "new reply then older reply");
++		length = b.take(7, out, 3 * sizeof(RgfxPipelineReflection) - 1, &count);
++		read(out, length, seqnos, ids, &n);
++		check(count == 2 && n == 2 && seqnos[0] == 21 && seqnos[1] == 22 &&
++		      ids[0] == 121 && ids[1] == 122, "oldest two despite slot reuse");
++		length = b.take(7, out, sizeof(out), &count);
++		read(out, length, seqnos, ids, &n);
++		check(count == 1 && n == 1 && seqnos[0] == 23 && ids[0] == 123, "newest kept whole");
++	}
++
+ 	// A cancelled slot (its create not posted) is free; a dropped context's are all free, its
+ 	// answers with them; other contexts keep theirs.
+ 	a.cancel(s[3]);

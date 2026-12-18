@@ -1,0 +1,365 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: TangYuanqing <22631775+TangYuanqing@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 11:30:22 +0800
+Subject: [PATCH] Without rasterization order, a whole fetching draw restarts
+ after an ordinary draw
+
+On an Adreno 750 an in-place read does not always see what an ordinary draw earlier in the same
+rendering instance wrote, with the in-pass barrier between them: the render pass has to be ended
+and begun again first. Only a draw split into pieces did so (order_fetch_split). A fetching draw
+with nothing to split, one instance of a strip or a single triangle, had the barrier alone.
+
+Core Animation blits a path's coverage out of an R32Float attachment with one instance for each
+rectangle its clip leaves. That is mostly two, which are split, and as Settings' Liquid Glass
+slider passes its middle mark, one. The blit then read the coverage as it was before the path was
+filled, and the magnifying glass of the search field in the preview was gone for that frame, or
+for as long as the slider was held there.
+
+A fetching draw recorded whole now restarts where an ordinary draw came before it in its
+rendering instance. First in its instance, or after another fetching draw, it restarts nothing,
+as before: the in-pass barrier orders it as it orders the pieces of a split draw (fetch_tail). A
+draw of no vertices, indices or instances records nothing, so it restarts nothing either, and it
+does not come between two fetching draws. The upgrade of a deferred pass to its own inputs form
+ends and begins the rendering with a barrier between, so it leaves no draw to restart for
+(ensure_own_inputs).
+
+On a Galaxy S24 (Adreno 750), with the knob held by the middle mark, 30 of 163 frames had no glyph
+without the restart and none of 83 with it, in one run of one build that switched between them (on
+metal2vulkan 88dec0fc4, before empty draws were left out). 1.1% of the fetching draws on that page
+restarted for this. On 13d88d6e6, with the slider dragged across the mark, fast and slowly, 1044 of
+2859 frames had no glyph without this change and the one before it, and none of 2895 with both; the
+GPU's time for a frame was 13.5 ms and 13.1 ms.
+
+Test: a_fetch_draw_recorded_whole_restarts_after_an_ordinary_draw_alone.
+
+Upstream-Status: Pending
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: TangYuanqing <22631775+TangYuanqing@users.noreply.github.com>
+---
+ .../src/render_encoder.rs                     |  46 +++--
+ .../metal2vulkan-runtime/src/tests/fetch.rs   | 164 ++++++++++++++++--
+ .../metal2vulkan-runtime/src/tests/labels.rs  |   1 +
+ 3 files changed, 189 insertions(+), 22 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
+index ba621aeaa30e4a75d922d5a2f658052a58ee0771..cb7e53561d9ce38dd4ff74721b7b31edef5cfc87 100644
+--- a/crates/metal2vulkan-runtime/src/render_encoder.rs
++++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
+@@ -1091,6 +1091,10 @@ pub struct RenderCommandEncoder {
+     /// draw since: the next such draw orders its reads after it by the in-pass barrier, as each
+     /// of its own pieces does, and needs no restart ([`Self::order_fetch_split`]).
+     fetch_split_tail: bool,
++    /// The last draw recorded in the current rendering instance fetched in place, whole or a
++    /// piece of a split draw: a framebuffer-fetch draw recorded whole orders its reads after it
++    /// by the in-pass barrier. After any other draw it restarts ([`Self::order_fetch_split`]).
++    fetch_tail: bool,
+     /// A draw was recorded in the current rendering instance: since the pass began, or since the
+     /// last interrupt began it again.
+     drew_here: bool,
+@@ -1217,6 +1221,7 @@ impl CommandBuffer {
+                     in_place_first_pending: true,
+                     in_place_unflagged: false,
+                     fetch_split_tail: false,
++                    fetch_tail: false,
+                     drew_here: false,
+                     inputs: None,
+                     inputs_bound: false,
+@@ -3318,6 +3323,11 @@ impl RenderCommandEncoder {
+     /// costliest step, and Core Animation's material and blur layers draw one such draw after
+     /// another (`Metrics::fetch_restarts_skipped` counts the restarts so left out). The first
+     /// split of a rendering instance still orders the load.
++    ///
++    /// A framebuffer-fetch draw with nothing to split restarts too where an ordinary draw came
++    /// before it in this rendering instance: on Adreno 750 the in-pass barrier alone does not
++    /// always show its reads what that draw wrote. Core Animation blits a path's coverage in as
++    /// many instances as its clip leaves, and where that is one the path went missing.
+     fn order_fetch_split(&mut self, tail: bool) -> Result<(), Error> {
+         // The first split must order the load even before the first draw has begun rendering.
+         self.rendering()?;
+@@ -4509,6 +4519,27 @@ impl RenderCommandEncoder {
+             self.fetch_split_tail = true;
+             return Ok(());
+         }
++        let count = match call {
++            Call::Direct { vertex_count, .. } => Some(vertex_count),
++            Call::Indexed { index_count, .. } => Some(index_count),
++            Call::Patches { patch_count, .. } => Some(patch_count),
++            Call::Indirect { .. } => None,
++            Call::Commands { sequences, .. } => Some(sequences),
++            Call::Mesh(call, _) => Some(u32::from(!call.empty)),
++        };
++        let [instance_count, base_instance] = instances.unwrap_or([1, 0]);
++        // A draw of nothing records nothing once it is checked, so it restarts nothing either.
++        let empty = count == Some(0) || instance_count == 0;
++        // A fetching draw recorded whole reads what an ordinary draw before it wrote only after a
++        // restart, as a split one does.
++        if separate_fetches && !empty && self.drew_here && !self.fetch_tail {
++            self.order_fetch_split(false)?;
++        }
++        let Some(state) = &self.pipeline else {
++            return Err(Error::Refused(Refusal::NoPipeline));
++        };
++        let compiled = &state.inner.compiled;
++        let draws = &compiled.draws;
+         let index_buffer = index.map(|(buffer, ..)| buffer);
+         // A function of the draw's that uses a texture slot holding a texture of `Memoryless`
+         // storage: plain Metal fails the command buffer, and the draw records nothing.
+@@ -4672,16 +4703,7 @@ impl RenderCommandEncoder {
+             self.facts.nil = (nil, zero, whole);
+             self.facts.held = !executes;
+         }
+-        let count = match call {
+-            Call::Direct { vertex_count, .. } => Some(vertex_count),
+-            Call::Indexed { index_count, .. } => Some(index_count),
+-            Call::Patches { patch_count, .. } => Some(patch_count),
+-            Call::Indirect { .. } => None,
+-            Call::Commands { sequences, .. } => Some(sequences),
+-            Call::Mesh(call, _) => Some(u32::from(!call.empty)),
+-        };
+-        let [instance_count, base_instance] = instances.unwrap_or([1, 0]);
+-        if count == Some(0) || instance_count == 0 {
++        if empty {
+             return Ok(());
+         }
+         // An indirect draw's base instance is the GPU's to read.
+@@ -4911,6 +4933,7 @@ impl RenderCommandEncoder {
+         // A pipeline that reads no input attachment takes no rasterization-order flag
+         // (`crate::render`); a later read of what it wrote pays the in-pass barrier.
+         self.in_place_unflagged |= own_inputs && !inputs;
++        self.fetch_tail = separate_fetches;
+         let (bind, first) =
+             building.bind_graphics(&self.core, pipeline, (strides, self.core.feedback_loop));
+         // Set 2 before the first draw of the command buffer whose pipeline reads it.
+@@ -6401,6 +6424,7 @@ impl RenderCommandEncoder {
+         self.wrote = false;
+         self.in_place_first_pending = true;
+         self.in_place_unflagged = false;
++        (self.drew_here, self.fetch_split_tail, self.fetch_tail) = (false, false, false);
+         self.inputs_bound = false;
+         self.dirty = ALL;
+         self.topology = None;
+@@ -6483,7 +6507,7 @@ impl RenderCommandEncoder {
+         self.wrote = false;
+         self.in_place_first_pending = true;
+         self.in_place_unflagged = false;
+-        (self.drew_here, self.fetch_split_tail) = (false, false);
++        (self.drew_here, self.fetch_split_tail, self.fetch_tail) = (false, false, false);
+         recorded
+     }
+ 
+diff --git a/crates/metal2vulkan-runtime/src/tests/fetch.rs b/crates/metal2vulkan-runtime/src/tests/fetch.rs
+index 2135f90d70c7a367e993ab4bc38ef680a86993c1..f0e7649ec69619dc6d0298732f05017e618cddbc 100644
+--- a/crates/metal2vulkan-runtime/src/tests/fetch.rs
++++ b/crates/metal2vulkan-runtime/src/tests/fetch.rs
+@@ -484,13 +484,10 @@ pub(crate) mod on_device {
+         });
+     }
+ 
+-    /// A four-vertex strip over the whole target, `instances` of it from a base instance other
+-    /// than 0, as Core Animation draws a path's coverage, whose fragments write
+-    /// `count * 3 + [[instance_id]]`: every texel holds that of each instance in Metal's order
+-    /// only where each was drawn whole, under its own `[[instance_id]]` and after the one before
+-    /// it. The second draw, indexed, needs no restart after the first.
+-    #[test]
+-    fn instances_of_a_fetching_strip_draw_in_order_under_their_own_ids() {
++    /// A four-vertex strip over the whole target, `strip_vertex`, whose fragments write its
++    /// `[[instance_id]]`: `strip_fragment` adds it to three times the attachment it fetches,
++    /// `strip_plain` writes it alone. `None` where nothing here assembles it.
++    fn strips() -> Option<Library> {
+         let bitcode = match llvm_assemble_text(
+             r#"target datalayout = "e-p:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-v128:128:128"
+ target triple = "air64_v28-apple-macosx26.0.0"
+@@ -516,8 +513,14 @@ define <4 x i32> @strip_fragment(<4 x i32> %count, i32 %instance) memory(none) {
+   ret <4 x i32> %sum
+ }
+ 
++define <4 x i32> @strip_plain(i32 %instance) memory(none) {
++  %one = insertelement <4 x i32> poison, i32 %instance, i64 0
++  %all = shufflevector <4 x i32> %one, <4 x i32> poison, <4 x i32> zeroinitializer
++  ret <4 x i32> %all
++}
++
+ !air.vertex = !{!0}
+-!air.fragment = !{!7}
++!air.fragment = !{!7, !16}
+ !air.version = !{!12}
+ !air.language_version = !{!13}
+ !air.compile_options = !{!14}
+@@ -536,16 +539,29 @@ define <4 x i32> @strip_fragment(<4 x i32> %count, i32 %instance) memory(none) {
+ !12 = !{i32 2, i32 8, i32 0}
+ !13 = !{!"Metal", i32 4, i32 0, i32 0}
+ !14 = !{!"air.compile.framebuffer_fetch_enable"}
+-!15 = !{!"air.render_target", i32 0, i32 0, !"air.arg_type_name", !"uint4"}"#,
++!15 = !{!"air.render_target", i32 0, i32 0, !"air.arg_type_name", !"uint4"}
++!16 = !{ptr @strip_plain, !8, !17}
++!17 = !{!18}
++!18 = !{i32 0, !"air.fragment_input", !"generated(8instancej)", !"air.flat", !"air.arg_type_name", !"uint", !"air.arg_name", !"instance"}"#,
+         ) {
+             Ok(bitcode) => bitcode,
+             Err(AssembleError::Missing(why)) => {
+                 eprintln!("SKIPPED: {why}");
+-                return;
++                return None;
+             }
+             Err(error) => panic!("the strip's functions: {error:?}"),
+         };
+-        let library = Library::from_air(&bitcode).expect("the strip's library");
++        Some(Library::from_air(&bitcode).expect("the strip's library"))
++    }
++
++    /// A four-vertex strip over the whole target, `instances` of it from a base instance other
++    /// than 0, as Core Animation draws a path's coverage, whose fragments write
++    /// `count * 3 + [[instance_id]]`: every texel holds that of each instance in Metal's order
++    /// only where each was drawn whole, under its own `[[instance_id]]` and after the one before
++    /// it. The second draw, indexed, needs no restart after the first.
++    #[test]
++    fn instances_of_a_fetching_strip_draw_in_order_under_their_own_ids() {
++        let Some(library) = strips() else { return };
+         let function = |name| {
+             StageSource::Function(FunctionDescriptor::new(
+                 library.function(name).expect("the function"),
+@@ -625,6 +641,132 @@ define <4 x i32> @strip_fragment(<4 x i32> %count, i32 %instance) memory(none) {
+         });
+     }
+ 
++    /// Fetching strips of one instance, which are recorded whole, as Core Animation blits a path's
++    /// coverage where its clip leaves one: after an ordinary draw over the same pixels one
++    /// restarts the rendering, as a split draw does, and reads what that draw wrote. One after
++    /// another fetching draw, or first in its pass, restarts nothing, and a draw of no vertices or
++    /// no instances neither restarts nor comes between two that fetch.
++    #[test]
++    fn a_fetch_draw_recorded_whole_restarts_after_an_ordinary_draw_alone() {
++        let Some(library) = strips() else { return };
++        let function = |name| {
++            StageSource::Function(FunctionDescriptor::new(
++                library.function(name).expect("the function"),
++            ))
++        };
++        let format = PixelFormat::RGBA32Uint;
++        let [plain, fetch] = ["strip_plain", "strip_fragment"].map(|fragment| {
++            let mut desc = RenderPipelineDescriptor::new(function("strip_vertex"));
++            desc.fragment = Some(function(fragment));
++            desc.color_attachments[0] = Some(ColorAttachmentDescriptor::new(format));
++            desc
++        });
++        each_device(Label::FetchWholeStrip, |name, _, device| {
++            if device.core().feedback_loop || device.core().raster_order {
++                return;
++            }
++            device
++                .grant_indices(IndexClass::Texture, 4096, 1)
++                .expect("a texture index");
++            let color = readable(&device, format, 1, 4096);
++            if !color.takes_input() {
++                return;
++            }
++            let [plain, fetch] = [&plain, &fetch].map(|desc| state(name, &device, desc));
++            let queue = device.new_command_queue(4).expect("a queue");
++            // Each pass's draws, whether each fetches, its vertices and instances and its base
++            // instance, and the pass's restarts.
++            let (one, no_vertices, no_instances) = ([4, 1], [0, 1], [4, 0]);
++            for (draws, restarts) in [
++                (&[(true, one, 5), (true, one, 6)][..], 0),
++                (&[(false, one, 3), (true, one, 5), (true, one, 6)], 1),
++                (
++                    &[
++                        (true, one, 4),
++                        (false, one, 3),
++                        (true, one, 5),
++                        (true, one, 6),
++                    ],
++                    1,
++                ),
++                (
++                    &[
++                        (true, one, 4),
++                        (false, one, 3),
++                        (true, no_vertices, 5),
++                        (true, no_instances, 6),
++                    ],
++                    0,
++                ),
++                (
++                    &[
++                        (true, one, 4),
++                        (false, no_vertices, 3),
++                        (false, no_instances, 3),
++                        (true, one, 5),
++                    ],
++                    0,
++                ),
++            ] {
++                let what = format!("{name}: {draws:?}");
++                let command = queue.command_buffer().expect("a command buffer");
++                let mut pass = RenderPassDescriptor::default();
++                let target = &mut pass.color_attachments[0];
++                target.texture = Some(color.clone());
++                target.load_action = LoadAction::Clear;
++                target.clear_color = ClearColor {
++                    red: 0.0,
++                    green: 0.0,
++                    blue: 0.0,
++                    alpha: 1.0,
++                };
++                let before = device.counters().metrics();
++                let mut encoder = command
++                    .render_command_encoder(&pass)
++                    .expect("a render encoder");
++                for &(fetches, [vertices, instances], base) in draws {
++                    encoder
++                        .set_render_pipeline_state(if fetches { &fetch } else { &plain })
++                        .expect("the pipeline state");
++                    encoder
++                        .draw_primitives(PrimitiveType::TriangleStrip, 0, vertices, instances, base)
++                        .unwrap_or_else(|error| panic!("{what}: instance {base}: {error}"));
++                }
++                encoder.end_encoding();
++                run(name, &command);
++                let after = device.counters().metrics();
++                let drawn = || draws.iter().filter(|(_, counts, _)| !counts.contains(&0));
++                assert_eq!(
++                    after.attachment_in_place_reads - before.attachment_in_place_reads,
++                    drawn().filter(|(fetches, ..)| *fetches).count() as u64,
++                    "{what}: one input read per fetching draw"
++                );
++                assert_eq!(
++                    after.rendering_interrupts - before.rendering_interrupts,
++                    restarts,
++                    "{what}: restarts"
++                );
++                let texel: Vec<u8> = [0u32, 0, 0, 1]
++                    .into_iter()
++                    .map(|clear| {
++                        drawn().fold(
++                            clear,
++                            |count, &(fetches, _, base)| {
++                                if fetches { count * 3 + base } else { base }
++                            },
++                        )
++                    })
++                    .flat_map(u32::to_le_bytes)
++                    .collect();
++                assert_eq!(
++                    read(&color, 16),
++                    texel.repeat((SIDE * SIDE) as usize),
++                    "{what}"
++                );
++            }
++        });
++    }
++
+     /// Color 0 reads in place and color 4 reads through a shadow. The first draw populates the
+     /// shadow, then writes over the same pixels before the split draw restarts the render pass.
+     #[test]
+diff --git a/crates/metal2vulkan-runtime/src/tests/labels.rs b/crates/metal2vulkan-runtime/src/tests/labels.rs
+index 410eb6612b6fd40e7acdaf5a7d0b8801010d96d7..84dbe8e9aa2e2c007673de0f3a1495029ad633b9 100644
+--- a/crates/metal2vulkan-runtime/src/tests/labels.rs
++++ b/crates/metal2vulkan-runtime/src/tests/labels.rs
+@@ -497,6 +497,7 @@ labels! {
+     FetchOverlapping = "overlapping_fetch",
+     FetchOverlappingInstances = "overlapping_instances_fetch",
+     FetchInstancedStrip = "instanced_strip_fetch",
++    FetchWholeStrip = "whole_strip_fetch",
+     FetchMixed = "mixed_fetch",
+     FetchOver = "fetch_over",
+     FetchRenderTarget = "fetch_render_target",

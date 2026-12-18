@@ -2,6 +2,7 @@
 <resources>
     <string name="gpu_required">iOS 需要能為它繪製的 GPU，這臺裝置的 GPU 不行。已安裝的內容會保留。</string>
     <string name="gpu_unsupported">GPU 無法為 iOS 繪製：不支援這臺裝置。</string>
+    <string name="gpu_required_before">舊版本在這臺裝置上會自動改用處理器繪製 iOS。現在需要你自己選擇，入口在本頁底部。已安裝的內容會保留。</string>
     <string name="gpu_required_android">硬體渲染需要 Android 11 或更新版本：不支援這臺裝置。</string>
     <string name="gpu_required_build">這個版本的 App 不帶 GPU 支援。</string>
     <string name="gpu_required_report">回報這臺裝置的 GPU 時，請複製下面的詳情。</string>
@@ -12,4 +13,5 @@
     <string name="gpu_cpu_wait">仍然使用（%1$d）</string>
     <string name="settings_cpu_rendering">CPU 渲染（不受支援）</string>
     <string name="settings_cpu_rendering_detail">這臺裝置的 GPU 無法為 iOS 繪製，iOS 仍然啟動。很慢；速度和顯示問題屬於預期。</string>
+    <string name="settings_cpu_rendering_lighter">為減輕處理器負擔，iPhone 以 2× 繪製，並開啟 iOS 的「降低透明度」。在下次啟動 iPhone 時生效。</string>
 </resources>

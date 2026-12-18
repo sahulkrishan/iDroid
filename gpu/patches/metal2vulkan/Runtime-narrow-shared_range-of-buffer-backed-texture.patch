@@ -1,0 +1,217 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Phapoom Saksri <hello@mindhas403.dev>
+Date: Thu, 17 Dec 2026 20:29:11 +0700
+Subject: [PATCH] Runtime: narrow shared_range of buffer-backed textures to
+ their own bytes
+
+`TextureObject::shared_range` returned `named.buffer.shared_range(atom)` for
+textures over a Shared buffer, flushing and invalidating the entire backing
+buffer instead of the texture's own sub-range. On non-coherent devices where
+many textures live at different offsets inside a large Shared region buffer,
+each submission touching one texture flushed the whole region, and
+`Keep::Restore` during host-memory texture creation also flushed and
+invalidated the entire backing buffer around its one-time restore copy.
+
+For single-plane `Body::Image` textures over a Shared buffer, return
+`named.buffer.shared_span(named.place.offset, len, atom)` using `image.bytes`
+when in place and `height * bytes_per_row` when copied. Preserve whole-buffer
+coherence for texture buffers (`Body::Texels`) and two-plane textures (and
+their views) whose second plane lives at a separate offset in the same buffer,
+with a non-coherent two-plane sampling test (`CoherenceTwoPlane`).
+
+RUNTIME_VERSION 2628 -> 2629.
+
+Upstream-Status: Pending
+Signed-off-by: Phapoom Saksri <hello@mindhas403.dev>
+---
+ crates/metal2vulkan-runtime/README.md         |  7 +-
+ crates/metal2vulkan-runtime/src/coherence.rs  |  8 +-
+ .../src/tests/coherence.rs                    | 84 +++++++++++++++++++
+ .../metal2vulkan-runtime/src/tests/labels.rs  |  1 +
+ crates/metal2vulkan-runtime/src/texture.rs    | 17 ++++
+ crates/metal2vulkan/src/cache/mod.rs          |  2 +-
+ 6 files changed, 113 insertions(+), 6 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/README.md b/crates/metal2vulkan-runtime/README.md
+index 6ff5e455ffbd9820c66a66a0b06cf7b5159cca02..844423e7c41065518fdc78317c16e5d1e41c153b 100644
+--- a/crates/metal2vulkan-runtime/README.md
++++ b/crates/metal2vulkan-runtime/README.md
+@@ -797,8 +797,11 @@ at these points:
+   whole Shared memory of a heap it keeps other than by declaration. Where a command may write
+   outside its bound slots (`CommandBuffer::writes_unbound`), it may also write each declared
+   heap and every texture it keeps over a Shared buffer in an image of its own. A texture over a
+-  Shared buffer counts as the whole buffer. A texture placed in a Shared heap's block counts
+-  as its image's bytes there. A texture over a Shared buffer in an image of its own goes back to
++  Shared buffer counts as its own bytes in the buffer (its bound image bytes in place, or its rows'
++  span for a copied single-plane image; the whole buffer for a texture buffer or a two-plane
++  texture whose second plane lives elsewhere in the buffer). A texture placed in a Shared
++  heap's block counts as its image's bytes there. A texture over a Shared buffer in an image of its
++  own goes back to
+   its buffer by a copy that the command buffer which wrote it records, so that command buffer is
+   the one that may write the buffer. A block declared with `CommandBuffer::declare_read_block` is
+   not written. The flush comes first because Vulkan leaves a range undefined when the host wrote
+diff --git a/crates/metal2vulkan-runtime/src/coherence.rs b/crates/metal2vulkan-runtime/src/coherence.rs
+index 34fdda2b29477434dac3a1a2d9697789124f3e01..d910a9d4b12c0ebc717e55fda7ba45fafdfd2329 100644
+--- a/crates/metal2vulkan-runtime/src/coherence.rs
++++ b/crates/metal2vulkan-runtime/src/coherence.rs
+@@ -35,9 +35,11 @@
+ //! block it keeps other than by a declaration; and, where a command may write through something
+ //! other than its bound slots (`CommandBuffer::writes_unbound`), each heap's block it declares
+ //! (`use_heap`) and each texture over a Shared buffer in an image of its own that it keeps. A
+-//! texture over a Shared buffer counts as the whole buffer it lies over
+-//! (`TextureObject::shared_range`), not only its own bytes in it; one placed in a heap's block,
+-//! as its image's bytes there. A texture in an image of its own needs no rule of its own: the
++//! texture over a Shared buffer counts as its own bytes in the buffer
++//! (`TextureObject::shared_range`: its bound image bytes in place, or its rows' span for a copied
++//! single-plane image; the whole buffer for a texture buffer or a two-plane texture whose second
++//! plane lives elsewhere in the buffer), and one placed in a heap's block as its image's bytes
++//! there. A texture in an image of its own needs no rule of its own: the
+ //! copy back that brings its image to its buffer is owed only by a command of the command
+ //! buffer that wrote it, which names the texture, and is recorded in that command's segment,
+ //! before the next command that reaches the buffer or at the segment's end (`crate::over`). A
+diff --git a/crates/metal2vulkan-runtime/src/tests/coherence.rs b/crates/metal2vulkan-runtime/src/tests/coherence.rs
+index 3706bcdaedaf87e831ea875c66d50c3ccf2803cd..ae4337093146c473c8d788d14f3dc4d67c298404 100644
+--- a/crates/metal2vulkan-runtime/src/tests/coherence.rs
++++ b/crates/metal2vulkan-runtime/src/tests/coherence.rs
+@@ -2051,4 +2051,88 @@ mod on_device {
+             );
+         });
+     }
++
++    /// Under the view: a two-plane `RGB84202P` texture over a Shared buffer whose second (chroma)
++    /// plane sits at a separate offset past the first plane (`Buffer::new_ycbcr_texture`). When
++    /// only the second plane changes between two submissions sampling the parent texture, each
++    /// submission flushes the whole buffer (covering both planes, not only the first plane's
++    /// bytes) and the sampled colour reflects the updated chroma plane.
++    #[test]
++    fn every_device_opened_under_the_view_flushes_both_planes_of_a_two_plane_texture_over_a_shared_buffer(
++    ) {
++        use crate::tests::chroma_pairs::on_device::{
++            library as swizzled, point, run as sample_run, state,
++        };
++        use crate::SamplerDescriptor;
++        use metal2vulkan::metal::format::{YCbCrMatrix, YCbCrRange};
++        let _recording = Recording::start();
++        let Some(library) = swizzled() else {
++            return;
++        };
++        each_device_under_the_view(Label::CoherenceTwoPlane, |name, _, device, _| {
++            if !device.core().translator.profile().second_planes() {
++                println!("coherence_two_plane: {name}: no second-plane array; skipped");
++                return;
++            }
++            let atom = atom(name, &device);
++            let counters = Seen {
++                name,
++                device: &device,
++            };
++            let _textures = (device.grant_indices(IndexClass::Texture, 1, 2))
++                .unwrap_or_else(|error| panic!("{name}: {error}"));
++            let _samplers = (device.grant_indices(IndexClass::Sampler, 1, 1))
++                .unwrap_or_else(|error| panic!("{name}: {error}"));
++            let nearest = (device.new_sampler_state(&SamplerDescriptor::new(), 1))
++                .unwrap_or_else(|error| panic!("{name}: {error}"));
++            let sample = state(&device, &library, "fpv_swz_sample");
++            let (width, height) = (64u32, 16u32);
++            let luma_pitch = 64u64;
++            let chroma_offset = 1024u64;
++            let chroma_pitch = 64u64;
++            let len = 2048u64;
++            let block = (device.take_block(MemoryClass::Shared, len)).expect("a Shared block");
++            let buffer = (device.new_buffer(block.id, 0, len, None)).expect("a buffer");
++            let mut d =
++                TextureDescriptor::new(TextureType::Type2D, PixelFormat::RGB84202P, width, height);
++            d.usage = TextureUsage::SHADER_READ;
++            let planes = [(0, luma_pitch), (chroma_offset, chroma_pitch)];
++            let conversion = (YCbCrRange::Full, YCbCrMatrix::Bt601);
++            let texture = (buffer.new_ycbcr_texture(&d, Some(1), planes, conversion))
++                .unwrap_or_else(|error| panic!("{name}: two-plane texture: {error}"));
++            let expected_flush = atoms(block.offset, len, atom);
++            let sample_point = [point(0.5 / width as f32, 0.5 / height as f32)];
++
++            // Round 1: initial luma + chroma.
++            let mut host = vec![0u8; len as usize];
++            host[..1024].fill(128);
++            for pair in host[1024..1536].chunks_exact_mut(2) {
++                pair[0] = 40;
++                pair[1] = 220;
++            }
++            write(&buffer, &host);
++            let first = sample_run(name, &device, (&sample, &texture, &nearest), &sample_point)[0];
++
++            // Round 2: mutate ONLY the second (chroma) plane and re-sample.
++            for pair in host[1024..1536].chunks_exact_mut(2) {
++                pair[0] = 220;
++                pair[1] = 40;
++            }
++            write(&buffer, &host);
++            let before = counters.metrics();
++            let second = sample_run(name, &device, (&sample, &texture, &nearest), &sample_point)[0];
++            let made = calls(&before, &counters.metrics());
++            assert!(
++                made[5] >= expected_flush,
++                "{name}: two-plane submission flushed {} reach bytes, expected at least whole \
++                 buffer {expected_flush}",
++                made[5]
++            );
++            assert!(
++                (first[0] - second[0]).abs() > 0.4 && (first[2] - second[2]).abs() > 0.4,
++                "{name}: updating only the second plane changed sampled chroma: {first:?} -> \
++                 {second:?}"
++            );
++        });
++    }
+ }
+diff --git a/crates/metal2vulkan-runtime/src/tests/labels.rs b/crates/metal2vulkan-runtime/src/tests/labels.rs
+index 0dbbbad9d4ed21100d159848355ed1a5c21b2fa7..eba688cbd63e71f93f1bf1d4bc1a8084603cd71a 100644
+--- a/crates/metal2vulkan-runtime/src/tests/labels.rs
++++ b/crates/metal2vulkan-runtime/src/tests/labels.rs
+@@ -187,6 +187,7 @@ labels! {
+     CoherencePoints = "coherence_points",
+     CoherenceReadBlock = "coherence_read_block",
+     CoherenceRenderOver = "coherence_render_over",
++    CoherenceTwoPlane = "coherence_two_plane",
+     CoherenceUnbound = "coherence_unbound",
+     CoherenceUnderTheView = "coherence_under_the_view",
+     CoherenceUpload = "coherence_upload",
+diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
+index 87b2154e0e0b600ea9f5f24a63a015f36a3fe3c9..9ad35e3a50e69ca05e316d1c0dab3c9433cc8645 100644
+--- a/crates/metal2vulkan-runtime/src/texture.rs
++++ b/crates/metal2vulkan-runtime/src/texture.rs
+@@ -9136,6 +9136,23 @@ pub(crate) trait TextureObject {
+     /// what the flushes and invalidates of Shared memory name (`crate::coherence`).
+     fn shared_range(&self, atom: u64) -> Option<crate::coherence::Range> {
+         if let Some(named) = &self.object().named {
++            let has_second_plane = self.object().planes.is_some()
++                || self.object().two_plane
++                || self
++                    .object()
++                    .view
++                    .as_ref()
++                    .is_some_and(|view| view.parent.planes.is_some());
++            if !has_second_plane {
++                if let Body::Image(image) = &self.object().body {
++                    let len = match named.form {
++                        Form::InPlace => image.bytes,
++                        Form::Copied(_) => u64::from(self.object().descriptor.height)
++                            .saturating_mul(named.place.bytes_per_row),
++                    };
++                    return named.buffer.shared_span(named.place.offset, len, atom);
++                }
++            }
+             return named.buffer.shared_range(atom);
+         }
+         if let Body::Image(image) = &self.object().body {
+diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
+index 9e9fd34c1139e516fe1267dd0de0df30a0806bb6..a0e4722345380cac28b76dc6f9cee23ae0fb4779 100644
+--- a/crates/metal2vulkan/src/cache/mod.rs
++++ b/crates/metal2vulkan/src/cache/mod.rs
+@@ -93,7 +93,7 @@ pub const ARTIFACT_FORMAT_VERSION: u32 = 633;
+ /// changes no behaviour, and then updates that hash alone with the commit saying why, or changes
+ /// behaviour and also bumps this version. The commit that bumps it says what changed; this comment
+ /// keeps no history.
+-pub const RUNTIME_VERSION: u32 = 2628;
++pub const RUNTIME_VERSION: u32 = 2629;
+ 
+ /// Writes a digest as lowercase hex.
+ pub(crate) fn write_hex(f: &mut fmt::Formatter<'_>, name: &str, hash: &Hash256) -> fmt::Result {

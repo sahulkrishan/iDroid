@@ -66,6 +66,28 @@
     <string name="mac_desktop_mode_external">外接顯示器 / DeX</string>
     <string name="mac_desktop_mode_external_desc">直連 USB-C HDMI/DP、DeX 或開發者桌面模式，無需 scrcpy</string>
 
+    <string name="mac_desktop_video_codec">視訊編解碼器</string>
+    <string name="mac_desktop_video_codec_h265">H.265 (HEVC)</string>
+    <string name="mac_desktop_video_codec_h265_desc">壓縮效率較高，文字更清晰、色彩漸層更平滑（裝置支援時建議選用）</string>
+    <string name="mac_desktop_video_codec_h264">H.264 (AVC)</string>
+    <string name="mac_desktop_video_codec_h264_desc">與舊款裝置的編碼器相容性最佳</string>
+    <string name="mac_desktop_video_codec_av1">AV1</string>
+    <string name="mac_desktop_video_codec_av1_desc">配備 AV1 硬體編碼器的裝置可獲得最高壓縮效率</string>
+
+    <string name="mac_desktop_video_bitrate">視訊位元率</string>
+    <string name="mac_desktop_video_bitrate_24">24 Mbps</string>
+    <string name="mac_desktop_video_bitrate_24_desc">所需頻寬較低，適合無線 ADB 連線</string>
+    <string name="mac_desktop_video_bitrate_40">40 Mbps</string>
+    <string name="mac_desktop_video_bitrate_40_desc">兼顧畫面細節與色彩清晰度（建議）</string>
+    <string name="mac_desktop_video_bitrate_60">60 Mbps</string>
+    <string name="mac_desktop_video_bitrate_60_desc">適合透過 USB 輸出高畫質 QHD 或 WQXGA 畫面</string>
+    <string name="mac_desktop_video_bitrate_80">80 Mbps</string>
+    <string name="mac_desktop_video_bitrate_80_desc">透過 USB 連線時可獲得最佳畫質</string>
+
+    <string name="mac_desktop_full_range_color">全範圍 BT.709 色彩</string>
+    <string name="mac_desktop_full_range_color_on">要求以完整的 0–255 範圍輸出 BT.709 色彩，減少畫面泛白的情形（color-range=1, color-standard=1）</string>
+    <string name="mac_desktop_full_range_color_off">使用編碼器預設的色彩範圍與色彩矩陣</string>
+
     <string name="mac_desktop_swap_alt_cmd">交換 Alt ↔ Cmd</string>
     <string name="mac_desktop_swap_alt_cmd_on">Alt 作為 Command (⌘)，Meta/Win 作為 Option (⌥) — 適合 Windows/Linux 鍵盤</string>
     <string name="mac_desktop_swap_alt_cmd_off">標準對映：Alt → Option (⌥)，Meta/Win/Cmd → Command (⌘)</string>

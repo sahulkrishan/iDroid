@@ -1,0 +1,451 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: nitestarzz <22902272+nitestarzz@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 07:45:57 +0800
+Subject: [PATCH] link: pull vertices in the shader when a binding's stride
+ exceeds the device limit
+
+TikTok's `main0` quad pipelines use a vertex buffer stride of 4096, past
+Turnip's maxVertexInputBindingStride of 2048, and the pipeline was refused
+as VertexInputLayout. Where fixed-function input cannot take an attribute
+(an offset or stride past its limit, a misaligned offset or stride, or the
+portability subset's stride rules), resolve() now reads it through the
+buffer's device address like the other pulled attributes. The tests and
+docs/REFUSALS.md follow.
+The refusal documentation and reach table name what is still refused, docs/REFUSALS.md is regenerated, and the varying test requires a pulled attribute to compile and link.
+
+Upstream-Status: Pending
+Signed-off-by: nitestarzz <22902272+nitestarzz@users.noreply.github.com>
+---
+ crates/metal2vulkan/src/error/mod.rs          | 12 +--
+ .../src/pipeline/compile/tests.rs             |  8 +-
+ .../src/pipeline/link/tests/render.rs         | 73 +++++++++++++++----
+ .../metal2vulkan/src/pipeline/link/vertex.rs  | 29 +++++---
+ .../src/tests/engine_identity_render.rs       | 17 +++--
+ .../src/tests/engine_uniform_varyings.rs      | 29 +++++---
+ .../src/tests/engine_vertex_variants.rs       | 12 +--
+ docs/REFUSALS.md                              |  4 +-
+ scripts/refusal-surface/reach.tsv             |  2 +-
+ 9 files changed, 123 insertions(+), 63 deletions(-)
+
+diff --git a/crates/metal2vulkan/src/error/mod.rs b/crates/metal2vulkan/src/error/mod.rs
+index 72ace62129cd96ccfb23a9f175f8fa4a6d647a01..0c1bb36e8142998e8652daf3c9c537277537f20a 100644
+--- a/crates/metal2vulkan/src/error/mod.rs
++++ b/crates/metal2vulkan/src/error/mod.rs
+@@ -859,13 +859,13 @@ pub enum Feature {
+     /// `supportsNonZeroFirstInstance`, as a Metal draw may carry a base instance. The refusal
+     /// names the feature, else the limit, the profile lacks.
+     VertexStepRate,
+-    /// A vertex attribute whose layout fixed-function input cannot fetch, on a profile that fetches
+-    /// every attribute in fixed function (the identity domains, where the pulled fetch is not
+-    /// taken): an offset or static stride that is not a multiple of the format's component size
+-    /// (Metal takes any byte multiple), an offset or stride past `maxVertexInputAttributeOffset` or
+-    /// `maxVertexInputBindingStride`, more attributes or layouts than `maxVertexInputAttributes` or
++    /// More fixed-function vertex attributes or bindings than `maxVertexInputAttributes` or
+     /// `maxVertexInputBindings`, or an attribute that ends past its layout's static stride where
+-    /// the strides are dynamic state.
++    /// the strides are dynamic state, on a profile that fetches every attribute in fixed function
++    /// (the identity domains, where the pulled fetch is not taken for a layout that fits). An
++    /// offset or stride past `maxVertexInputAttributeOffset` or `maxVertexInputBindingStride`, or
++    /// one that is not a multiple of the format's component size (Metal takes any byte
++    /// multiple), is no refusal: the attribute is pulled from the buffer's device address.
+     VertexInputLayout,
+ 
+     // ---- the refused families, not implemented yet ----
+diff --git a/crates/metal2vulkan/src/pipeline/compile/tests.rs b/crates/metal2vulkan/src/pipeline/compile/tests.rs
+index eeccf4946140571d4fa4a774eb11028376580e66..89e20f49d2cc66e8640869f1a31fe72377368dce 100644
+--- a/crates/metal2vulkan/src/pipeline/compile/tests.rs
++++ b/crates/metal2vulkan/src/pipeline/compile/tests.rs
+@@ -2450,7 +2450,7 @@ fn linked_functions_decode_once_per_module_and_defer_their_errors() {
+ /// a device without the subset neither lists nor needs them. Where the subset withholds one, the
+ /// requirements never name it (the blend under an empty mask is dropped, a per-bind stride left
+ /// to the binder), so they stay within the profile, and a static stride's attribute past its
+-/// stride is refused (`VertexInputLayout`). The pipelines compile under the identity domains, the
++/// stride is pulled. The pipelines compile under the identity domains, the
+ /// runtime's, the only ones where an attribute is fetched in fixed function.
+ #[test]
+ fn a_render_pipeline_requires_the_portability_features_it_uses() {
+@@ -2525,10 +2525,8 @@ fn a_render_pipeline_requires_the_portability_features_it_uses() {
+     assert!(features.contains(&beyond) && fixed(&vi));
+     let (features, vi) = compile(&lavapipe, &d).expect("lavapipe");
+     assert!(!features.contains(&beyond) && fixed(&vi));
+-    assert!(matches!(
+-        compile(&without(beyond), &d),
+-        Err(Error::Unsupported(u)) if u.feature == Feature::VertexInputLayout
+-    ));
++    let (features, vi) = compile(&without(beyond), &d).expect("withheld");
++    assert!(!features.contains(&beyond) && !fixed(&vi));
+ 
+     // A per-bind stride is the bind's: the pipeline relies on the feature where the device has
+     // it, and where the subset withholds it the binder pulls a stride below the attribute's end,
+diff --git a/crates/metal2vulkan/src/pipeline/link/tests/render.rs b/crates/metal2vulkan/src/pipeline/link/tests/render.rs
+index 9d28dce7bc4ce1bcf6356011c24d1b29fb9acbd4..4fe42f92d2e3a441d448ef32250a906e8865d01f 100644
+--- a/crates/metal2vulkan/src/pipeline/link/tests/render.rs
++++ b/crates/metal2vulkan/src/pipeline/link/tests/render.rs
+@@ -816,10 +816,10 @@ fn the_format_class_must_match_the_declared_type() {
+ 
+ /// Metal allows any byte offset and stride on Apple5 and later; Vulkan's fixed-function
+ /// attribute address must be a multiple of the component size (the whole size of a packed
+-/// format). An attribute whose offset or static stride is not is refused (`VertexInputLayout`). A
++/// format). An attribute whose offset or static stride is not is pulled from the buffer's address instead. A
+ /// per-bind stride is the binder's runtime fact and does not decide the projection.
+ #[test]
+-fn unaligned_attributes_are_refused() {
++fn unaligned_attributes_are_pulled() {
+     let p = profile("moltenvk-m3");
+     let cases = [
+         // (format, offset, stride, aligned)
+@@ -873,19 +873,62 @@ fn unaligned_attributes_are_refused() {
+                 Ok(VertexFetch::FixedFunction),
+                 "{what}"
+             ),
+-            (false, true) => assert!(layout_refused(&got), "{what}"),
++            (false, true) => assert!(
++                matches!(
++                    got.as_ref().map(|proj| &proj.attributes[&0]),
++                    Ok(VertexFetch::Pulled { .. })
++                ),
++                "{what}"
++            ),
+         }
+     }
+ }
+ 
++/// An attribute whose offset passes `maxVertexInputAttributeOffset`, or whose layout's stride
++/// passes `maxVertexInputBindingStride`, is pulled (the TikTok `main0` pipelines: stride 4096 on a
++/// device whose limit is 2048); within the limits it stays fixed function.
++#[test]
++fn attributes_past_the_offset_or_stride_limits_are_pulled() {
++    let p = profile("lavapipe");
++    let l = &p.fields().limits;
++    let (max_off, max_stride) = (
++        l.max_vertex_input_attribute_offset,
++        l.max_vertex_input_binding_stride,
++    );
++    let fetch = |offset: u32, stride: u32| {
++        let mut d = VertexDescriptor::new();
++        d.layouts
++            .insert(30, VertexBufferLayoutDescriptor::new(Some(stride)));
++        d.attributes.insert(
++            0,
++            VertexAttributeDescriptor::new(VertexFormat::Float2, offset, 30),
++        );
++        vertex::vertex_fetch_projection(Some(&d), &floats(&[0]), &p).map(|proj| proj.attributes[&0])
++    };
++    assert_eq!(fetch(0, max_stride), Ok(VertexFetch::FixedFunction));
++    assert!(matches!(
++        fetch(0, max_stride + 4),
++        Ok(VertexFetch::Pulled {
++            buffer_index: 30,
++            offset: 0,
++            ..
++        })
++    ));
++    let top = max_off & !3;
++    assert_eq!(fetch(top, max_stride), Ok(VertexFetch::FixedFunction));
++    assert!(matches!(
++        fetch(top + 4, max_stride),
++        Ok(VertexFetch::Pulled { .. })
++    ));
++}
++
+ /// On a portability-subset device a static stride must be a multiple of
+ /// `minVertexInputBindingStrideAlignment` and at least as large
+-/// (`VUID-VkVertexInputBindingDescription-stride-04456`): a layout that is not is refused
+-/// (`VertexInputLayout`).
+-/// MoltenVK's committed capture reports 1, so there only a zero stride is refused; a device
++/// (`VUID-VkVertexInputBindingDescription-stride-04456`): a layout that is not is pulled.
++/// MoltenVK's committed capture reports 1, so there only a zero stride is pulled; a device
+ /// without the rule keeps a zero stride fixed function.
+ #[test]
+-fn portability_stride_alignment_refuses_static_strides() {
++fn portability_stride_alignment_pulls_static_strides() {
+     let fetch = |p: &DeviceProfile, stride: u32| {
+         let mut d = VertexDescriptor::new();
+         d.layouts
+@@ -898,6 +941,7 @@ fn portability_stride_alignment_refuses_static_strides() {
+             .map(|proj| proj.attributes[&0])
+     };
+     let fixed = Ok(VertexFetch::FixedFunction);
++    let pulled = |r: &Result<VertexFetch, Error>| matches!(r, Ok(VertexFetch::Pulled { .. }));
+     let mvk = profile("moltenvk-m3");
+     assert_eq!(
+         mvk.fields()
+@@ -907,12 +951,12 @@ fn portability_stride_alignment_refuses_static_strides() {
+     );
+     assert_eq!(fetch(&mvk, 4), fixed);
+     assert_eq!(fetch(&mvk, 5), fixed);
+-    assert!(layout_refused(&fetch(&mvk, 0)));
++    assert!(pulled(&fetch(&mvk, 0)));
+     let mut four = mvk.clone();
+     four.edit(|x| x.limits.min_vertex_input_binding_stride_alignment = Some(4));
+     assert_eq!(fetch(&four, 8), fixed);
+-    assert!(layout_refused(&fetch(&four, 6)));
+-    assert!(layout_refused(&fetch(&four, 2)));
++    assert!(pulled(&fetch(&four, 6)));
++    assert!(pulled(&fetch(&four, 2)));
+     let lavapipe = profile("lavapipe");
+     assert_eq!(fetch(&lavapipe, 0), fixed);
+     assert_eq!(fetch(&lavapipe, 6), fixed);
+@@ -921,10 +965,10 @@ fn portability_stride_alignment_refuses_static_strides() {
+ /// On a portability-subset device without `vertexAttributeAccessBeyondStride` an attribute must
+ /// end within its binding's stride
+ /// (`VUID-VkVertexInputAttributeDescription-vertexAttributeAccessBeyondStride-04457`): one whose
+-/// static stride it passes is refused (`VertexInputLayout`). MoltenVK's capture has the feature,
++/// static stride it passes is pulled. MoltenVK's capture has the feature,
+ /// which keeps it fixed function, as does a device without the subset.
+ #[test]
+-fn the_portability_subset_refuses_attributes_past_their_stride() {
++fn the_portability_subset_pulls_attributes_past_their_stride() {
+     let fetch = |p: &DeviceProfile, stride: u32| {
+         let mut d = VertexDescriptor::new();
+         d.layouts
+@@ -945,7 +989,10 @@ fn the_portability_subset_refuses_attributes_past_their_stride() {
+     withheld.edit(|x| {
+         x.enabled.features.remove(&beyond);
+     });
+-    assert!(layout_refused(&fetch(&withheld, 16)));
++    assert!(matches!(
++        fetch(&withheld, 16),
++        Ok(VertexFetch::Pulled { .. })
++    ));
+     assert_eq!(fetch(&withheld, 24), fixed);
+     assert_eq!(fetch(&profile("lavapipe"), 16), fixed);
+ }
+diff --git a/crates/metal2vulkan/src/pipeline/link/vertex.rs b/crates/metal2vulkan/src/pipeline/link/vertex.rs
+index 4637a308bec4ddefa8b912b35e159696b3cbd9ac..21be4b12413b4b2da7578010c880846ae52c3272 100644
+--- a/crates/metal2vulkan/src/pipeline/link/vertex.rs
++++ b/crates/metal2vulkan/src/pipeline/link/vertex.rs
+@@ -26,16 +26,19 @@
+ //!    is what makes those the same bytes for every draw. Items 3, 4 and 6 read the stride the binding
+ //!    carries and not the layout's, so such a binding meets their limits as a stride of 0 does --
+ //!    including the portability subset's, which a stride of 0 fails, so the constant step is
+-//!    refused there;
++//!    pulled there;
+ //! 3. **alignment**: Metal lets a stride and an attribute offset be any byte multiple on Apple5 and
+ //!    later, while Vulkan's fixed-function attribute address must be a multiple of the format's
+ //!    component size (of the whole format for a packed one). A fixed-function attribute whose
+-//!    offset or static binding stride is not such a multiple is refused, and so is one whose static
+-//!    stride breaks the portability subset's rule (a multiple of
++//!    offset or static binding stride is not such a multiple is **pulled** (item 4), and so is one
++//!    whose static stride breaks the portability subset's rule (a multiple of
+ //!    `minVertexInputBindingStrideAlignment` and at least as large), or that ends past its static
+ //!    stride where the subset withholds `vertexAttributeAccessBeyondStride`;
+ //! 4. a fixed-function attribute whose offset or binding stride exceeds
+-//!    `maxVertexInputAttributeOffset` / `maxVertexInputBindingStride` is refused, naming the limit;
++//!    `maxVertexInputAttributeOffset` / `maxVertexInputBindingStride` is **pulled** (read through
++//!    the buffer's device address, as item 7 does), as is an item 3 case. The pulled form needs
++//!    only device addresses and 64-bit integers, which every device has (`identity_domains`), so
++//!    these no longer refuse;
+ //! 5. fixed-function attributes past `maxVertexInputAttributes`, or their layouts past
+ //!    `maxVertexInputBindings`, are refused, naming the limit. Locations are dense in attribute
+ //!    order, so an attribute's index itself is never a limit;
+@@ -53,8 +56,8 @@
+ //!    input would fetch at the stream position, where the function reads the vertex its index
+ //!    names, and a command binds its vertex buffers by address alone.
+ //!
+-//! Items 2 to 6 pull nothing: item 2's cases are `metal::vertex::attribute_fetch`'s refusals, and
+-//! items 3 to 6 refuse as `Feature::VertexInputLayout`. What item 7 pulls is read through
++//! Items 2, 5 and 6 pull nothing: item 2's cases are `metal::vertex::attribute_fetch`'s refusals,
++//! and items 5 and 6 refuse as `Feature::VertexInputLayout`. What items 3, 4 and 7 pull is read through
+ //! the source buffer's device address, as every slot is read, at the layout's pushed stride
+ //! (`PushField::VertexBufferStride`).
+ //!
+@@ -234,12 +237,14 @@ fn resolve<'a>(
+                 )
+             })
+         });
+-        if let Some(limit) = limit {
+-            return Err(Unsupported::needs(Feature::VertexInputLayout, limit).into());
+-        }
+-        if unaligned {
+-            return Err(Unsupported::not_implemented(Feature::VertexInputLayout).into());
+-        }
++        // What fixed function cannot take (a limit or the alignment) is pulled from the buffer's
++        // device address instead (item 3): the device always has addresses and 64-bit integers
++        // (`identity_domains`), so the pulled form needs nothing more.
++        let fetch = if limit.is_some() || unaligned {
++            AttributeFetch::Pulled
++        } else {
++            fetch
++        };
+         out.insert(
+             a,
+             Resolved {
+diff --git a/crates/metal2vulkan/src/tests/engine_identity_render.rs b/crates/metal2vulkan/src/tests/engine_identity_render.rs
+index 37da6b4a6d12ff0ea188c1ed45d9fd76659a8735..25d3f7b7f10a6985c99db0ea532d2e331238f2da 100644
+--- a/crates/metal2vulkan/src/tests/engine_identity_render.rs
++++ b/crates/metal2vulkan/src/tests/engine_identity_render.rs
+@@ -439,8 +439,8 @@ fn from_queries_divides_an_instance_step_where_the_divisor_feature_is_enabled()
+ /// `vertexAttributeInstanceRateDivisor` and without `supportsNonZeroFirstInstance`, `ima_vertex`'s
+ /// mark layout at the constant step links to that binding, both modules L3-valid. On the
+ /// portability subset of `moltenvk-m3`, whose `minVertexInputBindingStrideAlignment` of 1 makes a
+-/// stride of 0 illegal (`VUID-VkVertexInputBindingDescription-stride-04456`), it is refused as
+-/// `Unsupported{VertexInputLayout}`. Before the vertex-rate form both were
++/// stride of 0 illegal (`VUID-VkVertexInputBindingDescription-stride-04456`), it pulls the
++/// constant step's attribute instead of refusing it. Before the vertex-rate form both were
+ /// `Unsupported{VertexStepRate}`, needing the divisor.
+ #[test]
+ fn from_queries_fetches_a_constant_step_at_vertex_rate_with_stride_zero() {
+@@ -481,12 +481,13 @@ fn from_queries_fetches_a_constant_step_at_vertex_rate_with_stride_zero() {
+             .unwrap_or_else(|e| panic!("lavapipe: {:?}: {e}", stage.stage));
+     }
+     let portable = fixed_function_device("moltenvk-m3");
+-    match portable.compile_render_pipeline(&d, &Budget::standard()) {
+-        Err(Error::Unsupported(u)) => {
+-            assert_eq!(u.feature, Feature::VertexInputLayout, "moltenvk-m3: {u:?}")
+-        }
+-        other => panic!("moltenvk-m3: {:?}", other.map(|_| "compiled")),
+-    }
++    let p = (portable.compile_render_pipeline(&d, &Budget::standard()))
++        .unwrap_or_else(|e| panic!("moltenvk-m3: {e:?}"));
++    assert!(
++        (p.vertex_input.pulled.iter())
++            .any(|a| a.buffer_index == 1 && a.step_function == VertexStepFunction::Constant),
++        "moltenvk-m3: the constant step is pulled"
++    );
+ }
+ 
+ /// Under the identity domains with no buffer robustness, the de-indexed form's key, whose fragment
+diff --git a/crates/metal2vulkan/src/tests/engine_uniform_varyings.rs b/crates/metal2vulkan/src/tests/engine_uniform_varyings.rs
+index 8fb2057482ba82d6eefb53cbb9de734c49936ccd..429811ff29a3f9f39a80f372040b94061e05913f 100644
+--- a/crates/metal2vulkan/src/tests/engine_uniform_varyings.rs
++++ b/crates/metal2vulkan/src/tests/engine_uniform_varyings.rs
+@@ -27,7 +27,7 @@ use std::path::Path;
+ use crate::budget::Budget;
+ use crate::cache::VariantKey;
+ use crate::device::{Device, DeviceDescription};
+-use crate::error::{DescriptorError, Error, Feature, RuntimeInput};
++use crate::error::{DescriptorError, Error, RuntimeInput};
+ use crate::library::Library;
+ use crate::metal::{PixelFormat, VertexFormat, VertexStepFunction};
+ use crate::pipeline::descriptor::{
+@@ -253,16 +253,16 @@ fn fixed_function(inputs: &LoweringInputs) -> bool {
+ /// them flat, where its key and the compiled pipeline's agree. A fixed-function attribute
+ /// stepped per instance or at a constant step is in the vertex function's key exactly where it
+ /// makes a varying alike; a pulled one is not, because its element index is already a constant in
+-/// the shader. `moltenvk-m3` refuses the constant step's vertex input
+-/// (`Feature::VertexInputLayout`, not implemented), the answer a guest meets there; every other
+-/// cell makes its key and pipeline.
++/// the shader. `moltenvk-m3` pulls the constant step's attribute (a stride of 0 breaks the
++/// portability subset's stride rule), where every other cell fetches it in fixed function; every
++/// cell makes its key and pipeline, and is compiled and linked.
+ #[test]
+ fn a_fragment_reads_flat_what_its_vertex_function_writes_alike_at_every_vertex() {
+     let Some(bc) = module() else {
+         return;
+     };
+     let budget = Budget::standard();
+-    let mut refused = Vec::new();
++    let mut pulled = Vec::new();
+     for stem in [
+         "nvidia-rtx5080-laptop",
+         "amd-780m-radv",
+@@ -283,13 +283,22 @@ fn a_fragment_reads_flat_what_its_vertex_function_writes_alike_at_every_vertex()
+                 match dev.render_variant_key(&d, &VariantKey::new(), &budget, &StageEntries::new())
+                 {
+                     Ok(k) => k,
+-                    Err(Error::Unsupported(u)) if u.feature == Feature::VertexInputLayout => {
+-                        refused.push(what);
+-                        continue;
+-                    }
+                     Err(e) => panic!("{what}: {e}"),
+                 };
+             let vertex_inputs = k.vertex_inputs.clone().expect("vertex inputs");
++            if !fixed_function(&vertex_inputs) {
++                pulled.push(what.clone());
++                assert!(
++                    matches!(
++                        vertex_inputs
++                            .vertex_fetch
++                            .as_ref()
++                            .and_then(|p| p.attributes.get(&0)),
++                        Some(VertexFetch::Pulled { .. })
++                    ),
++                    "{what}"
++                );
++            }
+             // A constant step makes an attribute alike at every vertex as a per-instance step
+             // does, so both are listed where the device fetches them in fixed function.
+             let instanced = stepped && fixed_function(&vertex_inputs);
+@@ -382,7 +391,7 @@ fn a_fragment_reads_flat_what_its_vertex_function_writes_alike_at_every_vertex()
+         }
+     }
+     assert_eq!(
+-        refused,
++        pulled,
+         ["moltenvk-m3 Constant at 1", "moltenvk-m3 Constant at 4"]
+     );
+ }
+diff --git a/crates/metal2vulkan/src/tests/engine_vertex_variants.rs b/crates/metal2vulkan/src/tests/engine_vertex_variants.rs
+index 12506b843c7bd494dea9e1f6c5078afb31eff6fd..9eacd6d0f31b67cdccb997427a042c7be97a85bb 100644
+--- a/crates/metal2vulkan/src/tests/engine_vertex_variants.rs
++++ b/crates/metal2vulkan/src/tests/engine_vertex_variants.rs
+@@ -27,8 +27,8 @@
+ //!   vertex-rate binding of stride 0 (`metal::vertex::attribute_fetch`,
+ //!   `link::vertex::binding_stride`), which is `VertexAttribute` and `VertexBinding` state and
+ //!   names no instruction, so a constant-step sweep of the integer formats costs exactly what the
+-//!   per-vertex sweep costs. The portability subset's stride rule refuses that binding
+-//!   (`Feature::VertexInputLayout`) on `moltenvk-m3`.
++//!   per-vertex sweep costs. The portability subset's stride rule pulls that binding's
++//!   attributes on `moltenvk-m3`.
+ //!
+ //! Counts, not times: a count is the same on a loaded host as on a quiet one. No GPU is used, and
+ //! `llvm-as` assembles the fixture, so a missing tool skips visibly.
+@@ -399,8 +399,8 @@ fn a_pipeline_notes_what_the_device_converts_from_one_translation() {
+ 
+ /// `integer-vertex-attributes`' own sweep on its venue: sixteen unnormalized 8- and 16-bit integer
+ /// formats, two entry points and two step functions. All sixteen formats of a per-vertex creation
+-/// share one module an entry, and the constant step's binding, of stride 0, is refused by the
+-/// portability subset's stride rule. On a native driver the whole sweep is two modules
++/// share one module an entry, and the constant step's binding, of stride 0, is pulled (the
++/// portability subset's stride rule). On a native driver the whole sweep is two modules
+ /// (`the_integer_attribute_sweep_compiles_two_modules_where_the_constant_step_is_fixed_function`).
+ #[test]
+ fn the_integer_attribute_sweep_compiles_one_module_an_entry_on_a_portability_device() {
+@@ -435,9 +435,9 @@ fn the_integer_attribute_sweep_compiles_one_module_an_entry_on_a_portability_dev
+                     Ok(proj) if step == VertexStepFunction::PerVertex => {
+                         fixed.insert(words(&bc, &p, entry, &proj));
+                     }
+-                    Err(Error::Unsupported(u))
++                    Ok(proj)
+                         if step == VertexStepFunction::Constant
+-                            && u.feature == Feature::VertexInputLayout =>
++                            && matches!(proj.attributes[&0], VertexFetch::Pulled { .. }) =>
+                     {
+                         refused += 1
+                     }
+diff --git a/docs/REFUSALS.md b/docs/REFUSALS.md
+index 5976feadb7a1445706d5b162cd3fb27091a9af8b..d674429c67e7b27ab9036629aea15cb68455df3a 100644
+--- a/docs/REFUSALS.md
++++ b/docs/REFUSALS.md
+@@ -118,7 +118,7 @@ Columns:
+ | `InterfaceComponents` | Too many interface components or locations | devices short of a device limit the site names; devices without VkLimit::MaxColorAttachments; devices without VkLimit::MaxVertexInputAttributes | `device` | 4: `crates/metal2vulkan/src/pipeline/link/graphics.rs (graphics_state)`, `crates/metal2vulkan/src/pipeline/link/graphics.rs (second_planes)` (+2) | `rare`: too many varyings or attachments for a device |
+ | `UnmatchedVarying` | A fragment input without a vertex or mesh output of its key and type | every device (no Vulkan mechanism); every device (not implemented) | `ours` | 2: `crates/metal2vulkan/src/pipeline/link/varyings.rs (unmatched, 2 sites)` | `rare`: a varying read wider than written behind a vertex function compiled alone, or at another component count behind a mesh function, under agx.allow_mismatched_component_counts as 1 (seen in modules Apple's Metal shader converter wrote); otherwise a Metal link error, measured on the M3 Max (conformance case unmatched-varyings), whose Error::basis is MetalMeasured |
+ | `VertexStepRate` | A vertex buffer layout stepped per instance at a rate above 1, on a profile that fetches every attribute in fixed function (the identity domains,... | devices without a capability the site computes (`needs`) | `device` | 1: `crates/metal2vulkan/src/metal/vertex.rs (divided)` | `app`: instanced vertex layouts stepped at a rate above 1 |
+-| `VertexInputLayout` | A vertex attribute whose layout fixed-function input cannot fetch, on a profile that fetches every attribute in fixed function (the identity... | devices without a capability the site computes (`limit`); every device (not implemented) | `ours` | 4: `crates/metal2vulkan/src/pipeline/link/vertex.rs (resolve, 4 sites)` | `rare`: vertex offsets or strides off their format's alignment, or past a device's limits |
++| `VertexInputLayout` | More fixed-function vertex attributes or bindings than `maxVertexInputAttributes` or `maxVertexInputBindings`, or an attribute that ends past its... | devices without a capability the site computes (`limit`); every device (not implemented) | `ours` | 2: `crates/metal2vulkan/src/pipeline/link/vertex.rs (resolve, 2 sites)` | `rare`: more vertex attributes or bindings than a device's limits, or an attribute ending past a dynamic stride |
+ | `Tessellation` | Tessellation | devices without VkFeature::TessellationShader; devices without VkLimit::MaxTessellationGenerationLevel; every device (not implemented) | `ours` | 5: `crates/metal2vulkan-air/src/canon/mod.rs (post_check, 2 sites)`, `crates/metal2vulkan/src/error/mod.rs (tessellation)` (+2) | `rare`: tessellation |
+ | `MeshShading` |  | devices short of a device limit the site names; devices without VkLimit::MaxTaskPayloadSize; devices without a capability the site computes (`missing`); every device (not implemented) | `ours` | 4: `crates/metal2vulkan/src/lower/mesh/mod.rs (check_payload)`, `crates/metal2vulkan/src/lower/mesh/mod.rs (plan_entry, 2 sites)` (+1) | `rare`: mesh pipelines |
+ | `TileShading` |  | every device (not implemented) | `ours` | 4: `crates/metal2vulkan/src/lower/access/tile.rs (not_implemented)`, `crates/metal2vulkan/src/lower/sync/barrier.rs (tile_shading)` (+2) | `rare`: tile shaders (Apple GPU families) |
+@@ -452,7 +452,7 @@ Each refusal's sites, with the function that builds it.
+ - `feature::InterfaceComponents`: `crates/metal2vulkan/src/pipeline/link/graphics.rs (graphics_state)`; `crates/metal2vulkan/src/pipeline/link/graphics.rs (second_planes)`; `crates/metal2vulkan/src/pipeline/link/varyings.rs (assign)`; `crates/metal2vulkan/src/pipeline/link/varyings.rs (limit_error)`
+ - `feature::UnmatchedVarying`: `crates/metal2vulkan/src/pipeline/link/varyings.rs (unmatched, 2 sites)`
+ - `feature::VertexStepRate`: `crates/metal2vulkan/src/metal/vertex.rs (divided)`
+-- `feature::VertexInputLayout`: `crates/metal2vulkan/src/pipeline/link/vertex.rs (resolve, 4 sites)`
++- `feature::VertexInputLayout`: `crates/metal2vulkan/src/pipeline/link/vertex.rs (resolve, 2 sites)`
+ - `feature::Tessellation`: `crates/metal2vulkan-air/src/canon/mod.rs (post_check, 2 sites)`; `crates/metal2vulkan/src/error/mod.rs (tessellation)`; `crates/metal2vulkan/src/lower/tessellation/mod.rs (plan_entry)`; `crates/metal2vulkan/src/pipeline/link/tessellation/mod.rs (control_plan)`
+ - `feature::MeshShading`: `crates/metal2vulkan/src/lower/mesh/mod.rs (check_payload)`; `crates/metal2vulkan/src/lower/mesh/mod.rs (plan_entry, 2 sites)`; `crates/metal2vulkan/src/memory/plan.rs (reprs)`
+ - `feature::TileShading`: `crates/metal2vulkan/src/lower/access/tile.rs (not_implemented)`; `crates/metal2vulkan/src/lower/sync/barrier.rs (tile_shading)`; `crates/metal2vulkan/src/memory/plan.rs (reprs)`; `crates/metal2vulkan/src/pipeline/compile/api.rs (tile_pipeline)`
+diff --git a/scripts/refusal-surface/reach.tsv b/scripts/refusal-surface/reach.tsv
+index e07aa9abe9889311c8872f4c2a75000e3f3506e8..68036588317c912f51abbad38a706cc09e00a304 100644
+--- a/scripts/refusal-surface/reach.tsv
++++ b/scripts/refusal-surface/reach.tsv
+@@ -68,7 +68,7 @@ feature	PixelCoverageAtSampleRate	rare	coverage read at sample rate
+ feature	InterfaceComponents	rare	too many varyings or attachments for a device
+ feature	UnmatchedVarying	rare	a varying read wider than written behind a vertex function compiled alone, or at another component count behind a mesh function, under agx.allow_mismatched_component_counts as 1 (seen in modules Apple's Metal shader converter wrote); otherwise a Metal link error, measured on the M3 Max (conformance case unmatched-varyings), whose Error::basis is MetalMeasured
+ feature	VertexStepRate	app	instanced vertex layouts stepped at a rate above 1
+-feature	VertexInputLayout	rare	vertex offsets or strides off their format's alignment, or past a device's limits
++feature	VertexInputLayout	rare	more vertex attributes or bindings than a device's limits, or an attribute ending past a dynamic stride
+ feature	Tessellation	rare	tessellation
+ feature	MeshShading	rare	mesh pipelines
+ feature	TileShading	rare	tile shaders (Apple GPU families)

@@ -53,6 +53,7 @@ final class TorchLink {
     private byte[] lastStatus;
     private boolean fresh;
     private LocalSocket socket;
+    private int pokeGen;
     private volatile boolean initialized;
 
     private TorchLink(Context c) {
@@ -67,6 +68,19 @@ final class TorchLink {
         if (instance != null) return;
         instance = new TorchLink(c.getApplicationContext());
         new Thread(instance::begin, "torch-link").start();
+    }
+
+    /** Wakes any reconnect backoff immediately when a new ikernel process starts. */
+    static void poke() {
+        TorchLink t;
+        synchronized (TorchLink.class) {
+            t = instance;
+        }
+        if (t == null) return;
+        synchronized (t.lock) {
+            t.pokeGen++;
+            t.lock.notifyAll();
+        }
     }
 
     /** Turns the LED off if iDroid turned it on (e.g. on Kernel.shutdown()). */
@@ -308,10 +322,12 @@ final class TorchLink {
     }
 
     private void run() {
+        int attempt = 0;
         while (true) {
             byte[] status = null;
             LocalSocket s = null;
             boolean interrupted = false;
+            int seenPoke = 0;
             synchronized (lock) {
                 while (!fresh) {
                     try {
@@ -322,6 +338,7 @@ final class TorchLink {
                     }
                 }
                 if (!interrupted) {
+                    seenPoke = pokeGen;
                     status = lastStatus;
                     fresh = false;
                     s = socket;
@@ -336,11 +353,25 @@ final class TorchLink {
                 OutputStream out = s.getOutputStream();
                 out.write(status);
                 out.flush();
+                attempt = 0;
             } catch (IOException e) {
                 lost(s);
-                try {
-                    Thread.sleep(1000);
-                } catch (InterruptedException x) {
+                long delayMs = BootWait.retryDelayMs(attempt++, 1000);
+                long deadline = System.nanoTime() + delayMs * 1_000_000L;
+                synchronized (lock) {
+                    while (pokeGen == seenPoke) {
+                        long leftNs = deadline - System.nanoTime();
+                        if (leftNs <= 0) break;
+                        try {
+                            lock.wait(leftNs / 1_000_000L, (int) (leftNs % 1_000_000L));
+                        } catch (InterruptedException x) {
+                            interrupted = true;
+                            break;
+                        }
+                    }
+                    if (pokeGen != seenPoke) attempt = 0;
+                }
+                if (interrupted) {
                     turnOffIfOwned();
                     return;
                 }

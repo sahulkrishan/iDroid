@@ -2,6 +2,7 @@
 <resources>
     <string name="gpu_required">iOS needs a GPU that can draw for it, and this device\'s cannot. What is installed is kept.</string>
     <string name="gpu_unsupported">The GPU cannot draw for iOS: this device is not supported.</string>
+    <string name="gpu_required_before">Earlier versions drew iOS on the processor here without asking. That is now for you to choose, at the bottom of this page. What is installed is kept.</string>
     <string name="gpu_required_android">Hardware rendering needs Android 11 or later: this device is not supported.</string>
     <string name="gpu_required_build">This build of the app has no GPU support.</string>
     <string name="gpu_required_report">To report this device\'s GPU, copy the details below.</string>
@@ -12,4 +13,5 @@
     <string name="gpu_cpu_wait">Use anyway (%1$d)</string>
     <string name="settings_cpu_rendering">CPU rendering (not supported)</string>
     <string name="settings_cpu_rendering_detail">iOS starts although this device\'s GPU cannot draw for it. Slow; problems of speed or drawing are expected.</string>
+    <string name="settings_cpu_rendering_lighter">To spare the processor, the iPhone is drawn at 2× and iOS\'s Reduce Transparency is turned on. Applies at the next iPhone boot.</string>
 </resources>

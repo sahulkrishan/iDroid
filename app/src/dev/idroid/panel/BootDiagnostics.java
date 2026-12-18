@@ -4,7 +4,6 @@ package dev.idroid.panel;
 
 import android.app.Activity;
 import android.app.ActivityManager;
-import android.app.AlertDialog;
 import android.content.Context;
 import android.content.SharedPreferences;
 import android.os.Build;
@@ -26,7 +25,7 @@ final class BootDiagnostics {
 
     void show(Activity a) {
         pause();
-        AlertDialog.Builder builder = Dialogs.builder(a).setTitle(R.string.diag_title)
+        Dialogs.Builder builder = Dialogs.builder(a).setTitle(R.string.diag_title)
                 .setMessage("").setPositiveButton(android.R.string.ok, null);
         SharedPreferences history = history(a);
         String previous = history.getString("previous", null);
@@ -39,7 +38,7 @@ final class BootDiagnostics {
                                     history.edit().remove("previous").apply();
                             }
                         }).show());
-        AlertDialog dialog = builder.show();
+        Dialogs.Modal dialog = builder.show();
         android.view.View view = dialog.getWindow().getDecorView();
         Runnable tick = new Runnable() {
             public void run() {

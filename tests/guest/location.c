@@ -13,6 +13,7 @@
 #include <sys/sysctl.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#include "../../guest/location/host-fix.h"
 
 extern char** environ;
 
@@ -21,6 +22,26 @@ static const char kName[] = "net.idroid.location";
 static int fail(const char* what) {
   printf("location: %s (errno %d)\n", what, errno);
   return 1;
+}
+
+// Exercise the bridge's decisions without touching the guest's Location Services.
+static int receiver_first(void) {
+  struct HostFixState state = {0};
+  struct HostFixAction a = host_fix(&state, 1, kMaxFirstAgeMs + 1, true, false);
+  if (a.initialize || a.simulate) return fail("a stale fix initialized the bridge");
+  a = host_fix(&state, 2, 0, true, false);
+  if (!a.initialize || a.simulate || state.sent) return fail("first fresh fix while GPS is connected");
+  a = host_fix(&state, 3, 0, true, false);
+  if (a.initialize || a.simulate) return fail("second fix while GPS is connected");
+  a = host_fix(&state, 3, kMaxFirstAgeMs + 1, false, true);
+  if (a.initialize || a.simulate) return fail("stale first simulation after disconnect");
+  a = host_fix(&state, 4, 0, false, false);
+  if (a.initialize || !a.simulate || state.sent != 4) return fail("fresh fix after disconnect");
+  a = host_fix(&state, 4, kMaxFirstAgeMs + 1, false, true);
+  if (a.initialize || !a.simulate) return fail("restoring a previously simulated fix");
+  a = host_fix(&state, 3, 0, false, false);
+  if (a.simulate || state.sent != 4) return fail("a late update rewound the simulation");
+  return 0;
 }
 
 // Reads by name and by OID; both must end alike: 0 (with the whole value) or `err`.
@@ -57,7 +78,7 @@ int main(int argc, char** argv) {
     if (err != 0 && err != ENOENT) return fail("the entitled reader is refused");
     return 0;
   }
-  if (read_both(&err)) return 1;
+  if (receiver_first() || read_both(&err)) return 1;
   if (err != EPERM) return fail("an unentitled read is not refused");
   uint8_t value[52] = {0};
   errno = 0;

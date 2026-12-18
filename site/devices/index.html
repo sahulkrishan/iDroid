@@ -1,0 +1,74 @@
+<!doctype html>
+<html lang="en">
+<head>
+<!--#head-->
+<title><span class="en">Which phones run iDroid: requirements and GPUs</span><span class="zh">哪些手机能运行 iDroid：设备要求和 GPU</span></title>
+<meta name="description" content="What an Android phone needs to run iOS with iDroid: an arm64 processor with LSE atomics, the kernel, 6 GB of memory, 50 GB of storage, and the Adreno, Mali and PowerVR GPUs tested so far." data-zh-content="用 iDroid 在安卓手机上运行 iOS 需要什么：支持 LSE 原子指令的 arm64 处理器、内核版本、6 GB 内存、50 GB 存储，以及目前测试过的 Adreno、Mali 和 PowerVR GPU。">
+</head>
+<body>
+<!--#nav-->
+<main class="page">
+  <div class="wrap">
+    <!--#crumbs-->
+    <h1><span class="en">Which phones run iDroid</span><span class="zh">哪些手机能运行 iDroid</span></h1>
+    <p class="lede"><span class="en">iDroid needs an arm64 phone with a recent kernel, room to spare and a GPU that can draw iOS. Its setup guide checks each of these before anything is downloaded: a red item means the phone cannot run iDroid for now.</span><span class="zh">iDroid 需要一部内核较新、空间充足、GPU 能绘制 iOS 的 arm64 手机。设置向导会在下载任何东西之前逐项检查：显示红色的项目，说明这部手机目前无法运行 iDroid。</span></p>
+
+    <h2><span class="en">Requirements</span><span class="zh">设备要求</span></h2>
+    <div class="tablewrap"><table>
+      <tr><th><span class="en">Processor</span><span class="zh">处理器</span></th><td><span class="en">arm64 with LSE atomics. PAuth, RCpc and JSCVT are not needed, so phones such as the Pixel 6 (Tensor G1) and those with the Dimensity 9500 run it. Cores without LSE atomics, such as the Cortex-A53 and A73 (the Snapdragon 685's), are not supported and will not be: iOS has about a million of these instructions, and doing them in software would make it too slow.</span><span class="zh">支持 LSE 原子指令的 arm64。不需要 PAuth、RCpc 和 JSCVT，所以 Pixel 6（Tensor G1）和天玑 9500 的手机都能运行。没有 LSE 原子指令的核心（如 Cortex-A53、A73，骁龙 685 用的就是）不支持，以后也不会支持：iOS 里有大约一百万条这类指令，用软件实现会慢得无法使用。</span></td></tr>
+      <tr><th><span class="en">Kernel</span><span class="zh">内核</span></th><td><span class="en">Linux 5.13 or later; a 5.10 kernel with PAC key control backported, as Android's 5.10 GKI kernels have; Linux 4.19 or later where the processor has no PAuth. Only a system update from the phone's maker can bring a newer kernel.</span><span class="zh">Linux 5.13 或更新；或已回移 PAC 密钥控制的 5.10 内核（Android 的 5.10 GKI 内核就是）；处理器没有 PAuth 时，Linux 4.19 或更新即可。更新内核只能靠手机厂商的系统更新。</span></td></tr>
+      <tr><th>Android</th><td><span class="en">11 or later, for the GPU to draw. Android 10 starts iDroid but can only draw on the processor. On Android 12 lifting the limit on child processes needs ADB, from a computer; Android 13 and later have it in Developer options.</span><span class="zh">11 或更新，GPU 才能绘制。Android 10 可以启动 iDroid，但只能用处理器绘制。Android 12 解除子进程限制需要在电脑上用 ADB；Android 13 及以上在开发者选项里就能设置。</span></td></tr>
+      <tr><th><span class="en">Memory</span><span class="zh">内存</span></th><td><span class="en">6 GB for iOS, 8 GB recommended. Support for 4 GB is experimental. Turn on memory expansion where the phone has it: Android may stop iOS when memory runs low.</span><span class="zh">iOS 需要 6 GB，推荐 8 GB。4 GB 仅为实验性支持。手机有内存扩展的话请打开：内存不足时 Android 可能会结束 iOS。</span></td></tr>
+      <tr><th><span class="en">Storage</span><span class="zh">存储</span></th><td><span class="en">50 GB free for the iPhone, or about 39 GB when the IPSW file is already on the phone.</span><span class="zh">iPhone 需要 50 GB 可用空间；如果手机上已有 IPSW 文件，约 39 GB 即可。</span></td></tr>
+    </table></div>
+
+    <h2>GPU</h2>
+    <p><span class="en">iOS draws with Metal, which iDroid carries to Vulkan on the phone's GPU. A phone whose GPU cannot draw iOS is not supported: the guide stops at its GPU step. CPU rendering can still be chosen there; it is slow, some screens do not draw correctly, and problems under it are not looked into.</span><span class="zh">iOS 用 Metal 绘图，iDroid 把它转到手机 GPU 的 Vulkan 上。GPU 无法绘制 iOS 的手机不受支持：设置向导会停在 GPU 这一步。在那里仍可选择 CPU 渲染，但它很慢，有些界面画不对，CPU 渲染下的问题也不会处理。</span></p>
+    <div class="tablewrap"><table>
+      <tr><th>GPU</th><th><span class="en">State</span><span class="zh">状态</span></th><th><span class="en">Tested on</span><span class="zh">已测试</span></th></tr>
+      <tr><td>Qualcomm Adreno</td><td><span class="en">Mostly supported</span><span class="zh">大多支持</span></td><td><span class="en">Adreno 840 (the project's test phone), 750, 825, 829 and 830. The Adreno 740 (Snapdragon 8 Gen 2), whose Qualcomm driver falls short, draws through Mesa's Turnip driver, which the app carries. Some fail the GPU check, such as the Snapdragon 7 Gen 4's.</span><span class="zh">Adreno 840（项目的测试机）、750、825、829、830。Adreno 740（骁龙 8 Gen 2）的高通驱动达不到要求，改用 App 自带的 Mesa Turnip 驱动绘制。也有通不过 GPU 检查的，如骁龙 7 Gen 4 的 GPU。</span></td></tr>
+      <tr><td>Arm Mali</td><td><span class="en">Supported where tested</span><span class="zh">已测试的型号支持</span></td><td>Mali-G715 (Pixel 9a, Pixel 9 Pro XL), Mali-G2 Ultra NX (<span class="en">Dimensity</span><span class="zh">天玑</span> 9600 Pro), Mali-G925-Immortalis (Xiaomi 15S Pro), Mali-G615 (motorola edge 60 pro)</td></tr>
+      <tr><td>Imagination PowerVR</td><td><span class="en">Supported</span><span class="zh">支持</span></td><td><span class="en">C-Series (Pixel 11 Pro XL) and D-Series (Pixel 10 Pro). A screen opened for the first time can pause while the driver compiles; the next time it does not.</span><span class="zh">C 系列（Pixel 11 Pro XL）和 D 系列（Pixel 10 Pro）。第一次打开某个界面时可能会因驱动编译而停顿，之后就不会。</span></td></tr>
+    </table></div>
+    <p><span class="en">Your GPU not there? Give its tracking issue a 👍 or ask in <a href="https://github.com/tiann/iDroid/discussions">Discussions</a>, rather than opening an issue. The <a href="https://github.com/tiann/iDroid/blob/main/KNOWN-ISSUES.md#gpu">known issues</a> say more about each GPU.</span><span class="zh">没有你的 GPU？请在它的跟踪 issue 下点 👍，或者到<a href="https://github.com/tiann/iDroid/discussions">讨论区</a>提问，不要新开 issue。各 GPU 的更多情况见<a href="https://github.com/tiann/iDroid/blob/main/KNOWN-ISSUES.md#gpu">已知问题</a>。</span></p>
+
+    <h2><span class="en">Phones it has run on</span><span class="zh">已运行过的手机</span></h2>
+    <p><span class="en">Named in the release notes and the known issues:</span><span class="zh">发布说明和已知问题中提到过的：</span></p>
+    <ul>
+      <li>Google Pixel 6, Pixel 9a, Pixel 9 Pro XL, Pixel 10 Pro, Pixel 11 Pro XL</li>
+      <li><span class="en">Xiaomi</span><span class="zh">小米</span> 14 Pro, 15S Pro</li>
+      <li>Samsung Galaxy S24 Ultra</li>
+      <li>motorola edge 60 pro</li>
+      <li><span class="en">Phones with the Snapdragon 8 Gen 2 (Adreno 740), the Dimensity 9500 and the Dimensity 9600 Pro</span><span class="zh">搭载骁龙 8 Gen 2（Adreno 740）、天玑 9500 和天玑 9600 Pro 的手机</span></li>
+    </ul>
+
+    <h2><span class="en">Systems you can run</span><span class="zh">可以运行的系统</span></h2>
+    <p><span class="en">The guide asks which to run; the others can be added later in Settings. Each is downloaded from Apple's servers.</span><span class="zh">设置向导会让你选择运行哪一个，其他的以后可以在设置中添加。每个系统都从 Apple 的服务器下载。</span></p>
+    <div class="tablewrap"><table>
+      <tr><th><span class="en">Device</span><span class="zh">设备</span></th><th><span class="en">System</span><span class="zh">系统</span></th><th><span class="en">Download</span><span class="zh">下载</span></th><th><span class="en">Storage</span><span class="zh">存储</span></th><th><span class="en">State</span><span class="zh">状态</span></th></tr>
+      <tr><td>iPhone 14</td><td>iOS 27.2.1</td><td><span class="en">about 11 GB</span><span class="zh">约 11 GB</span></td><td>50 GB</td><td><span class="en">The default</span><span class="zh">默认</span></td></tr>
+      <tr><td><span class="en">iPad mini (6th generation)</span><span class="zh">iPad mini（第六代）</span></td><td>iPadOS 27.2.1</td><td><span class="en">about 10.5 GB</span><span class="zh">约 10.5 GB</span></td><td>50 GB</td><td><span class="en">Supported</span><span class="zh">支持</span></td></tr>
+      <tr><td>MacBook Air (M1)</td><td>macOS 27.2.1</td><td><span class="en">about 14 GB</span><span class="zh">约 14 GB</span></td><td>65 GB</td><td><span class="en">Experiment</span><span class="zh">实验性</span></td></tr>
+      <tr><td>Apple Watch Series 9</td><td>watchOS 27.2</td><td><span class="en">about 5 GB</span><span class="zh">约 5 GB</span></td><td>24 GB</td><td><span class="en">Experiment</span><span class="zh">实验性</span></td></tr>
+    </table></div>
+
+    <h2><span class="en">Questions</span><span class="zh">常见问题</span></h2>
+    <div class="faq">
+      <details>
+        <summary><span class="en">Does iDroid run on a phone with 4 GB of memory?</span><span class="zh">4 GB 内存的手机能运行 iDroid 吗？</span></summary>
+        <p><span class="en">Experimentally. iOS needs 6 GB to run well, and 8 GB is recommended; with less, Android may stop iOS when memory runs low. Turn on memory expansion where the phone has it.</span><span class="zh">只是实验性支持。iOS 要 6 GB 才能运行得好，推荐 8 GB；内存更少时，Android 可能会在内存不足时结束 iOS。手机有内存扩展的话请打开。</span></p>
+      </details>
+      <details>
+        <summary><span class="en">Why is my older phone not supported?</span><span class="zh">为什么我的旧手机不支持？</span></summary>
+        <p><span class="en">Most often its processor cores lack LSE atomics (the Cortex-A53 and A73), which iOS uses everywhere, or its kernel is older than iDroid needs. Neither can be added by an app: the first is the chip, the second only the phone's maker can update.</span><span class="zh">最常见的原因是处理器核心没有 LSE 原子指令（Cortex-A53、A73），而 iOS 处处都在用；或者内核比 iDroid 要求的旧。这两样都不是 App 能补上的：前者是芯片本身，后者只有手机厂商能更新。</span></p>
+      </details>
+      <details>
+        <summary><span class="en">Can I use iDroid without a supported GPU?</span><span class="zh">GPU 不受支持还能用 iDroid 吗？</span></summary>
+        <p><span class="en">Only by choosing CPU rendering at the guide's GPU step, after a confirmation. iOS then draws on the processor (on the iPhone at 2×, with Reduce Transparency on): it is slow, some screens do not draw correctly, and such problems are not looked into.</span><span class="zh">只能在设置向导的 GPU 步骤里确认后选择 CPU 渲染。这时 iOS 用处理器绘制（iPhone 上以 2× 渲染并打开“降低透明度”）：速度慢，有些界面画不对，这类问题也不会处理。</span></p>
+      </details>
+    </div>
+  </div>
+</main>
+<!--#footer-->
+</body>
+</html>

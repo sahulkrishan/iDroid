@@ -7,12 +7,18 @@ import android.content.Context;
 import android.content.res.Resources;
 
 /**
- * Gives the application context the language chosen in Settings (AppLanguage). The resources
- * are looked up on each call so a new choice applies without restarting the process.
+ * Gives the application context the language chosen in Settings (AppLanguage) and starts the
+ * optional privilege backend listener without blocking startup.
  */
 public final class IdroidApp extends Application {
     private volatile String localizedTag = "";
     private volatile Context localized;
+
+    @Override
+    public void onCreate() {
+        super.onCreate();
+        HostPrivilege.init(this);
+    }
 
     @Override
     public Resources getResources() {

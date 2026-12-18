@@ -1,0 +1,176 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wkbin <wangkebin1997@gmail.com>
+Date: Thu, 17 Dec 2026 17:44:59 +0800
+Subject: [PATCH] BGR10_XR blends needing dual-source fall back to shader blend
+ without dualSrcBlend
+
+On devices without VkPhysicalDeviceFeatures::dualSrcBlend (such as Mali-G720
+and Immortalis-G925), `bgr10_uses_first_alpha` handles `SourceAlpha` and
+`OneMinusSourceAlpha` destination factors through output 0's alpha lane, but
+`SourceColor` and `OneMinusSourceColor` destination factors still synthesize a
+second dual-source output (`Read::Synthesized`). Because `extended_blend::covered`
+and `shader_blend_supported` did not check `dual_src_blend`, lowering skipped
+the fragment-shader blend path and linking then refused the pipeline with
+`DualSourceBlending`, causing `backboardd` to abort (e.g. Core Animation's
+`fixed_frag_lph_cph` on `BGR10_XR` / format 554).
+
+Treat `BGR10_XR` blends that still require `Read::Synthesized` as uncovered
+when `!p.fields().fragment.dual_src_blend` and let `shader_blend_supported`
+accept them so they lower through the existing in-place fragment-shader blend.
+Keep `BGRA10_XR` and dual-source-capable profiles unchanged.
+
+SEMANTICS_VERSION 2480 -> 2481.
+
+Upstream-Status: Pending
+Signed-off-by: wkbin <wangkebin1997@gmail.com>
+---
+ crates/metal2vulkan/src/cache/mod.rs          |  2 +-
+ .../lower/stage_io/extended_unorm_color.rs    |  2 +-
+ .../src/pipeline/extended_blend.rs            | 23 +++++++--
+ .../src/pipeline/extended_blend/tests.rs      | 50 +++++++++++++++++++
+ .../src/pipeline/link/graphics.rs             |  1 +
+ 5 files changed, 73 insertions(+), 5 deletions(-)
+
+diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
+index 6c752cc88ccc166b430c39efeb2a22891d02d3ec..9e9fd34c1139e516fe1267dd0de0df30a0806bb6 100644
+--- a/crates/metal2vulkan/src/cache/mod.rs
++++ b/crates/metal2vulkan/src/cache/mod.rs
+@@ -60,7 +60,7 @@ mod tests;
+ /// unchanged version, and its bless records the version. Independent of the crate's version and of
+ /// [`ARTIFACT_FORMAT_VERSION`]. The commit that bumps it says what changed; this comment keeps no
+ /// history.
+-pub const SEMANTICS_VERSION: u32 = 2480;
++pub const SEMANTICS_VERSION: u32 = 2481;
+ 
+ /// The byte-layout version of encoded artifacts (`CompiledFunction::to_bytes` and the
+ /// [`PipelineArtifact`] encodings). Every encoded artifact carries it, and a decode under another
+diff --git a/crates/metal2vulkan/src/lower/stage_io/extended_unorm_color.rs b/crates/metal2vulkan/src/lower/stage_io/extended_unorm_color.rs
+index 58db8b844588aaf63437677ce52310d97188b768..2d629494e3e92339ac357cb2544a5ccb610f7685 100644
+--- a/crates/metal2vulkan/src/lower/stage_io/extended_unorm_color.rs
++++ b/crates/metal2vulkan/src/lower/stage_io/extended_unorm_color.rs
+@@ -102,7 +102,7 @@ pub(super) fn plan(
+     if let Some(b) = e.blend {
+         if covered(e.pixel_format, &b, cx.profile) {
+             cx.precision.extend(notes(e.pixel_format, &b));
+-        } else if shader_blend_supported(e.pixel_format, &b) {
++        } else if shader_blend_supported(e.pixel_format, &b, cx.profile) {
+             plan_shader_blend(cx, color, e, &b)?;
+         } else {
+             return Err(refused_blend(e));
+diff --git a/crates/metal2vulkan/src/pipeline/extended_blend.rs b/crates/metal2vulkan/src/pipeline/extended_blend.rs
+index 7832f6b75beac7e1a77b30f83b9bada89d8b3745..9706297fb35b8c62eaccd621d5d77547ef1251de 100644
+--- a/crates/metal2vulkan/src/pipeline/extended_blend.rs
++++ b/crates/metal2vulkan/src/pipeline/extended_blend.rs
+@@ -306,10 +306,21 @@ fn reads(
+     Some((out, [rgb_op, alpha_op]))
+ }
+ 
++/// Whether a `BGR10_XR` blend's fixed-function Vulkan state still requires dual-source
++/// blending even when `first_alpha` carries source alpha in output 0's alpha lane (i.e.
++/// `SourceColor` / `OneMinusSourceColor` destination factors synthesize a second output).
++fn bgr10_needs_dual_src(pf: PixelFormat, b: &ExtendedUnormBlend) -> bool {
++    pf == PixelFormat::BGR10XR
++        && reads(pf, b, true)
++            .is_some_and(|(rs, _)| rs.iter().any(|r| matches!(r, Read::Synthesized(..))))
++}
++
+ /// Whether link uses fixed-function blending on this profile. An ordered read can
+ /// multiply a two-plane destination without clipping an extended-range mask.
+ pub(crate) fn covered(pf: PixelFormat, b: &ExtendedUnormBlend, p: &DeviceProfile) -> bool {
+-    fixed_plane_multiply(pf, b, p) || reads(pf, b, false).is_some()
++    fixed_plane_multiply(pf, b, p)
++        || (reads(pf, b, false).is_some()
++            && !(bgr10_needs_dual_src(pf, b) && !p.fields().fragment.dual_src_blend))
+ }
+ 
+ /// Whether Metal's blend `b` at an attachment of `pf` is the two-plane multiply:
+@@ -360,11 +371,17 @@ fn shader_blend_factor(f: BlendFactor) -> bool {
+ /// RGB channels in `A2R10G10B10_UNORM_PACK32` and is readable in place through its input
+ /// attachment) can evaluate Metal's RGB blend `b` in the fragment shader. This includes
+ /// two-plane multiply. Its alpha plane still blends natively through [`plane_blend`].
+-pub(crate) fn shader_blend_supported(pf: PixelFormat, b: &ExtendedUnormBlend) -> bool {
++pub(crate) fn shader_blend_supported(
++    pf: PixelFormat,
++    b: &ExtendedUnormBlend,
++    p: &DeviceProfile,
++) -> bool {
+     if !matches!(pf, PixelFormat::RGB10A82PXR10 | PixelFormat::BGR10XR) {
+         return false;
+     }
+-    if reads(pf, b, false).is_some() {
++    if reads(pf, b, false).is_some()
++        && !(bgr10_needs_dual_src(pf, b) && !p.fields().fragment.dual_src_blend)
++    {
+         return false;
+     }
+     if b.rgb_operation == BlendOperation::Unspecialized {
+diff --git a/crates/metal2vulkan/src/pipeline/extended_blend/tests.rs b/crates/metal2vulkan/src/pipeline/extended_blend/tests.rs
+index 2904baf261fdfff517a3184b8fb00cdff0131785..8f5ee993a736e28fc45e3ea634bf0282deb6557b 100644
+--- a/crates/metal2vulkan/src/pipeline/extended_blend/tests.rs
++++ b/crates/metal2vulkan/src/pipeline/extended_blend/tests.rs
+@@ -479,3 +479,53 @@ fn bgr10_multi_attachment_uses_first_alpha_without_dual_source() {
+     assert_eq!(b.lanes, None);
+     assert!(!b.state.reads_second_output());
+ }
++
++#[test]
++fn bgr10_source_color_dst_uses_shader_blend_without_dual_src_blend() {
++    use BlendFactor as F;
++    use BlendOperation as O;
++
++    let dual = crate::pipeline::testing::profile("moltenvk-m3").expect("profile");
++    assert!(dual.fields().fragment.dual_src_blend);
++    let no_dual =
++        crate::pipeline::testing::profile_without("runtime-floor", &[VkFeature::DualSrcBlend])
++            .expect("profile");
++    assert!(!no_dual.fields().fragment.dual_src_blend);
++
++    for (src_rgb, dst_rgb) in [
++        (F::One, F::OneMinusSourceColor),
++        (F::SourceAlpha, F::SourceColor),
++    ] {
++        let mut bgr = ColorAttachmentDescriptor::new(PixelFormat::BGR10XR);
++        bgr.blending_enabled = true;
++        bgr.source_rgb_blend_factor = src_rgb;
++        bgr.destination_rgb_blend_factor = dst_rgb;
++        bgr.rgb_blend_operation = O::Add;
++        let b = ExtendedUnormBlend::of(&bgr);
++
++        assert!(!covered(PixelFormat::BGR10XR, &b, &no_dual));
++        assert!(shader_blend_supported(PixelFormat::BGR10XR, &b, &no_dual));
++        assert!(covered(PixelFormat::BGR10XR, &b, &dual));
++        assert!(!shader_blend_supported(PixelFormat::BGR10XR, &b, &dual));
++    }
++
++    // BGR10_XR with SourceAlpha/OneMinusSourceAlpha continues via fixed-function first_alpha.
++    let mut bgr_alpha = ColorAttachmentDescriptor::new(PixelFormat::BGR10XR);
++    bgr_alpha.blending_enabled = true;
++    bgr_alpha.source_rgb_blend_factor = F::One;
++    bgr_alpha.destination_rgb_blend_factor = F::OneMinusSourceAlpha;
++    bgr_alpha.rgb_blend_operation = O::Add;
++    let b_alpha = ExtendedUnormBlend::of(&bgr_alpha);
++    assert!(covered(PixelFormat::BGR10XR, &b_alpha, &no_dual));
++    assert!(!shader_blend_supported(PixelFormat::BGR10XR, &b_alpha, &no_dual));
++
++    // BGRA10_XR does not support shader blending; keep dual-source coverage intact.
++    let mut bgra = ColorAttachmentDescriptor::new(PixelFormat::BGRA10XR);
++    bgra.blending_enabled = true;
++    bgra.source_rgb_blend_factor = F::One;
++    bgra.destination_rgb_blend_factor = F::OneMinusSourceColor;
++    bgra.rgb_blend_operation = O::Add;
++    let b_bgra = ExtendedUnormBlend::of(&bgra);
++    assert!(covered(PixelFormat::BGRA10XR, &b_bgra, &no_dual));
++    assert!(!shader_blend_supported(PixelFormat::BGRA10XR, &b_bgra, &no_dual));
++}
+diff --git a/crates/metal2vulkan/src/pipeline/link/graphics.rs b/crates/metal2vulkan/src/pipeline/link/graphics.rs
+index 890f4f97245968637ecfdf68d69dc68ca01a9803..d0d5e65b058ac6054ac7f1111df807dd96548543 100644
+--- a/crates/metal2vulkan/src/pipeline/link/graphics.rs
++++ b/crates/metal2vulkan/src/pipeline/link/graphics.rs
+@@ -426,6 +426,7 @@ pub fn graphics_state(
+                                     || !crate::pipeline::extended_blend::shader_blend_supported(
+                                         a.pixel_format,
+                                         &b,
++                                        p,
+                                     )
+                                     || !f.in_place_colors.contains(&color)
+                                 {

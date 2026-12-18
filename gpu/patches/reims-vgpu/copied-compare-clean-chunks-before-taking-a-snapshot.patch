@@ -1,0 +1,144 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Everett <everettjf@live.com>
+Date: Wed, 16 Dec 2026 15:31:04 -0800
+Subject: [PATCH] copied: compare clean chunks before taking a snapshot
+
+Until a chunk needs its first writable baseline, compare guest pages directly with the copy under the existing lock. Keep taking snapshots on mismatches and first writes. Exercise both sides of a chunk boundary and the transition to a saved baseline.
+
+Upstream-Status: Pending
+Signed-off-by: Everett <everettjf@live.com>
+---
+ .../src/rt_platform/copied.rs                 | 71 +++++++++++++------
+ 1 file changed, 50 insertions(+), 21 deletions(-)
+
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs b/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs
+index 2cf7a96b6b8be4bf00d947e04303ade353afd0eb..663917a2fd52a32632721cd9ed9fbc5d7e2dcbf2 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs
+@@ -1801,20 +1801,25 @@ impl Copied {
+             // exactly the bytes this compare reads, even if the guest writes again.
+             let give =
+                 !base.is_given(chunk) && writes.as_mut().is_some_and(|runs| reaches(runs, chunk));
+-            let was: &mut [u64; WORDS] = match base.of(chunk) {
+-                Some(was) => was,
+-                None => {
+-                    // SAFETY: the chunk lies in the copy's first bytes, the length of the pages.
+-                    unsafe { read_chunk(self.copy.as_ptr().add(at), &mut agreed) };
+-                    &mut agreed
+-                }
+-            };
+-            // SAFETY: the chunk lies in the pages, mapped until the copy goes.
++            // SAFETY: the chunk lies in the pages and in their copy, both live for the sync.
+             let home = unsafe { self.home.as_ptr().add(at) };
+-            // SAFETY: the same CHUNK bytes are readable.
+-            if !give && unsafe { chunk_matches(home, was) } {
++            let copy = unsafe { self.copy.as_ptr().add(at) };
++            let saved = base.of(chunk);
++            // Until the first writable use the copy itself holds the agreed bytes.
++            // Compare in place before taking a 4 KiB snapshot for the slow path.
++            let baseline = saved
++                .as_ref()
++                .map_or(copy.cast_const(), |words| words.as_ptr().cast());
++            // SAFETY: both ranges hold CHUNK readable bytes. The baseline lock spans the
++            // comparison and a first writable use always takes its snapshot below.
++            if !give && unsafe { chunk_matches(home, baseline) } {
+                 continue;
+             }
++            let was = saved.unwrap_or_else(|| {
++                // SAFETY: the same CHUNK bytes are readable.
++                unsafe { read_chunk(copy, &mut agreed) };
++                &mut agreed
++            });
+             // SAFETY: as above. The guest may have written since the fast comparison.
+             unsafe { read_chunk(home, &mut now) };
+             if now != *was {
+@@ -1925,7 +1930,7 @@ impl Copied {
+             scanned += CHUNK.to_u64();
+             let at = chunk * CHUNK;
+             // SAFETY: the chunk lies in the copy's first bytes, the length of the pages.
+-            if unsafe { chunk_matches(self.copy.as_ptr().add(at), was) } {
++            if unsafe { chunk_matches(self.copy.as_ptr().add(at), was.as_ptr().cast()) } {
+                 continue;
+             }
+             // SAFETY: as above.
+@@ -2046,13 +2051,12 @@ impl Runs {
+ ///
+ /// # Safety
+ ///
+-/// `from` is `CHUNK` readable bytes.
+-unsafe fn chunk_matches(from: *const u8, was: &[u64; WORDS]) -> bool {
++/// Both pointers are readable for `CHUNK` bytes.
++unsafe fn chunk_matches(from: *const u8, b: *const u8) -> bool {
+     #[cfg(target_arch = "aarch64")]
+     {
+         use std::arch::aarch64::{veorq_u8, vld1q_u8, vmaxvq_u32, vorrq_u8, vreinterpretq_u32_u8};
+         const { assert!(CHUNK.is_multiple_of(64)) };
+-        let b = was.as_ptr().cast::<u8>();
+         let mut off = 0usize;
+         while off < CHUNK {
+             // SAFETY: `from` and `b` hold `CHUNK` readable bytes; `off + 64 <= CHUNK`.
+@@ -2073,9 +2077,10 @@ unsafe fn chunk_matches(from: *const u8, was: &[u64; WORDS]) -> bool {
+     #[cfg(not(target_arch = "aarch64"))]
+     {
+         let src = from.cast::<u64>();
+-        for (i, &w) in was.iter().enumerate() {
+-            // SAFETY: `from` holds `CHUNK = WORDS * 8` readable bytes.
+-            if unsafe { src.add(i).read_unaligned() } != w {
++        let other = b.cast::<u64>();
++        for i in 0..WORDS {
++            // SAFETY: both ranges hold CHUNK = WORDS * 8 readable bytes.
++            if unsafe { src.add(i).read_unaligned() != other.add(i).read_unaligned() } {
+                 return false;
+             }
+         }
+@@ -3445,6 +3450,30 @@ mod tests {
+         assert_eq!(runs.whole, Some(0..last + 5));
+     }
+ 
++    #[test]
++    fn clean_reads_keep_the_copy_as_baseline_until_the_first_write() -> Result<(), &'static str> {
++        let mut pages = chunks(2);
++        let home = NonNull::new(pages.as_mut_ptr().cast::<u8>()).ok_or("pages")?;
++        // SAFETY: pages outlive the copy.
++        let copied = unsafe { copy_of(home, 2 * CHUNK, Kind::Merges) }.ok_or("copy")?;
++        let both = || std::iter::once(0..2);
++        assert_eq!(copied.copy_in(both()), (0, (2 * CHUNK).to_u64()));
++        pages[WORDS - 1] ^= 1;
++        pages[WORDS] ^= 1;
++        assert_eq!(copied.copy_in(both()).0, 2);
++        assert_eq!(copied.copy_in(both()).0, 0);
++        assert_eq!(copied.base_bytes(), 0);
++        let mut writes = Ranges::EMPTY;
++        writes.add_chunks(1..2);
++        assert_eq!(copied.copy_in_use(both(), Some(&writes)).0, 0);
++        assert_eq!(copied.base_bytes(), CHUNK.to_u64());
++        pages[WORDS - 1] ^= 1;
++        pages[WORDS] ^= 1;
++        assert_eq!(copied.copy_in(both()).0, 2);
++        assert_eq!(copied.copy_in(both()).0, 0);
++        Ok(())
++    }
++
+     #[test]
+     fn chunk_matches_detects_single_byte_diffs_at_any_position() {
+         let mut was = [0u64; WORDS];
+@@ -3454,16 +3483,16 @@ mod tests {
+         }
+         // SAFETY: the buffer holds one full chunk for each read below.
+         unsafe { read_chunk(buf.as_ptr(), &mut was) };
+-        assert!(unsafe { chunk_matches(buf.as_ptr(), &was) });
++        assert!(unsafe { chunk_matches(buf.as_ptr(), was.as_ptr().cast()) });
+         for pos in 0..CHUNK {
+             buf[pos] ^= 1;
+             assert!(
+-                !unsafe { chunk_matches(buf.as_ptr(), &was) },
++                !unsafe { chunk_matches(buf.as_ptr(), was.as_ptr().cast()) },
+                 "missed diff at byte {pos}"
+             );
+             buf[pos] ^= 1;
+         }
+-        assert!(unsafe { chunk_matches(buf.as_ptr(), &was) });
++        assert!(unsafe { chunk_matches(buf.as_ptr(), was.as_ptr().cast()) });
+     }
+ 
+     /// A shader bound at a nonzero buffer offset may still read bytes in an earlier chunk of the

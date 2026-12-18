@@ -1,0 +1,66 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: RandOm <takekazeX@ink2.top>
+Date: Fri, 18 Dec 2026 14:06:32 +0800
+Subject: [PATCH] air: recognize float3 mad from libmpv's OpenGL ES shaders
+
+Upstream-Status: Pending
+Signed-off-by: RandOm <takekazeX@ink2.top>
+---
+ crates/metal2vulkan-air/src/intrinsics/families_tests.rs | 2 ++
+ crates/metal2vulkan-air/src/intrinsics/math.rs           | 7 ++++++-
+ crates/metal2vulkan-air/src/intrinsics/tests.rs          | 2 +-
+ 3 files changed, 9 insertions(+), 2 deletions(-)
+
+diff --git a/crates/metal2vulkan-air/src/intrinsics/families_tests.rs b/crates/metal2vulkan-air/src/intrinsics/families_tests.rs
+index 495bd9c70b1f1808115b71b0361d06f3b8ee29f3..056299811dc47358d702f270bc6c43d1a3635f76 100644
+--- a/crates/metal2vulkan-air/src/intrinsics/families_tests.rs
++++ b/crates/metal2vulkan-air/src/intrinsics/families_tests.rs
+@@ -792,6 +792,8 @@ const OBSERVED: &[(&str, &str)] = &[
+     // OpenCL C's `mad(a, b, c)` of `float`, `float4` and `half` (Apple's OpenCL compiler in Metal's
+     // OpenCL mode, macOS 27.0.1, AIR 2.9).
+     ("air.mad.f32", "f32 (f32, f32, f32)"),
++    // libmpv's OpenGL ES shaders on iOS.
++    ("air.mad.v3f32", "v3f32 (v3f32, v3f32, v3f32)"),
+     ("air.mad.v4f32", "v4f32 (v4f32, v4f32, v4f32)"),
+     ("air.mad.f16", "f16 (f16, f16, f16)"),
+     // OpenGL ES RGB conversion on iOS.
+diff --git a/crates/metal2vulkan-air/src/intrinsics/math.rs b/crates/metal2vulkan-air/src/intrinsics/math.rs
+index a17e9987245373ede85a00b8446fd8827417d59c..fef5de67db45675e7a4e2473d3848686e987d4f3 100644
+--- a/crates/metal2vulkan-air/src/intrinsics/math.rs
++++ b/crates/metal2vulkan-air/src/intrinsics/math.rs
+@@ -71,9 +71,14 @@ pub(super) const OPENCL_STEMS: &[&str] = &[
+ 
+ /// The types of OpenCL C's `mad` that Apple's OpenCL compiler is measured to spell, as
+ /// `air.mad.<type>`: `float`, `float4` and `half` (module doc). The iOS GL generator
+-/// also emits a three-lane half multiply-add for RGB colour conversion.
++/// also emits a three-lane half multiply-add for RGB colour conversion, and a three-lane float
++/// one in the shaders libmpv's OpenGL ES renderer compiles.
+ pub(super) const MAD_TYPES: &[NumTy] = &[
+     NumTy::scalar(Elem::F32),
++    NumTy {
++        elem: Elem::F32,
++        lanes: 3,
++    },
+     NumTy {
+         elem: Elem::F32,
+         lanes: 4,
+diff --git a/crates/metal2vulkan-air/src/intrinsics/tests.rs b/crates/metal2vulkan-air/src/intrinsics/tests.rs
+index d6da6af323379ef4d4662fd0af189d8371e48bf1..1ff224bc6e1b3eb1164703d7405684e2e5af9a69 100644
+--- a/crates/metal2vulkan-air/src/intrinsics/tests.rs
++++ b/crates/metal2vulkan-air/src/intrinsics/tests.rs
+@@ -1366,6 +1366,7 @@ fn opencl_native_and_half_functions_read_as_the_fast_form() {
+ fn opencl_mad_decodes_in_its_measured_types_alone() {
+     for (name, elem, lanes) in [
+         ("air.mad.f32", Elem::F32, 1),
++        ("air.mad.v3f32", Elem::F32, 3),
+         ("air.mad.v4f32", Elem::F32, 4),
+         ("air.mad.f16", Elem::F16, 1),
+         ("air.mad.v3f16", Elem::F16, 3),
+@@ -1381,7 +1382,6 @@ fn opencl_mad_decodes_in_its_measured_types_alone() {
+     }
+     for name in [
+         "air.mad.v2f32",      // not measured
+-        "air.mad.v3f32",      // not measured
+         "air.mad.v8f32",      // not measured
+         "air.mad.v4f16",      // not measured
+         "air.mad.bf16",       // not measured

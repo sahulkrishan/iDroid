@@ -1,0 +1,16 @@
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<!-- iOS's files in Android's Files app (IosFiles), and files sent each way (SendActivity, SendToAndroid). -->
+<resources>
+    <string name="files_root_files">Di iPhone Saya</string>
+    <string name="files_root_files_summary">Penyimpanan aplikasi File iOS</string>
+    <string name="files_root_mobile">Folder pengguna iOS</string>
+    <string name="files_root_mobile_summary">Semua data pengguna iOS: ubah dengan hati-hati</string>
+    <string name="send_target">Kirim ke iOS</string>
+    <string name="send_no_files_app">Buka aplikasi File di iOS sekali dulu, lalu kirim lagi.</string>
+    <string name="send_folder">Dari Android</string>
+    <plurals name="send_files_done">
+        <item quantity="other">%1$d dari %2$d file disalin ke “Di iPhone Saya › Dari Android”</item>
+    </plurals>
+    <string name="send_to_android_channel">File dari iOS</string>
+    <string name="send_to_android_received">Diterima dari iOS (Download/iOS)</string>
+</resources>

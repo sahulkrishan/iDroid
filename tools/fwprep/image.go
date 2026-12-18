@@ -14,6 +14,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"syscall"
+	"time"
 
 	apfs "github.com/blacktop/go-apfs"
 	"github.com/blacktop/go-apfs/types"
@@ -202,6 +203,15 @@ type entryFilter func(dir string, entries []apfs.Entry) []apfs.Entry
 type extractOptions struct {
 	filter     entryFilter
 	afterWrite func(path string) error // once per inode, before making other names
+	// meta: the files' and folders' extended attributes and modification times too, and the
+	// guest's mode where the host's differs (disk images: hfs.go).
+	meta       bool
+	quarantine []byte
+}
+
+// metaReader is what meta needs of the volume (go-apfs-meta.patch).
+type metaReader interface {
+	Xattrs(id uint64, limit int64) ([]apfs.Xattr, error)
 }
 
 type volumeReader interface {
@@ -212,16 +222,18 @@ type volumeReader interface {
 
 type extractor struct {
 	extractOptions
-	jobs  chan fileJob
-	first map[uint64]*fileTarget
-	dirs  []dirMode // in walk order: set backwards, children before parents
-	files atomic.Int64
-	bytes atomic.Int64
+	jobs    chan fileJob
+	first   map[uint64]*fileTarget
+	dirs    []dirMode // in walk order: set backwards, children before parents
+	files   atomic.Int64
+	bytes   atomic.Int64
+	dropped atomic.Int64 // meta: extended attributes too large for the host
 }
 
 type dirMode struct {
-	path string
-	mode fs.FileMode
+	path  string
+	mode  fs.FileMode
+	mtime int64 // meta: nanoseconds since 1970
 }
 
 // extract copies the tree under `from` (a path in the image) into dest, with the files'
@@ -299,6 +311,9 @@ func extract(img *image, from, dest string, opts extractOptions, progress func(f
 	}
 	if failure == nil {
 		failure = e.finish()
+	}
+	if n := e.dropped.Load(); n > 0 {
+		fmt.Fprintf(os.Stderr, "fwprep: %d extended attributes too large for this file system left out\n", n)
 	}
 	close(done)
 	if progress != nil {
@@ -381,17 +396,27 @@ func (e *extractor) mkdir(r volumeReader, id uint64, path string, empty bool) er
 	if err != nil {
 		return err
 	}
-	mode := unixMode(f.Mode) | 0o700
+	mode := e.modeOf(f.Mode) | 0o700
 	err = os.Mkdir(path, mode)
 	if err != nil && !os.IsExist(err) {
 		return err
 	}
-	if err != nil || mode&extractMask != 0 {
+	if e.meta {
+		if err := markDownload(path, e.quarantine); err != nil {
+			return err
+		}
+		e.applyMeta(r, id, path, f.Mode, true)
+	}
+	if err != nil || mode&extractMask != 0 || e.meta {
 		if empty {
+			if e.meta {
+				t := time.Unix(0, f.ModTime)
+				defer os.Chtimes(path, t, t)
+			}
 			return os.Chmod(path, mode)
 		}
 		// Only the walker creates non-empty directories.
-		e.dirs = append(e.dirs, dirMode{path, mode})
+		e.dirs = append(e.dirs, dirMode{path, mode, f.ModTime})
 	}
 	return nil
 }
@@ -411,7 +436,10 @@ func (e *extractor) unpack(r volumeReader, buf []byte, job fileJob) error {
 		return fmt.Errorf("%s: %w", job.rel, first.err)
 	}
 	if job.path != first.path {
-		return linkOrCopy(first.path, job.path)
+		if err := linkOrCopy(first.path, job.path); err != nil {
+			return err
+		}
+		return markDownload(job.path, e.quarantine)
 	}
 	return nil
 }
@@ -437,7 +465,7 @@ func (e *extractor) file(r volumeReader, buf []byte, id uint64, path string) err
 	if err != nil {
 		return err
 	}
-	mode := unixMode(f.Mode) | 0o600
+	mode := e.modeOf(f.Mode) | 0o600
 	out, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, mode)
 	existing := os.IsExist(err)
 	if existing {
@@ -474,6 +502,14 @@ func (e *extractor) file(r volumeReader, buf []byte, id uint64, path string) err
 	if err := out.Close(); err != nil {
 		return err
 	}
+	if e.meta {
+		if err := markDownload(path, e.quarantine); err != nil {
+			return err
+		}
+		e.applyMeta(r, id, path, f.Mode, false)
+		t := time.Unix(0, f.ModTime)
+		os.Chtimes(path, t, t)
+	}
 	if mode&(fs.ModeSetuid|fs.ModeSetgid) != 0 {
 		var owner [8]byte
 		binary.LittleEndian.PutUint32(owner[0:4], f.UID)
@@ -486,14 +522,58 @@ func (e *extractor) file(r volumeReader, buf []byte, id uint64, path string) err
 	return nil
 }
 
+// applyMeta gives an unpacked file or folder its extended attributes (as ikernel keeps a
+// guest's: user.NAME) and, where the host's mode has more bits than the guest's, the guest's
+// in user.idroid.mode (darwin.cpp set_guest_mode).
+func (e *extractor) applyMeta(r volumeReader, id uint64, path string, m fs.FileMode, dir bool) {
+	if mr, ok := r.(metaReader); ok {
+		if list, err := mr.Xattrs(id, hfsMaxAttr); err == nil {
+			for _, x := range list {
+				if e.quarantine != nil && x.Name == "com.apple.quarantine" {
+					continue
+				}
+				err := unix.Setxattr(path, "user."+x.Name, x.Value, 0)
+				if err == unix.E2BIG || err == unix.ENOSPC || err == unix.ERANGE {
+					e.dropped.Add(1)
+				}
+			}
+		}
+	}
+	guest := uint32(m.Perm())
+	host := guest | 0o600
+	if dir {
+		host |= 0o700
+	}
+	if host != guest {
+		var b [2]byte
+		binary.LittleEndian.PutUint16(b[:], uint16(guest))
+		unix.Setxattr(path, "user.idroid.mode", b[:], 0)
+	}
+}
+
 // finish restores deferred directory modes, children before parents.
 func (e *extractor) finish() error {
 	for i := len(e.dirs) - 1; i >= 0; i-- {
 		if err := os.Chmod(e.dirs[i].path, e.dirs[i].mode); err != nil {
 			return err
 		}
+		if e.meta {
+			t := time.Unix(0, e.dirs[i].mtime)
+			os.Chtimes(e.dirs[i].path, t, t)
+		}
 	}
 	return nil
+}
+
+// modeOf is the mode an entry is unpacked with: the firmware's keeps its set-ID bits (ikernel
+// applies XNU's set-ID exec rules to them); a disk image's (meta) does not, its volume being
+// mounted nosuid.
+func (e *extractor) modeOf(m fs.FileMode) fs.FileMode {
+	mode := unixMode(m)
+	if e.meta {
+		mode &^= fs.ModeSetuid | fs.ModeSetgid
+	}
+	return mode
 }
 
 // unixMode keeps the guest's permission and special bits. The host does not execute these

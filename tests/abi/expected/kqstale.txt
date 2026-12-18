@@ -1,0 +1,6 @@
+drained then written: seen 1 events 0 then 1 data 2
+clear drained then written: seen 1 events 0 then 1 data 2
+write refilled then drained: full 0 seen 1 events 0 then 1 filter -2
+kept added first: seen 200 events 1 pair 0
+kept added last: seen 200 events 1 pair 199
+end: reached

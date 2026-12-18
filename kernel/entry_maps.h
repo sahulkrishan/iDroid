@@ -9,9 +9,10 @@
 
 namespace idroid::memobj {
 
-// Mark the backing files in one process's maps. Only EOF makes it safe to use the marks.
+// A mapping rules out a backing immediately. An unseen backing needs EOF
+// from every process before the collector may consider freeing it.
 template <size_t N, typename Read>
-bool mark_mapped_entries(bool (&mapped)[N], Read read) {
+bool exclude_mapped_entries(bool (&cand)[N], size_t& remaining, Read read) {
   constexpr char prefix[] = "/.ikernel-shm/mem-";
   constexpr size_t overlap = sizeof prefix - 1 + 10;  // file_of prints an int in decimal
   constexpr size_t block = 64 << 10;
@@ -31,11 +32,14 @@ bool mark_mapped_entries(bool (&mapped)[N], Read read) {
       unsigned id;
       const auto result = std::from_chars(p, chunk + n, id);
       if (result.ptr == chunk + n && got) break;  // more digits may follow
-      if (result.ec == std::errc{} && id > 0 && id < N) mapped[id] = true;
+      if (result.ec == std::errc{} && id > 0 && id < N && cand[id]) {
+        cand[id] = false;
+        if (--remaining == 0) return true;
+      }
       p = result.ptr;
     }
     if (!got) return true;
-    // A read may split the prefix or the id. Marking a complete name twice is harmless.
+    // A read may split the prefix or the id. A repeated name consumes no second candidate.
     kept = std::min(n, overlap);
     memmove(chunk, chunk + n - kept, kept);
   }

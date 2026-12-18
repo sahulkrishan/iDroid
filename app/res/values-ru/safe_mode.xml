@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<resources>
+    <string name="safe_start">Запустить в безопасном режиме</string>
+    <string name="safe_detail">Сначала сохраните работу. Эта загрузка использует рендеринг на CPU, пропускает настройку камеры и игнорирует пользовательские аргументы ядра и команды запуска. Следующий перезапуск использует ваши обычные настройки.</string>
+    <string name="safe_failed">Не удалось запустить безопасный режим.</string>
+    <string name="safe_setup">Завершите настройку iDroid перед запуском в безопасном режиме.</string>
+</resources>

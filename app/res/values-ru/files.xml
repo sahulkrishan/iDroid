@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<resources>
+    <string name="files_root_files">На моём iPhone</string>
+    <string name="files_root_files_summary">Хранилище приложения «Файлы» iOS</string>
+    <string name="files_root_mobile">Папка пользователя iOS</string>
+    <string name="files_root_mobile_summary">Все пользовательские данные iOS: изменяйте с осторожностью</string>
+    <string name="send_target">Отправить в iOS</string>
+    <string name="send_no_files_app">Сначала откройте приложение «Файлы» в iOS, затем отправьте снова.</string>
+    <string name="send_folder">С Android</string>
+    <plurals name="send_files_done">
+        <item quantity="one">Файлов: %1$d из %2$d — «На моём iPhone › С Android»</item>
+        <item quantity="few">Файлов: %1$d из %2$d — «На моём iPhone › С Android»</item>
+        <item quantity="many">Файлов: %1$d из %2$d — «На моём iPhone › С Android»</item>
+        <item quantity="other">Файлов: %1$d из %2$d — «На моём iPhone › С Android»</item>
+    </plurals>
+    <string name="send_to_android_channel">Файлы из iOS</string>
+    <string name="send_to_android_received">Получено из iOS (Download/iOS)</string>
+</resources>

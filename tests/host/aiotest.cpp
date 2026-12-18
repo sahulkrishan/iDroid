@@ -20,6 +20,7 @@
 
 #include "../../kernel/bsd_aio.h"
 #include "../../kernel/darwin.h"
+#include "../../kernel/threads.h"
 #include "../../kernel/gen/trap_names.inc"
 
 namespace idroid {
@@ -256,8 +257,17 @@ static void test_fsync_waits_for_write(int wfd, int sfd, int sync_op, off_t off,
 }
 
 int main() {
-  char path[] = "/data/local/tmp/aiotest-XXXXXX";
-  int fd = mkstemp(path);
+  const char* tmp = getenv("TMPDIR");
+  char path[256] = {};
+  int fd = -1;
+  if (tmp && *tmp) {
+    snprintf(path, sizeof path, "%s/aiotest-XXXXXX", tmp);
+    fd = mkstemp(path);
+  }
+  if (fd < 0) {
+    strcpy(path, "/data/local/tmp/aiotest-XXXXXX");
+    fd = mkstemp(path);
+  }
   if (fd < 0) {
     strcpy(path, "/tmp/aiotest-XXXXXX");
     fd = mkstemp(path);
@@ -322,8 +332,16 @@ int main() {
   check(r.err == 0 && r.v0 == 0, "aio_read at EOF returns 0 bytes");
 
   // 3. O_APPEND ignores aio_offset and appends to EOF.
-  char apath[] = "/data/local/tmp/aioapp-XXXXXX";
-  int afd = mkstemp(apath);
+  char apath[256] = {};
+  int afd = -1;
+  if (tmp && *tmp) {
+    snprintf(apath, sizeof apath, "%s/aioapp-XXXXXX", tmp);
+    afd = mkstemp(apath);
+  }
+  if (afd < 0) {
+    strcpy(apath, "/data/local/tmp/aioapp-XXXXXX");
+    afd = mkstemp(apath);
+  }
   if (afd < 0) {
     strcpy(apath, "/tmp/aioapp-XXXXXX");
     afd = mkstemp(apath);
@@ -496,8 +514,10 @@ int main() {
   }
 
   // Failed I/O completion: aio_read on a directory submits, completes with EISDIR and ret == -1.
-  int dirfd = open("/", O_RDONLY);
-  check(dirfd >= 0, "open root dir");
+  // Android app users may read their temporary directory but not the filesystem root.
+  int dirfd = tmp && *tmp ? open(tmp, O_RDONLY | O_DIRECTORY) : -1;
+  if (dirfd < 0) dirfd = open("/", O_RDONLY | O_DIRECTORY);
+  check(dirfd >= 0, "open directory for aio_read");
   if (dirfd >= 0) {
     DarwinAiocb dcb = make_cb(dirfd, 0, rbuf, 4);
     check(run(B_aio_read, ptr(&dcb)).err == 0, "aio_read on dir submits");
@@ -596,6 +616,60 @@ int main() {
         "aio_suspend timeout on unmatched aiocbp returns EAGAIN");
   reset();
   check(run(B_aio_error, ptr(&kcb)).err == d::EINVAL_, "reset() clears pending/done requests");
+
+  // 9. Fill the completion table, then punch a hole before the last live request.
+  static DarwinAiocb slots[257];
+  bool filled = true;
+  for (int i = 0; i <= 256; ++i) {
+    slots[i] = make_cb(fd, 0, rbuf, 1);
+    if (i < 256 && run(B_aio_read, ptr(&slots[i])).err) filled = false;
+  }
+  check(filled && run(B_aio_read, ptr(&slots[256])).err == d::EAGAIN_, "full AIO table refuses overflow");
+  check(run(B_aio_return, ptr(&slots[1])).v0 == 1 &&
+            run(B_aio_read, ptr(&slots[255])).err == d::EAGAIN_ &&
+            run(B_aio_read, ptr(&slots[256])).err == 0,
+        "reuse a hole without admitting a duplicate beyond it");
+  bool drained = true;
+  for (int i = 2; i < 256; ++i)
+    if (run(B_aio_return, ptr(&slots[i])).v0 != 1) drained = false;
+  uint64_t last[] = {ptr(&slots[256])};
+  check(drained && run(B_aio_suspend, ptr(last), 1, ptr(&zero)).err == 0 &&
+            run(B_aio_return, ptr(&slots[256])).v0 == 1 && run(B_aio_return, ptr(&slots[0])).v0 == 1 &&
+            run(B_aio_suspend, ptr(last), 1, ptr(&zero)).err == d::EINVAL_,
+        "trimming a sparse tail preserves other requests and eventually empties the table");
+
+  // 10. aio_suspend releases constrained workqueue concurrency via BlockingGuard.
+  {
+    static int guard_enters = 0;
+    static int guard_leaves = 0;
+    guard_enters = 0;
+    guard_leaves = 0;
+    auto* prev_enter = idroid::threads::g_blocking_enter;
+    auto* prev_leave = idroid::threads::g_blocking_leave;
+    bool prev_worker = idroid::threads::t_constrained_worker;
+    idroid::threads::g_blocking_enter = [](bool* active) {
+      ++guard_enters;
+      *active = true;
+    };
+    idroid::threads::g_blocking_leave = [](bool active) {
+      if (active) ++guard_leaves;
+    };
+    idroid::threads::t_constrained_worker = true;
+
+    DarwinAiocb qcb = make_cb(fd, 0, wbuf, 4);
+    check(run(B_aio_write, ptr(&qcb)).err == 0, "queue request for BlockingGuard suspend check");
+    uint64_t other_bg[1] = {ptr(&bad)};
+    d::timespec_ short_ts{0, 1000000};  // 1 ms
+    check(run(B_aio_suspend, ptr(other_bg), 1, ptr(&short_ts)).err == d::EAGAIN_,
+          "aio_suspend timeout returns EAGAIN under BlockingGuard");
+    check(run(B_aio_return, ptr(&qcb)).v0 == 4, "consume completed request after BlockingGuard check");
+
+    idroid::threads::t_constrained_worker = prev_worker;
+    idroid::threads::g_blocking_enter = prev_enter;
+    idroid::threads::g_blocking_leave = prev_leave;
+    check(guard_enters >= 1 && guard_enters == guard_leaves,
+          "aio_suspend enters and leaves BlockingGuard on constrained worker");
+  }
 
   close(fd);
   if (failures) return 1;

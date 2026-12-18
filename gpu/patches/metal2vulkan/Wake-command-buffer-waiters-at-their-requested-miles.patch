@@ -1,0 +1,255 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: basic049 <198170029+basic049@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 13:19:33 +0800
+Subject: [PATCH] Wake command buffer waiters at their requested milestone
+
+Use separate condition variables under the state lock so that completion waiters sleep through scheduling and handler execution. Wake scheduled waiters on retirement too if the queue was abandoned. Exercise waits begun before enqueue, during completion handlers and across abandonment.
+
+Upstream-Status: Pending
+Signed-off-by: basic049 <198170029+basic049@users.noreply.github.com>
+---
+ crates/metal2vulkan-runtime/src/command.rs    | 70 +++++++++++--------
+ .../metal2vulkan-runtime/src/tests/command.rs | 48 +++++++++++--
+ 2 files changed, 83 insertions(+), 35 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/command.rs b/crates/metal2vulkan-runtime/src/command.rs
+index cfd58810a61e48c88768afafede1f6b3f0123793..b55ec0d73908bc503512cf4a5ceafffb18b7847b 100644
+--- a/crates/metal2vulkan-runtime/src/command.rs
++++ b/crates/metal2vulkan-runtime/src/command.rs
+@@ -208,8 +208,10 @@ pub(crate) struct CbInner {
+     /// The pipeline states its encoders set, for the fault report (`crate::fault::Recent`).
+     binds: Binds,
+     state: Mutex<CbState>,
+-    /// Signalled at each status change and once the handlers have run.
+-    changed: Condvar,
++    /// A scheduled wait can also end at retirement if scheduling was skipped.
++    scheduled: Condvar,
++    /// Completion waits include handlers and recycling.
++    finished: Condvar,
+ }
+ 
+ pub(crate) struct CbState {
+@@ -235,9 +237,9 @@ pub(crate) struct CbState {
+     sealed: bool,
+     /// From its commit until it retires: its pair of timestamp queries, where it took one.
+     stamps: Option<Pair>,
+-    /// The threads waiting on `changed` ([`CommandBuffer::wait`]): its enqueue and commit wake
+-    /// them only where one waits, each wake a system call whether or not one does.
+-    waiters: usize,
++    /// Protected by the same lock as the two predicates, so an empty queue needs no wake syscall.
++    schedule_waiters: usize,
++    completion_waiters: usize,
+     /// Its mark in its queue's record for the fault report (`crate::fault::Recent`), from its
+     /// commit; 0 for one not written there.
+     recent: u64,
+@@ -717,12 +719,14 @@ impl CommandBuffer {
+                     encoding: false,
+                     sealed: false,
+                     stamps: None,
+-                    waiters: 0,
++                    schedule_waiters: 0,
++                    completion_waiters: 0,
+                     recent: 0,
+                     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+                     queries_reset: None,
+                 }),
+-                changed: Condvar::new(),
++                scheduled: Condvar::new(),
++                finished: Condvar::new(),
+             }),
+         }
+     }
+@@ -918,9 +922,6 @@ impl CommandBuffer {
+         if state.status == CommandBufferStatus::NotEnqueued {
+             work.enqueue(&self.inner);
+             state.status = CommandBufferStatus::Enqueued;
+-            if state.waiters > 0 {
+-                self.inner.changed.notify_all();
+-            }
+         }
+         Ok(())
+     }
+@@ -1092,9 +1093,6 @@ impl CommandBuffer {
+             committed: state.times.kernel_start,
+         };
+         state.status = CommandBufferStatus::Committed;
+-        if state.waiters > 0 {
+-            self.inner.changed.notify_all();
+-        }
+         let ended = state.ended;
+         // One that runs: written into its queue's record for the fault report, under the work
+         // lock the report reads under.
+@@ -1160,7 +1158,13 @@ impl CommandBuffer {
+             if own && state.status != CommandBufferStatus::Scheduled {
+                 return Err(Error::Refused(Refusal::WaitOnOwnThread));
+             }
+-            state = self.wait(state);
++            state.schedule_waiters += 1;
++            state = self
++                .inner
++                .scheduled
++                .wait(state)
++                .unwrap_or_else(PoisonError::into_inner);
++            state.schedule_waiters -= 1;
+         }
+         Ok(())
+     }
+@@ -1192,7 +1196,13 @@ impl CommandBuffer {
+         self.send();
+         let mut state = self.state();
+         while !state.finished {
+-            state = self.wait(state);
++            state.completion_waiters += 1;
++            state = self
++                .inner
++                .finished
++                .wait(state)
++                .unwrap_or_else(PoisonError::into_inner);
++            state.completion_waiters -= 1;
+         }
+         Ok(())
+     }
+@@ -1248,18 +1258,11 @@ impl CommandBuffer {
+         self.inner.queue.is(queue)
+     }
+ 
+-    /// Waits for a change of `state`, counted among its waiters while it waits.
+-    fn wait<'a>(&self, mut state: MutexGuard<'a, CbState>) -> MutexGuard<'a, CbState> {
+-        state.waiters += 1;
+-        let mut state = (self.inner.changed.wait(state)).unwrap_or_else(PoisonError::into_inner);
+-        state.waiters -= 1;
+-        state
+-    }
+-
+     /// For the device tests: the threads waiting on its status.
+     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+     pub(crate) fn waiters(&self) -> usize {
+-        self.state().waiters
++        let state = self.state();
++        state.schedule_waiters + state.completion_waiters
+     }
+ 
+     /// `status`.
+@@ -2840,7 +2843,9 @@ impl CbInner {
+         let before = self.queue.last_scheduled.fetch_max(now, Relaxed);
+         state.times.kernel_start = state.times.kernel_start.max(before);
+         state.times.kernel_end = now;
+-        self.changed.notify_all();
++        if state.scheduled_ran && state.schedule_waiters > 0 {
++            self.scheduled.notify_all();
++        }
+     }
+ 
+     /// Ended while enqueued and not committed: the commit ends it with `error`.
+@@ -2882,8 +2887,11 @@ pub(crate) fn run_scheduled(inner: Arc<CbInner>, handlers: Vec<Handler>) {
+     impl Drop for Running {
+         fn drop(&mut self) {
+             IN_SCHEDULED_HANDLER.set(false);
+-            lock(&self.0.state).scheduled_ran = true;
+-            self.0.changed.notify_all();
++            let mut state = lock(&self.0.state);
++            state.scheduled_ran = true;
++            if state.schedule_waiters > 0 {
++                self.0.scheduled.notify_all();
++            }
+         }
+     }
+     let running = Running(Arc::clone(&inner));
+@@ -2982,7 +2990,9 @@ pub(crate) fn retire(
+         };
+         state.error = error;
+         inner.queue.recent.retired(state.recent, error);
+-        inner.changed.notify_all();
++        if !state.scheduled_ran && state.schedule_waiters > 0 {
++            inner.scheduled.notify_all();
++        }
+         (state.stamps.take(), stages, trace_scheduled)
+     };
+     let Gpu {
+@@ -3075,7 +3085,9 @@ pub(crate) fn retire(
+ fn finish(inner: &CbInner) {
+     let mut state = lock(&inner.state);
+     state.finished = true;
+-    inner.changed.notify_all();
++    if state.completion_waiters > 0 {
++        inner.finished.notify_all();
++    }
+ }
+ 
+ /// The writes `segments` recorded of textures over a Managed buffer's device copy in an image of
+diff --git a/crates/metal2vulkan-runtime/src/tests/command.rs b/crates/metal2vulkan-runtime/src/tests/command.rs
+index a088ada4339be8011b6813e80ee77d965f3a135d..112a04aae9bb84274d24cb676fbd3b3ed9c25914 100644
+--- a/crates/metal2vulkan-runtime/src/tests/command.rs
++++ b/crates/metal2vulkan-runtime/src/tests/command.rs
+@@ -3836,8 +3836,22 @@ pub(crate) mod on_device {
+                     "{name}"
+                 );
+             }
+-            enqueued.commit().expect("a commit");
+-            finished(name, &enqueued);
++            // An abandoned buffer retires without being scheduled. Both waits must still end.
++            thread::scope(|scope| {
++                let scheduled = scope.spawn(|| enqueued.wait_until_scheduled());
++                let completed = scope.spawn(|| enqueued.wait_until_completed());
++                within(name, || enqueued.waiters() == 2);
++                enqueued.commit().expect("a commit");
++                within(name, || scheduled.is_finished() && completed.is_finished());
++                scheduled
++                    .join()
++                    .expect("scheduled waiter")
++                    .expect("scheduled");
++                completed
++                    .join()
++                    .expect("completion waiter")
++                    .expect("completed");
++            });
+             assert_eq!(enqueued.error(), Some(CommandBufferError::NotRun), "{name}");
+             let mut lines = log.lines();
+             lines.sort();
+@@ -5881,9 +5895,8 @@ pub(crate) mod on_device {
+         });
+     }
+ 
+-    /// A thread that waits for a command buffer not yet enqueued or committed wakes as its status
+-    /// changes: its enqueue and commit find the waiter and wake it, and the wait returns once the
+-    /// command buffer completed, its write done.
++    /// Both kinds of wait can begin before enqueue and commit. Each returns once its own
++    /// condition holds, and the write is visible after completion.
+     #[test]
+     fn every_device_wakes_a_wait_begun_before_the_commit() {
+         each_device(Label::CommandWaitBeforeCommit, |name, _, device| {
+@@ -5892,10 +5905,33 @@ pub(crate) mod on_device {
+             let queue = queue(&device);
+             let command_buffer = queue.command_buffer().expect("a command buffer");
+             fill(&command_buffer, &written, 7);
++            let park = Arc::new(std::sync::Barrier::new(2));
++            let parked = Arc::clone(&park);
++            command_buffer
++                .add_completed_handler(move |_| {
++                    parked.wait();
++                    parked.wait();
++                })
++                .expect("a handler");
+             thread::scope(|scope| {
+                 let waiter = scope.spawn(|| command_buffer.wait_until_completed());
+-                within(name, || command_buffer.waiters() == 1);
++                let scheduled = scope.spawn(|| command_buffer.wait_until_scheduled());
++                within(name, || command_buffer.waiters() == 2);
++                command_buffer.enqueue().expect("enqueue");
+                 command_buffer.commit().expect("a commit");
++                park.wait();
++                let mut release = Release::of(&park);
++                within(name, || scheduled.is_finished());
++                assert_eq!(
++                    command_buffer.waiters(),
++                    1,
++                    "{name}: completion still waits"
++                );
++                release.now();
++                scheduled
++                    .join()
++                    .expect("scheduled waiter")
++                    .expect("scheduled");
+                 (waiter.join().expect("the waiter")).expect("the wait");
+             });
+             assert_eq!(

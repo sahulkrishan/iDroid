@@ -3,7 +3,6 @@
 package dev.idroid.panel;
 
 import android.app.Activity;
-import android.app.AlertDialog;
 import android.content.Context;
 import android.content.SharedPreferences;
 import android.os.Build;
@@ -74,7 +73,7 @@ final class ExitReport {
             id = p.getString(KEY, null);
             text = id == null ? null : format(a, p);
         }
-        AlertDialog.Builder dialog = Dialogs.builder(a).setTitle(R.string.exit_title)
+        Dialogs.Builder dialog = Dialogs.builder(a).setTitle(R.string.exit_title)
                 .setNegativeButton(android.R.string.cancel, null);
         if (text == null) dialog.setMessage(R.string.exit_empty);
         else dialog.setMessage(text)
@@ -84,7 +83,7 @@ final class ExitReport {
                         if (id.equals(prefs(a).getString(KEY, null))) prefs(a).edit().clear().apply();
                     }
                 });
-        AlertDialog shown = dialog.show();
+        Dialogs.Modal shown = dialog.show();
         // "Clear" deletes the stored report; the share action stays accent-coloured.
         Dialogs.tint(shown, android.content.DialogInterface.BUTTON_NEUTRAL, R.color.error);
     }

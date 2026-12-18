@@ -3,6 +3,7 @@
 package main
 
 import (
+	"encoding/binary"
 	"net"
 	"os"
 	"path/filepath"
@@ -364,5 +365,59 @@ func TestSyncMacEthernetSelectsActiveSource(t *testing.T) {
 	}
 	if got := readServices(t, path)["S1"].(map[string]any)["IPv4"]; !reflect.DeepEqual(got, wantFallback) {
 		t.Fatalf("fallback not selected: got %v, want %v", got, wantFallback)
+	}
+}
+
+func TestReadMacIPv4PublishedFlags(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		flags       uint32
+		wantDefault bool
+	}{
+		{"legacy-default", 1, true},
+		{"legacy-no-default", 0, false},
+		{"wifi-metadata-default", 0x0727, true},
+		{"vpn-metadata-without-default", 0x0864, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			record := append([]byte(nil), testV4[16:]...)
+			binary.BigEndian.PutUint32(record[12:16], tc.flags)
+			root, path := macNetFixture(t, map[string]any{"ConfigMethod": "DHCP"}, record)
+			before, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := readMacIPv4(filepath.Dir(root), nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if (got != nil) != tc.wantDefault {
+				t.Fatalf("route flags %#x: accepted=%t, want=%t", tc.flags, got != nil, tc.wantDefault)
+			}
+			if err := syncMacEthernetWithSource(root, nil); err != nil {
+				t.Fatal(err)
+			}
+			if !tc.wantDefault {
+				if after, err := os.ReadFile(path); err != nil || string(after) != string(before) {
+					t.Fatal("metadata-only route changed macOS preferences")
+				}
+			} else if got := readServices(t, path)["S1"].(map[string]any)["IPv4"].(map[string]any)["Addresses"]; !reflect.DeepEqual(got, []any{"192.168.1.105"}) {
+				t.Fatalf("default metadata address not installed: %v", got)
+			}
+		})
+	}
+}
+
+func TestReadMacIPv4SkipsMetadataOnlyBeforeDefault(t *testing.T) {
+	records := append([]byte(nil), testV4...)
+	binary.BigEndian.PutUint32(records[12:16], 0x0864)
+	binary.BigEndian.PutUint32(records[28:32], 0x0727)
+	root, _ := macNetFixture(t, map[string]any{"ConfigMethod": "DHCP"}, records)
+	got, err := readMacIPv4(filepath.Dir(root), func() net.IP { return net.IPv4(10, 0, 0, 9) })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got == nil || !got.addr.Equal(net.IPv4(192, 168, 1, 105)) {
+		t.Fatalf("metadata-only candidate displaced the published default: %#v", got)
 	}
 }

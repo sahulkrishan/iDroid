@@ -1,0 +1,147 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: cao5555 <cao5555@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 16:15:56 +0800
+Subject: [PATCH] Runtime: keep declared Shared heap coherence on Mali driver
+ 0x0c401000
+
+Add DriverBug::DeclaredSharedHeapCoherence scoped strictly to ARM_PROPRIETARY
+0x0c401000..0x0c401001 with range unit test
+mali_declared_shared_heap_coherence_bug_range, and bump RUNTIME_VERSION 2627 ->
+2628 for the changed submission coherence behavior. Leaves direct host-pointer
+imports and all other non-coherent devices completely unchanged.
+
+Upstream-Status: Pending
+Signed-off-by: cao5555 <cao5555@users.noreply.github.com>
+---
+ crates/metal2vulkan-runtime/src/command.rs         | 13 +++++++++++--
+ crates/metal2vulkan-runtime/src/device.rs          |  6 ++++++
+ crates/metal2vulkan-runtime/src/driver_bugs.rs     | 12 ++++++++++++
+ crates/metal2vulkan-runtime/src/floor.rs           |  4 ++++
+ .../metal2vulkan-runtime/src/tests/driver_bugs.rs  | 14 ++++++++++++++
+ crates/metal2vulkan/src/cache/mod.rs               |  2 +-
+ 6 files changed, 48 insertions(+), 3 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/command.rs b/crates/metal2vulkan-runtime/src/command.rs
+index ad2fbf54acbd78872a385fb8d7b3bc22df233057..1173c807923a580e2e96a9e8fd4a81a99f81cd2e 100644
+--- a/crates/metal2vulkan-runtime/src/command.rs
++++ b/crates/metal2vulkan-runtime/src/command.rs
+@@ -2016,8 +2016,17 @@ impl Building {
+     /// through addresses alone (`crate::coherence`).
+     pub(crate) fn declare_heap(&mut self, heap: &Arc<Block>) {
+         self.keep_block(heap);
+-        if let Some(held) = self.coherence() {
+-            held.heap(heap.memory.id);
++        let is_import = matches!(
++            heap.memory.own,
++            Some(crate::memory::Own::Import {
++                vk_mapped: true,
++                ..
++            })
++        );
++        if !self.device.core().keep_declared_shared_heap_coherence || is_import {
++            if let Some(held) = self.coherence() {
++                held.heap(heap.memory.id);
++            }
+         }
+     }
+ 
+diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
+index 99e45e1b0278b3dbd1402cc3cdbbdeecf3b9e5d1..5bf1cf7286b3b551cc3f3fcaa951b8eed3485a30 100644
+--- a/crates/metal2vulkan-runtime/src/device.rs
++++ b/crates/metal2vulkan-runtime/src/device.rs
+@@ -335,6 +335,9 @@ pub(crate) struct Core {
+     /// `DriverBug::OptimalColorAfbc` applies to this device's driver: 2D single-sample colour
+     /// `OPTIMAL` images probe `EXTENDED_USAGE | MUTABLE_FORMAT | STORAGE` to keep them off AFBC.
+     pub(crate) avoid_optimal_color_afbc: bool,
++    /// `DriverBug::DeclaredSharedHeapCoherence` applies to this device's driver: keep full cache
++    /// maintenance for runtime-allocated Shared heaps declared via `use_heap`.
++    pub(crate) keep_declared_shared_heap_coherence: bool,
+     /// `VK_EXT_device_fault`'s command, where device creation enabled it (where the device lists
+     /// it): a lost device's fault report, read once, at its first loss (`crate::fault`).
+     pub(crate) fault: Option<ash::ext::device_fault::Device>,
+@@ -1276,6 +1279,9 @@ impl Device {
+             avoid_optimal_color_afbc: capabilities
+                 .driver_bugs
+                 .contains(&floor::DriverBug::OptimalColorAfbc),
++            keep_declared_shared_heap_coherence: capabilities
++                .driver_bugs
++                .contains(&floor::DriverBug::DeclaredSharedHeapCoherence),
+             fault,
+             mesh,
+             indirect,
+diff --git a/crates/metal2vulkan-runtime/src/driver_bugs.rs b/crates/metal2vulkan-runtime/src/driver_bugs.rs
+index f0d162ff8541dc829bbc97a6bc9df18fee5f8c7a..dbd790da77c83f6f774289caa7c8501bbe8972e8 100644
+--- a/crates/metal2vulkan-runtime/src/driver_bugs.rs
++++ b/crates/metal2vulkan-runtime/src/driver_bugs.rs
+@@ -81,6 +81,18 @@ const ROWS: &[Row] = rows! {
+         repro: "https://github.com/tiann/iDroid/pull/2258",
+         dies: "mali_optimal_color_afbc_bug_range",
+     },
++    // ARM Mali proprietary driver (tested on Immortalis-G925 / XRing O1, driverVersion
++    // 0x0c401000, Android 17): skipping cache maintenance on runtime-allocated Shared MTLHeaps
++    // declared via use_heap produces flashing black tiles during rapid System Settings scrolling.
++    // Keep full cache maintenance for non-import Shared heaps on this driver version alone while
++    // leaving direct host imports and all other non-coherent devices unchanged.
++    DriverBug {
++        bug: DriverBug::DeclaredSharedHeapCoherence,
++        driver: vk::DriverId::ARM_PROPRIETARY,
++        versions: 0x0c40_1000..0x0c40_1001,
++        repro: "https://github.com/tiann/iDroid/pull/2258",
++        dies: "mali_declared_shared_heap_coherence_bug_range",
++    },
+ };
+ 
+ /// The bugs of the rows that apply to a driver of ID `driver` at version `version`, in the table's
+diff --git a/crates/metal2vulkan-runtime/src/floor.rs b/crates/metal2vulkan-runtime/src/floor.rs
+index a4b1703f9f2e292179713704cc8500d2f381a34e..6a7c9a59a2e7fa8a748ab1932883a1e6a30a2a45 100644
+--- a/crates/metal2vulkan-runtime/src/floor.rs
++++ b/crates/metal2vulkan-runtime/src/floor.rs
+@@ -1335,6 +1335,10 @@ pub enum DriverBug {
+     /// EXTENDED_USAGE | STORAGE` via `ImageQuery` for formats that natively support
+     /// `STORAGE_IMAGE` to keep those images uncompressed without violating view usage rules.
+     OptimalColorAfbc,
++    /// Runtime-allocated non-coherent Shared heaps declared via `use_heap` require full cache
++    /// maintenance during rapid compositing/scrolling; direct host-pointer imports keep
++    /// declaration tracking unchanged.
++    DeclaredSharedHeapCoherence,
+ }
+ 
+ /// No Metal counterpart: one item of the floor that a device lacks.
+diff --git a/crates/metal2vulkan-runtime/src/tests/driver_bugs.rs b/crates/metal2vulkan-runtime/src/tests/driver_bugs.rs
+index c90ff94912ecc9e3d1700b2796ba5e2a4b70e1bb..8ec2983f72453c07dfb83befd601d5e5cf73682d 100644
+--- a/crates/metal2vulkan-runtime/src/tests/driver_bugs.rs
++++ b/crates/metal2vulkan-runtime/src/tests/driver_bugs.rs
+@@ -64,6 +64,20 @@ fn mali_optimal_color_afbc_bug_range() {
+     );
+ }
+ 
++/// The ARM Mali declared-shared-heap row applies only to ARM's proprietary driver at `0x0c40_1000`
++/// and dies at `0x0c40_1001`, leaving Mali-G52/G715 and all other drivers untouched.
++#[test]
++fn mali_declared_shared_heap_coherence_bug_range() {
++    let mali = vk::DriverId::ARM_PROPRIETARY;
++    assert_eq!(applying_to(mali, 0x0c40_0fff), Vec::<DriverBug>::new());
++    assert!(applying_to(mali, 0x0c40_1000).contains(&DriverBug::DeclaredSharedHeapCoherence));
++    assert_eq!(applying_to(mali, 0x0c40_1001), Vec::<DriverBug>::new());
++    assert_eq!(
++        applying_to(vk::DriverId::MESA_PANVK, 0x0c40_1000),
++        Vec::<DriverBug>::new()
++    );
++}
++
+ /// Every device of the cfg's kind holds the rows of its driver: the pipeline-library row and no
+ /// graphics pipeline libraries where Vulkan names AMD's open-source driver, and no row elsewhere.
+ /// Its capabilities line is printed, for the leg's log.
+diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
+index 92c5d2f5440199c069820f272a728a004e1275a0..6c752cc88ccc166b430c39efeb2a22891d02d3ec 100644
+--- a/crates/metal2vulkan/src/cache/mod.rs
++++ b/crates/metal2vulkan/src/cache/mod.rs
+@@ -93,7 +93,7 @@ pub const ARTIFACT_FORMAT_VERSION: u32 = 633;
+ /// changes no behaviour, and then updates that hash alone with the commit saying why, or changes
+ /// behaviour and also bumps this version. The commit that bumps it says what changed; this comment
+ /// keeps no history.
+-pub const RUNTIME_VERSION: u32 = 2627;
++pub const RUNTIME_VERSION: u32 = 2628;
+ 
+ /// Writes a digest as lowercase hex.
+ pub(crate) fn write_hex(f: &mut fmt::Formatter<'_>, name: &str, hash: &Hash256) -> fmt::Result {

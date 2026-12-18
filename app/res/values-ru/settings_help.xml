@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<resources>
+    <string name="settings_advanced_graphics">Расширенная графика</string>
+    <string name="settings_developer_diagnostics">Диагностика разработчика</string>
+    <string name="settings_help_button">Справка для %1$s</string>
+    <string name="settings_refresh_help">Авто следует частоте обновления, разрешённой Android. Ограничение 60 Гц или 30 Гц может сэкономить энергию, но сделает движение менее плавным. Изменения вступают в силу при следующем запуске гостевой системы.</string>
+    <string name="settings_turnip_help">Этот параметр применяется только когда iDroid использует драйвер Turnip. Если вы видите чёрные точки или искажённую графику, выберите Безопасный (без UBWC) и перезапустите гостевую систему.</string>
+    <string name="settings_logs_help">Нажмите «Поделиться журналами», чтобы создать ZIP-файл на этом устройстве и выбрать, куда его отправить. Файл может содержать детали устройства, имена файлов и отчёты о сбоях. Проверьте на личную информацию перед публикацией. ZIP может включать последние 64 КиБ предыдущего журнала загрузки.</string>
+</resources>

@@ -1,0 +1,72 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Catalin Stochita <stochitacatalin@gmail.com>
+Date: Tue, 15 Dec 2026 18:28:45 +0200
+Subject: [PATCH] Keep the ordered-input variant where the bare one needs
+ dual-source blending
+
+A render pipeline is made in two forms: the variant whose fragment function reads its colours in place through input attachments, and the bare one without them. On a BGR10_XR attachment whose blend the shader computes over the in-place read, the bare form falls back to Vulkan's blend at link time, which reads a second output (SRC1_COLOR) and needs dualSrcBlend. On a device without it (ARM's Mali-G78) the bare form's refusal (DualSourceBlending) took the whole pipeline with it, though the in-place variant had linked: Core Animation's fixed_frag_lph_cph was refused, and backboardd aborted.
+
+Where the bare form is refused for exactly that (a BGR10_XR attachment, DualSourceBlending, needing DualSrcBlend), keep the in-place variant alone, as for a lowering only the in-place form takes. Every other refusal of the bare form still refuses the pipeline.
+
+Upstream-Status: Pending
+Signed-off-by: Catalin Stochita <stochitacatalin@gmail.com>
+---
+ crates/metal2vulkan-runtime/src/render.rs | 38 ++++++++++++++++++++++-
+ 1 file changed, 37 insertions(+), 1 deletion(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/render.rs b/crates/metal2vulkan-runtime/src/render.rs
+index 17851a4df734a3866e54e6142146aa16604941d5..a2d2159ff07abc45392a063a523c18329d4ac700 100644
+--- a/crates/metal2vulkan-runtime/src/render.rs
++++ b/crates/metal2vulkan-runtime/src/render.rs
+@@ -2506,6 +2506,38 @@ fn is_in_place_only_refusal(error: &Error) -> bool {
+             ))
+ }
+ 
++// The ordered input variant already linked. Without that input, BGR10_XR
++// falls back to fixed-function blending at link time and may need SRC1_COLOR.
++// Keep the ordered variant alone, just as for an input-only lowering.
++fn bare_needs_dual_source(error: &metal2vulkan::error::Error) -> bool {
++    use metal2vulkan::device::VkFeature;
++    use metal2vulkan::error::{Capability, Feature, Needs};
++    let metal2vulkan::error::Error::Unsupported(u) = error else {
++        return false;
++    };
++    u.attachment_format == Some(metal2vulkan::metal::PixelFormat::BGR10XR)
++        && u.feature == Feature::DualSourceBlending
++        && u.needs == Needs::AnyOf(vec![vec![Capability::Feature(VkFeature::DualSrcBlend)]])
++}
++
++#[test]
++fn bare_dual_source_is_specific_to_bgr10() {
++    use metal2vulkan::device::VkFeature;
++    use metal2vulkan::error::{Capability, Feature, Unsupported};
++    use metal2vulkan::metal::PixelFormat;
++    let mut refusal = Unsupported::needs(
++        Feature::DualSourceBlending,
++        Capability::Feature(VkFeature::DualSrcBlend),
++    );
++    assert!(!bare_needs_dual_source(&refusal.clone().into()));
++    refusal.attachment_format = Some(PixelFormat::BGRA10XR);
++    assert!(!bare_needs_dual_source(&refusal.clone().into()));
++    refusal.attachment_format = Some(PixelFormat::BGR10XR);
++    assert!(bare_needs_dual_source(&refusal.clone().into()));
++    refusal.feature = Feature::Format;
++    assert!(!bare_needs_dual_source(&refusal.into()));
++}
++
+ impl RenderCompiled {
+     /// The translation of `lowered`, a descriptor whose `Function` stages are lowered
+     /// ([`lower_stages`], [`recorded`]) for `content` ([`content`](Self::content)), its fragment
+@@ -2532,7 +2564,11 @@ impl RenderCompiled {
+                     let compiled = translating(core, of, || {
+                         translator.compile_render_pipeline(&bare, budget)
+                     });
+-                    Some(compiled.map_err(Error::translation)?)
++                    match compiled {
++                        Ok(pipeline) => Some(pipeline),
++                        Err(error) if bare_needs_dual_source(&error) => None,
++                        Err(error) => return Err(Error::translation(error)),
++                    }
+                 }
+                 Err(error) if is_in_place_only_refusal(&error) => None,
+                 Err(error) => return Err(error),

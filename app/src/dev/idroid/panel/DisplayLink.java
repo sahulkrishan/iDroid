@@ -100,6 +100,11 @@ final class DisplayLink {
         return LOADED && view == owner && onScreenNative();
     }
 
+    /** The physical display's live presented refresh rate (bounded by its active mode), for ADPF targets. */
+    static void displayRefreshRate(int displayId, float modeHz, float liveHz, boolean capped) {
+        if (LOADED && (modeHz > 0f || liveHz > 0f)) setDisplayRefreshRate(displayId, modeHz, liveHz, capped);
+    }
+
     /**
      * Called from the link's thread when the pictures' size is new (its first, or another);
      * the panel lays out again by it. The main thread's, where there is one to post to.
@@ -159,6 +164,8 @@ final class DisplayLink {
 
     private static native void setCursorPos(
             int x, int y, int w, int h, int panelW, int panelH, boolean visible);
+
+    private static native void setDisplayRefreshRate(int displayId, float modeHz, float liveHz, boolean capped);
 
     private DisplayLink() {}
 }

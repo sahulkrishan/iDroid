@@ -1,26 +1,11 @@
 <!doctype html>
-<html lang="en" data-lang="en">
+<html lang="en">
 <head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>iDroid — Open an app. You're in iOS.</title>
-<meta name="description" content="Run iOS on your Android phone without flashing: iDroid is an ordinary app that boots iOS in under a minute, at native speed and up to 120 FPS.">
-<meta name="theme-color" content="#000000">
-<link rel="icon" href="idroid-logo.svg" type="image/svg+xml">
-<link rel="canonical" href="https://idroid.run/">
-<meta property="og:type" content="website">
-<meta property="og:url" content="https://idroid.run/">
-<meta property="og:title" content="iDroid — iOS, running natively on Android">
-<meta property="og:description" content="No flashing, keep your Android. Open the app and you are in iOS: native speed, up to 120 FPS.">
-<meta property="og:site_name" content="iDroid">
-<meta property="og:locale" content="en_US">
-<meta property="og:locale:alternate" content="zh_CN">
-<meta name="twitter:card" content="summary">
-<meta name="twitter:title" content="iDroid — iOS, running natively on Android">
-<meta name="twitter:description" content="No flashing, keep your Android. Open the app and you are in iOS: native speed, up to 120 FPS.">
-<meta name="robots" content="index, follow, max-snippet:-1">
-<link rel="alternate" type="text/plain" href="https://idroid.run/llms.txt" title="iDroid for language models (llms.txt)">
-<!-- The FAQ below is the page's own English FAQ: change the two together. -->
+<!--#head-->
+<title><span class="en">iDroid: Run iOS on Android natively, no root or flashing</span><span class="zh">iDroid：在安卓手机上原生运行 iOS，不刷机、不 root</span></title>
+<meta name="description" content="iDroid runs iOS on your Android phone inside an ordinary app: no flashing, no root, no emulator. Boots in under a minute, up to 120 FPS. Free and open source." data-zh-content="iDroid 是一个普通的 Android App，在你的安卓手机上原生运行 iOS：不刷机、不 root、不是模拟器。不到一分钟启动到主屏幕，最高 120 FPS，免费开源。">
+<!-- The build (scripts/build-site.py) adds the page's WebPage, its breadcrumbs and its FAQ
+     (from the questions below, in the page's language) to these. -->
 <script type="application/ld+json">
 {
  "@context": "https://schema.org",
@@ -42,7 +27,10 @@
    "url": "https://idroid.run/",
    "description": "iDroid runs an unmodified iOS system natively on an arm64 Android phone, inside an ordinary app: no flashing, no root and no CPU emulation. A small program, ikernel, stands in for Apple's XNU kernel.",
    "applicationCategory": "UtilitiesApplication",
-   "operatingSystem": "Android",
+   "operatingSystem": "Android 11 or later",
+   "softwareVersion": "{{version}}",
+   "datePublished": "2026-12-09",
+   "image": "https://idroid.run/og.jpg",
    "processorRequirements": "arm64 with LSE atomics",
    "memoryRequirements": "6 GB (8 GB recommended)",
    "storageRequirements": "50 GB",
@@ -58,365 +46,52 @@
    "author": {
     "@type": "Person",
     "name": "weishu",
-    "url": "https://github.com/tiann"
+    "url": "https://github.com/tiann",
+    "sameAs": [
+     "https://www.youtube.com/@weishu1024"
+    ]
+   },
+   "video": {
+    "@id": "https://idroid.run/#video"
    },
    "sameAs": [
     "https://github.com/tiann/iDroid"
    ]
   },
   {
-   "@type": "FAQPage",
-   "@id": "https://idroid.run/#faq",
-   "inLanguage": "en",
-   "mainEntity": [
-    {
-     "@type": "Question",
-     "name": "Does it change my Android system?",
-     "acceptedAnswer": {
-      "@type": "Answer",
-      "text": "No. There is no flashing and no root; iOS and its files live in the app's own storage, and uninstalling the app removes them. The one thing setup asks you to change is Android's limit on child processes, a setting that stays until you set it back."
-     }
-    },
-    {
-     "@type": "Question",
-     "name": "Is this an emulator?",
-     "acceptedAnswer": {
-      "@type": "Answer",
-      "text": "No. Nothing translates or interprets iOS's instructions: they run directly on your phone's processor, as they would on an iPhone. Only the kernel underneath is new."
-     }
-    },
-    {
-     "@type": "Question",
-     "name": "Does iDroid include Apple's software?",
-     "acceptedAnswer": {
-      "@type": "Answer",
-      "text": "No. iDroid contains no Apple firmware and no Apple code. The app downloads the firmware from Apple's own servers on your behalf; getting it and complying with its license is up to you."
-     }
-    },
-    {
-     "@type": "Question",
-     "name": "Is iDroid open source?",
-     "acceptedAnswer": {
-      "@type": "Answer",
-      "text": "Yes. All of iDroid's code is on GitHub: ikernel, the Android app, the firmware's preparation and the GPU path. Read how it works, build it yourself, report a problem or send a fix."
-     }
-    },
-    {
-     "@type": "Question",
-     "name": "Do I need to root my phone?",
-     "acceptedAnswer": {
-      "@type": "Answer",
-      "text": "No. iDroid is an ordinary app and every iOS process runs inside its sandbox, with its permissions. You do need to lift Android's limit on child processes once, in Developer options (Android 13 and later) or with ADB (Android 12)."
-     }
-    },
-    {
-     "@type": "Question",
-     "name": "Which phones can run it?",
-     "acceptedAnswer": {
-      "@type": "Answer",
-      "text": "An arm64 phone whose processor has LSE atomics, with Linux 5.13 or later (5.10 with PAC key control backported, 4.19 without PAuth), 6 GB of memory (8 GB recommended) and 50 GB of free storage. Support for 4 GB is experimental. Since version 0.3 the processor no longer needs PAuth, RCpc or JSCVT, so phones such as the Pixel 6 run it too. Hardware rendering needs Android 11 or later and a supported GPU. Other devices are not supported: CPU rendering can be chosen there, and is slow. Older cores without LSE atomics, such as Cortex-A53 and A73, are not supported."
-     }
-    },
-    {
-     "@type": "Question",
-     "name": "Why 50 GB of storage?",
-     "acceptedAnswer": {
-      "@type": "Answer",
-      "text": "The firmware is a whole phone's system: unpacked and prepared, iOS takes over 20 GB, and setup needs room for the download beside it while it works. With an IPSW file already on the phone there is nothing to download, and about 39 GB is enough."
-     }
-    },
-    {
-     "@type": "Question",
-     "name": "Is iDroid affiliated with Apple or Google?",
-     "acceptedAnswer": {
-      "@type": "Answer",
-      "text": "No. iDroid is an independent project, not affiliated with or endorsed by Apple or Google."
-     }
-    }
-   ]
+   "@type": "VideoObject",
+   "@id": "https://idroid.run/#video",
+   "name": "iOS 27.2 running on Android in an ordinary app",
+   "description": "iOS 27.2 running on an Android phone inside iDroid, an ordinary app: no root and no bootloader unlock.",
+   "thumbnailUrl": "https://i.ytimg.com/vi/Af5EwiU-crM/hqdefault.jpg",
+   "uploadDate": "2026-12-09T18:10:13-08:00",
+   "duration": "PT58S",
+   "contentUrl": "https://www.youtube.com/shorts/Af5EwiU-crM",
+   "embedUrl": "https://www.youtube.com/embed/Af5EwiU-crM"
   }
  ]
 }
 </script>
-<link rel="stylesheet" href="phone.css">
-<script src="phone.js" defer></script>
-<style>
-:root {
-  --bg: #050605;
-  --bg2: #0c0f0d;
-  --card: #111512;
-  --line: #1f2621;
-  --text: #e9eeea;
-  --muted: #9aa59d;
-  --green: #3ddc84;
-  --green-dim: #1f6b42;
-  --radius: 18px;
-  --max: 1120px;
-  color-scheme: dark;
-}
-* { box-sizing: border-box; }
-html { scroll-behavior: smooth; }
-body {
-  margin: 0;
-  background: var(--bg);
-  color: var(--text);
-  font: 17px/1.6 system-ui, -apple-system, "Segoe UI", Roboto, "PingFang SC", "Noto Sans SC", "Microsoft YaHei", sans-serif;
-  -webkit-font-smoothing: antialiased;
-}
-a { color: var(--green); text-decoration: none; }
-a:hover { text-decoration: underline; }
-code, .mono { font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace; font-size: .9em; }
-code { background: #17201a; border: 1px solid var(--line); border-radius: 6px; padding: 1px 6px; }
-
-/* language switch: elements carry both languages, one is hidden */
-[data-lang="en"] .zh, [data-lang="zh"] .en { display: none !important; }
-[data-lang="zh"] body { letter-spacing: .01em; }
-
-.wrap { max-width: var(--max); margin: 0 auto; padding: 0 24px; }
-
-/* nav */
-nav {
-  position: sticky; top: 0; z-index: 10;
-  background: rgba(5, 6, 5, .78);
-  backdrop-filter: saturate(160%) blur(14px);
-  -webkit-backdrop-filter: saturate(160%) blur(14px);
-  border-bottom: 1px solid var(--line);
-}
-nav .wrap { display: flex; align-items: center; gap: 28px; height: 60px; }
-.brand { display: flex; align-items: center; gap: 10px; color: var(--text); font-weight: 700; font-size: 18px; }
-.brand:hover { text-decoration: none; }
-.brand img { width: 30px; height: 30px; }
-nav .links { display: flex; gap: 22px; margin-left: auto; font-size: 15px; }
-nav .links a { color: var(--muted); }
-nav .links a:hover { color: var(--text); text-decoration: none; }
-.ghi { width: 16px; height: 16px; fill: currentColor; vertical-align: -2px; margin-right: 6px; }
-.btn .ghi { margin-right: 0; }
-.lang {
-  border: 1px solid var(--line); background: transparent; color: var(--text);
-  border-radius: 999px; padding: 4px 12px; font: inherit; font-size: 14px; cursor: pointer;
-}
-.lang:hover { border-color: var(--green-dim); }
-
-/* hero */
-.hero { position: relative; overflow: hidden; padding: 88px 0 72px; }
-.hero::before {
-  content: ""; position: absolute; inset: -40% -10% auto auto; width: 900px; height: 900px;
-  background: radial-gradient(closest-side, rgba(61, 220, 132, .16), transparent 70%);
-  pointer-events: none;
-}
-.hero .wrap { display: grid; grid-template-columns: 1.15fr .85fr; gap: 56px; align-items: center; position: relative; }
-.badge {
-  display: inline-flex; align-items: center; gap: 8px;
-  border: 1px solid var(--line); background: var(--bg2); color: var(--muted);
-  border-radius: 999px; padding: 5px 14px 5px 10px; font-size: 14px;
-}
-.badge i { width: 8px; height: 8px; border-radius: 50%; background: #f5b83d; box-shadow: 0 0 10px #f5b83d; }
-h1 { font-size: clamp(40px, 6vw, 68px); line-height: 1.05; letter-spacing: -.03em; margin: 22px 0 20px; }
-[data-lang="zh"] h1 { letter-spacing: 0; line-height: 1.15; }
-h1 em { font-style: normal; color: var(--green); }
-.lede { font-size: 20px; color: var(--muted); max-width: 34em; margin: 0 0 32px; }
-.lede b { color: var(--text); font-weight: 650; font-size: 1.15em; line-height: 2; }
-.cta { display: flex; flex-wrap: wrap; gap: 12px; }
-.btn {
-  display: inline-flex; align-items: center; gap: 8px;
-  padding: 12px 22px; border-radius: 12px; font-weight: 600; font-size: 16px;
-  border: 1px solid var(--line); color: var(--text); background: var(--bg2);
-}
-.btn:hover { text-decoration: none; border-color: var(--green-dim); }
-.btn.primary { background: var(--green); color: #04140a; border-color: var(--green); }
-.btn.primary:hover { filter: brightness(1.08); }
-.nots { display: flex; flex-wrap: wrap; gap: 10px 22px; margin-top: 30px; color: var(--muted); font-size: 15px; }
-.nots span::before { content: "✓"; color: var(--green); margin-right: 8px; font-weight: 700; }
-
-/* phone */
-.phone {
-  justify-self: center; width: min(300px, 70vw); aspect-ratio: 9 / 19.5;
-  border-radius: 46px; padding: 12px; position: relative;
-  background: linear-gradient(145deg, #2a312c, #0d100e 60%);
-  box-shadow: 0 0 0 1px #2c352f, 0 40px 80px -20px rgba(0, 0, 0, .8), 0 0 120px -30px rgba(61, 220, 132, .35);
-}
-.phone .screen {
-  width: 100%; height: 100%; border-radius: 36px; background: #000; overflow: hidden;
-  display: grid; place-items: center; position: relative;
-}
-.phone .screen::before {
-  content: ""; position: absolute; top: 12px; left: 50%; translate: -50% 0;
-  width: 12px; height: 12px; border-radius: 50%; background: #111; box-shadow: inset 0 0 0 2px #1b1b1b; z-index: 20;
-}
-.phone .screen > img { width: 92%; }
-
-/* stats */
-.stats { border-top: 1px solid var(--line); border-bottom: 1px solid var(--line); background: var(--bg2); }
-.stats .wrap { display: grid; grid-template-columns: repeat(4, 1fr); }
-.stat { padding: 30px 24px; border-left: 1px solid var(--line); }
-.stat:first-child { border-left: 0; padding-left: 0; }
-.stat .n { font-size: 34px; font-weight: 700; letter-spacing: -.02em; }
-.stat .n small { font-size: 18px; color: var(--muted); font-weight: 600; margin-left: 2px; }
-.stat .l { color: var(--muted); font-size: 15px; line-height: 1.45; }
-
-/* sections */
-section { padding: 96px 0; }
-.eyebrow { color: var(--green); font-weight: 600; font-size: 14px; letter-spacing: .12em; text-transform: uppercase; }
-h2 { font-size: clamp(30px, 4vw, 44px); line-height: 1.12; letter-spacing: -.02em; margin: 10px 0 16px; }
-[data-lang="zh"] h2 { letter-spacing: 0; }
-.sub { color: var(--muted); font-size: 19px; max-width: 40em; margin: 0 0 48px; }
-
-/* highlights */
-.hl { display: grid; grid-template-columns: 1fr 1fr; gap: 20px; margin-top: 40px; }
-.hlcard {
-  border-radius: 22px; padding: 34px; border: 1px solid var(--line);
-  background: radial-gradient(120% 90% at 0% 0%, rgba(61, 220, 132, .13), transparent 55%), var(--card);
-}
-.hlhead { display: flex; align-items: center; gap: 14px; margin-bottom: 14px; }
-.hlhead .ic {
-  width: 46px; height: 46px; flex: none; border-radius: 12px; display: grid; place-items: center;
-  background: rgba(61, 220, 132, .14); color: var(--green); font-size: 22px;
-}
-.hlcard h3 { margin: 0; font-size: 24px; letter-spacing: -.01em; }
-.hlcard p { color: var(--muted); margin: 0 0 18px; }
-.ticks { list-style: none; padding: 0; margin: 0; }
-.ticks li { padding: 7px 0 7px 28px; position: relative; border-top: 1px solid var(--line); }
-.ticks li::before { content: "✓"; position: absolute; left: 2px; color: var(--green); font-weight: 700; }
-.fine { color: var(--muted); font-size: 14px; margin: 18px 0 0; }
-
-/* stack diagram */
-.stackcmp { display: grid; grid-template-columns: 1fr 1fr; gap: 28px; }
-.stack { border: 1px solid var(--line); border-radius: var(--radius); padding: 22px; background: var(--bg2); }
-.stack h3 { margin: 0 0 16px; font-size: 16px; color: var(--muted); font-weight: 600; }
-.layer {
-  border-radius: 12px; padding: 13px 16px; margin-top: 8px; font-weight: 600;
-  display: flex; justify-content: space-between; align-items: baseline; gap: 12px;
-  background: #151a16; border: 1px solid var(--line);
-}
-.layer > span { white-space: nowrap; }
-.layer small { color: var(--muted); font-weight: 400; font-size: 14px; text-align: right; }
-.layer.ios { background: #16181c; }
-.layer.swap { border-color: var(--green); background: rgba(61, 220, 132, .09); color: var(--green); }
-.layer.swap small { color: #8fd8ae; }
-.layer.dim { color: var(--muted); }
-
-/* cards */
-.grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 20px; }
-.card { background: var(--card); border: 1px solid var(--line); border-radius: var(--radius); padding: 28px; }
-.card .ic {
-  width: 42px; height: 42px; border-radius: 11px; display: grid; place-items: center;
-  background: rgba(61, 220, 132, .1); color: var(--green); margin-bottom: 16px; font-size: 20px;
-}
-.card h3 { margin: 0 0 8px; font-size: 20px; }
-.card p { margin: 0; color: var(--muted); }
-
-/* steps */
-.steps { list-style: none; padding: 0; margin: 0; display: grid; grid-template-columns: repeat(5, 1fr); gap: 16px; counter-reset: s; }
-.steps li { background: var(--card); border: 1px solid var(--line); border-radius: var(--radius); padding: 22px; counter-increment: s; }
-.steps li::before {
-  content: counter(s); display: grid; place-items: center; width: 30px; height: 30px; border-radius: 50%;
-  background: var(--green); color: #04140a; font-weight: 700; font-size: 15px; margin-bottom: 14px;
-}
-.steps h3 { margin: 0 0 6px; font-size: 17px; }
-.steps p { margin: 0; color: var(--muted); font-size: 15px; }
-
-/* requirements */
-.req { display: grid; grid-template-columns: 1fr 1fr; gap: 20px; }
-.req table { width: 100%; border-collapse: collapse; }
-.req td { padding: 12px 0; border-bottom: 1px solid var(--line); vertical-align: top; }
-.req td:first-child { color: var(--muted); width: 38%; padding-right: 16px; }
-.note { background: var(--card); border: 1px solid var(--line); border-radius: var(--radius); padding: 26px 28px; }
-.note h3 { margin: 0 0 10px; font-size: 18px; }
-.note p, .note li { color: var(--muted); }
-.note ul { padding-left: 20px; margin: 0; }
-.note li { margin: 4px 0; }
-
-/* faq */
-.faq details { border-bottom: 1px solid var(--line); padding: 18px 0; }
-.faq summary { cursor: pointer; font-weight: 600; font-size: 18px; list-style: none; display: flex; justify-content: space-between; gap: 16px; }
-.faq summary::-webkit-details-marker { display: none; }
-.faq summary::after { content: "+"; color: var(--green); font-size: 22px; line-height: 1; }
-.faq details[open] summary::after { content: "–"; }
-.faq details p { color: var(--muted); margin: 12px 0 0; max-width: 52em; }
-
-/* more works */
-.works { display: grid; grid-template-columns: repeat(3, 1fr); gap: 20px; }
-.work {
-  display: flex; flex-direction: column; color: var(--text);
-  background: var(--card); border: 1px solid var(--line); border-radius: var(--radius); padding: 28px;
-  transition: border-color .2s ease, transform .2s ease;
-}
-.work:hover { text-decoration: none; border-color: var(--green-dim); transform: translateY(-2px); }
-.work img { width: 52px; height: 52px; border-radius: 13px; margin-bottom: 18px; background: #fff; }
-.work h3 { margin: 0 0 4px; font-size: 21px; }
-.work .tag { color: var(--green); font-weight: 600; font-size: 15px; margin-bottom: 12px; }
-.work p { color: var(--muted); margin: 0 0 18px; font-size: 15.5px; flex: 1; }
-.work .go { color: var(--muted); font-size: 14px; }
-.work:hover .go { color: var(--green); }
-h2 .author { color: var(--text); border-bottom: 2px solid var(--green-dim); }
-h2 .author:hover { text-decoration: none; border-color: var(--green); }
-
-/* footer */
-footer { border-top: 1px solid var(--line); padding: 40px 0 56px; color: var(--muted); font-size: 14px; }
-footer .top { display: flex; align-items: center; justify-content: space-between; gap: 20px; margin-bottom: 18px; }
-footer p { margin: 6px 0; max-width: 60em; }
-
-/* motion */
-.reveal { opacity: 0; transform: translateY(14px); transition: opacity .6s ease, transform .6s ease; }
-.reveal.in { opacity: 1; transform: none; }
-@media (prefers-reduced-motion: reduce) {
-  html { scroll-behavior: auto; }
-  .reveal { opacity: 1; transform: none; transition: none; }
-}
-
-/* responsive */
-@media (max-width: 960px) {
-  .hero .wrap { grid-template-columns: 1fr; }
-  .stage { margin-top: 16px; }
-  .stats .wrap { grid-template-columns: repeat(2, 1fr); }
-  .stat:nth-child(3) { border-left: 0; padding-left: 0; }
-  .stat:nth-child(n+3) { border-top: 1px solid var(--line); }
-  .steps { grid-template-columns: 1fr 1fr; }
-  .req { grid-template-columns: 1fr; }
-  .works { grid-template-columns: 1fr; }
-}
-@media (max-width: 720px) {
-  nav .links a:not(.keep) { display: none; }
-  .hero { padding-top: 56px; }
-  .stackcmp, .grid, .hl { grid-template-columns: 1fr; }
-  .hlcard { padding: 26px; }
-  .steps { grid-template-columns: 1fr; }
-  section { padding: 72px 0; }
-}
-</style>
+<link rel="stylesheet" href="/phone.css">
+<script src="/phone.js" defer></script>
 </head>
 <body>
-<svg width="0" height="0" style="position:absolute" aria-hidden="true"><symbol id="gh-mark" viewBox="0 0 16 16"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"/></symbol></svg>
-
-<nav>
-  <div class="wrap">
-    <a class="brand" href="#"><img src="idroid-logo.svg" alt="">iDroid</a>
-    <div class="links">
-      <a href="#highlights"><span class="en">Why iDroid</span><span class="zh">亮点</span></a>
-      <a href="#how"><span class="en">How it works</span><span class="zh">原理</span></a>
-      <a href="#start"><span class="en">Get started</span><span class="zh">上手</span></a>
-      <a href="#requirements"><span class="en">Requirements</span><span class="zh">设备要求</span></a>
-      <a href="#faq">FAQ</a>
-      <a class="keep" href="https://github.com/tiann/iDroid"><svg class="ghi" viewBox="0 0 16 16" aria-hidden="true"><use href="#gh-mark"/></svg>GitHub</a>
-    </div>
-    <button class="lang" id="lang" type="button" aria-label="Switch language"><span class="en">中文</span><span class="zh">English</span></button>
-  </div>
-</nav>
+<!--#nav-->
 
 <header class="hero">
   <div class="wrap">
     <div>
-      <span class="badge"><i></i><span class="en">Work in progress</span><span class="zh">开发中</span></span>
+      <span class="badge"><i></i><span class="en">Work in progress · version {{version}}</span><span class="zh">开发中 · {{version}} 版</span></span>
       <h1>
         <span class="en">Open an app.<br>You're in <em>iOS</em>.</span>
         <span class="zh">打开 App，<br>就是 <em>iOS</em>。</span>
       </h1>
       <p class="lede">
-        <span class="en"><b>No flashing. Native speed. Up to 120 FPS.</b><br>iDroid is an ordinary app, and your Android stays as it is: tap it, and a real iOS boots to the Home Screen in under a minute.</span>
-        <span class="zh"><b>不刷机，原生速度，最高 120 FPS。</b><br>iDroid 就是一个普通 App，Android 原封不动：点开它，真正的 iOS 不到一分钟启动到主屏幕。</span>
+        <span class="en"><b>No flashing. Native speed. Up to 120 FPS.</b><br>iDroid runs iOS on your Android phone as an ordinary app, and your Android stays as it is: tap it, and a real iOS boots to the Home Screen in under a minute.</span>
+        <span class="zh"><b>不刷机，原生速度，最高 120 FPS。</b><br>iDroid 以普通 App 的形式在 Android 手机上运行 iOS，Android 原封不动：点开它，真正的 iOS 不到一分钟启动到主屏幕。</span>
       </p>
       <div class="cta">
-        <a class="btn primary" href="https://github.com/tiann/iDroid/releases/latest"><span class="en">Download the APK</span><span class="zh">下载 APK</span> ↓</a>
+        <a class="btn primary" href="/download/"><span class="en">Download the APK</span><span class="zh">下载 APK</span> ↓</a>
         <a class="btn" href="#requirements"><span class="en">Will my phone run it?</span><span class="zh">我的手机能跑吗？</span></a>
         <a class="btn" href="https://github.com/tiann/iDroid"><svg class="ghi" viewBox="0 0 16 16" aria-hidden="true"><use href="#gh-mark"/></svg><span class="en">Source on GitHub</span><span class="zh">GitHub 源码</span></a>
       </div>
@@ -429,7 +104,7 @@ footer p { margin: 6px 0; max-width: 60em; }
     </div>
     <div class="stage">
       <div class="phone" role="group" aria-label="A demo of iOS inside iDroid">
-        <div class="screen"><img src="idroid-boot.svg" alt=""></div>
+        <div class="screen"><img src="/idroid-boot.svg" alt=""></div>
       </div>
       <p class="demo-note">
         <span class="en">iDroid's boot animation, then iOS. Tap and swipe the phone, try its side buttons: it's a demo of what the app gives you.</span>
@@ -495,6 +170,23 @@ footer p { margin: 6px 0; max-width: 60em; }
   </div>
 </section>
 
+<section id="demo" style="padding-top: 24px">
+  <div class="wrap demo">
+    <div>
+      <div class="eyebrow reveal"><span class="en">See it run</span><span class="zh">实机演示</span></div>
+      <h2 class="reveal"><span class="en">A real phone. A real iOS.</span><span class="zh">真手机，真 iOS。</span></h2>
+      <p class="sub reveal">
+        <span class="en">The phone at the top of this page is a sketch to play with. The video is the real thing: iOS 27.2, running on an Android phone inside iDroid.</span>
+        <span class="zh">页面顶部那部手机是画出来给你玩的。视频里的是真东西：iOS 27.2 在 Android 手机上的 iDroid 里运行。</span>
+      </p>
+      <p class="reveal"><a href="https://www.youtube.com/shorts/Af5EwiU-crM"><span class="en">Watch it on YouTube</span><span class="zh">在 YouTube 上观看</span> →</a></p>
+    </div>
+    <div class="video reveal">
+      <iframe src="https://www.youtube-nocookie.com/embed/Af5EwiU-crM" title="iOS 27.2 running on Android in an ordinary app" loading="lazy" allow="accelerometer; encrypted-media; gyroscope; picture-in-picture; web-share" referrerpolicy="strict-origin-when-cross-origin" allowfullscreen></iframe>
+    </div>
+  </div>
+</section>
+
 <section id="how" style="padding-top: 24px">
   <div class="wrap">
     <div class="eyebrow reveal"><span class="en">How it works</span><span class="zh">原理</span></div>
@@ -550,8 +242,8 @@ footer p { margin: 6px 0; max-width: 60em; }
         <div class="ic">♪</div>
         <h3><span class="en">The phone's own hardware</span><span class="zh">用手机自己的硬件</span></h3>
         <p>
-          <span class="en">Hardware is described, not emulated: the screen, touch, buttons and speaker appear to iOS as its own devices. Edge swipes reach iOS as its gestures, and its sound plays from your speaker.</span>
-          <span class="zh">硬件是“描述”出来的，不是模拟出来的：屏幕、触控、按键和扬声器在 iOS 看来就是它自己的设备。边缘滑动就是 iOS 的手势，iOS 的声音从你的扬声器里出来。</span>
+          <span class="en">Hardware is described, not emulated: the screen, touch, buttons, speaker, cameras and motion sensors appear to iOS as its own devices. Edge swipes reach iOS as its gestures, its sound plays from your speaker, and its Camera takes pictures with your phone's.</span>
+          <span class="zh">硬件是“描述”出来的，不是模拟出来的：屏幕、触控、按键、扬声器、摄像头和运动传感器在 iOS 看来就是它自己的设备。边缘滑动就是 iOS 的手势，iOS 的声音从你的扬声器里出来，“相机”用你手机的摄像头拍照。</span>
         </p>
       </div>
     </div>
@@ -589,7 +281,7 @@ footer p { margin: 6px 0; max-width: 60em; }
       </li>
     </ol>
     <div class="cta reveal" style="margin-top: 32px">
-      <a class="btn primary" href="https://github.com/tiann/iDroid/releases/latest"><span class="en">Download the APK</span><span class="zh">下载 APK</span> ↓</a>
+      <a class="btn primary" href="/download/"><span class="en">Download the APK</span><span class="zh">下载 APK</span> ↓</a>
       <a class="btn" href="#requirements"><span class="en">Check the requirements first</span><span class="zh">先看看设备要求</span></a>
     </div>
   </div>
@@ -600,28 +292,31 @@ footer p { margin: 6px 0; max-width: 60em; }
     <div class="eyebrow reveal"><span class="en">Requirements</span><span class="zh">设备要求</span></div>
     <h2 class="reveal"><span class="en">Will my phone run it?</span><span class="zh">我的手机能跑吗？</span></h2>
     <p class="sub reveal">
-      <span class="en">iDroid needs an arm64 phone with room to spare. Since version 0.3 it asks less of the processor, so phones such as the Pixel 6 run it too. The setup guide checks all of this for you.</span>
-      <span class="zh">iDroid 需要一部空间充足的 arm64 手机。从 0.3 版开始，它对处理器的要求降低了，Pixel 6 这样的手机也能运行。设置引导会帮你逐项检查。</span>
+      <span class="en">iDroid needs an arm64 phone with room to spare. It asks little of the processor beyond LSE atomics, so phones such as the Pixel 6 run it too. The setup guide checks all of this for you.</span>
+      <span class="zh">iDroid 需要一部空间充足的 arm64 手机。它对处理器的要求不高，支持 LSE 原子指令即可，Pixel 6 这样的手机也能运行。设置引导会帮你逐项检查。</span>
     </p>
     <div class="req">
       <table class="reveal">
-        <tr><td><span class="en">Processor</span><span class="zh">处理器</span></td><td><span class="en">arm64 with LSE atomics</span><span class="zh">arm64，支持 LSE 原子指令</span> <span class="mono" style="color: var(--muted)"><span class="en">(PAuth, RCpc and JSCVT are no longer needed)</span><span class="zh">（不再要求 PAuth、RCpc、JSCVT）</span></span></td></tr>
+        <tr><td><span class="en">Processor</span><span class="zh">处理器</span></td><td><span class="en">arm64 with LSE atomics</span><span class="zh">arm64，支持 LSE 原子指令</span> <span class="mono" style="color: var(--muted)"><span class="en">(PAuth, RCpc and JSCVT are not needed)</span><span class="zh">（不要求 PAuth、RCpc、JSCVT）</span></span></td></tr>
         <tr><td><span class="en">Kernel</span><span class="zh">内核</span></td><td>Linux 5.13 <span class="en">or later</span><span class="zh">或更新</span> <span class="mono" style="color: var(--muted)"><span class="en">(5.10 with PAC key control backported, 4.19 without PAuth)</span><span class="zh">（已回移 PAC 密钥控制时为 5.10，没有 PAuth 时为 4.19）</span></span></td></tr>
         <tr><td><span class="en">Memory</span><span class="zh">内存</span></td><td><span class="en">6 GB, 8 GB recommended. Support for 4 GB is experimental. Enable memory expansion if available.</span><span class="zh">6 GB，推荐 8 GB。4 GB 仅提供实验性支持，建议在设备支持时开启内存扩展。</span></td></tr>
         <tr><td><span class="en">Free storage</span><span class="zh">可用存储</span></td><td>50 GB <span class="mono" style="color: var(--muted)"><span class="en">(about 39 GB with your own IPSW file)</span><span class="zh">（使用自己的 IPSW 文件时约 39 GB）</span></span></td></tr>
-        <tr><td><span class="en">GPU</span><span class="zh">GPU</span></td><td><span class="en">Vulkan on supported GPUs with Android 11 or later; other devices are not supported (CPU rendering by choice)</span><span class="zh">Android 11 及以上，在支持的 GPU 上用 Vulkan 硬件渲染；其他设备不受支持（可自行选择 CPU 渲染）</span></td></tr>
-        <tr><td><span class="en">Firmware</span><span class="zh">固件</span></td><td><span class="en">iOS 27.2.1 for iPhone 14, downloaded from Apple during setup or taken from an IPSW file on the phone</span><span class="zh">iPhone 14 的 iOS 27.2.1，设置时从 Apple 下载，或使用手机上的 IPSW 文件</span></td></tr>
+        <tr><td><span class="en">GPU</span><span class="zh">GPU</span></td><td><span class="en">Android 11 or later and a <a href="https://github.com/tiann/iDroid/blob/main/KNOWN-ISSUES.md#gpu">supported GPU</a>: most Adreno, and the Mali and PowerVR models tested so far. Other devices are not supported (CPU rendering by choice)</span><span class="zh">Android 11 及以上，以及<a href="https://github.com/tiann/iDroid/blob/main/KNOWN-ISSUES.md#gpu">受支持的 GPU</a>：大多数 Adreno，以及已测试的 Mali、PowerVR 型号。其他设备不受支持（可自行选择 CPU 渲染）</span></td></tr>
+        <tr><td><span class="en">Firmware</span><span class="zh">固件</span></td><td><span class="en">iOS 27.2.1 for iPhone 14 (about 11 GB), downloaded from Apple during setup or taken from an IPSW file on the phone</span><span class="zh">iPhone 14 的 iOS 27.2.1（约 11 GB），设置时从 Apple 下载，或使用手机上的 IPSW 文件</span></td></tr>
       </table>
       <div class="note reveal">
         <h3><span class="en">What to expect today</span><span class="zh">现阶段能做什么</span></h3>
         <ul>
-          <li><span class="en">Boots to the Home Screen; built-in apps such as Settings and Safari open.</span><span class="zh">能启动到主屏幕，能打开“设置”、Safari 等系统自带应用。</span></li>
+          <li><span class="en">Boots to the Home Screen; built-in apps such as Settings, Safari, Camera, Maps and Files open.</span><span class="zh">能启动到主屏幕，“设置”、Safari、“相机”、“地图”、“文件”等系统自带应用都能打开。</span></li>
           <li><span class="en">iOS is online through your phone's network connection.</span><span class="zh">iOS 通过手机的网络连接上网。</span></li>
-          <li><span class="en">Touch, edge gestures, volume keys and sound work.</span><span class="zh">触控、边缘手势、音量键和声音都能用。</span></li>
-          <li><span class="en">Hardware rendering at up to 120 Hz on supported GPUs (tested on Qualcomm Adreno).</span><span class="zh">在支持的 GPU 上硬件渲染，最高 120 Hz（已在高通 Adreno 上测试）。</span></li>
+          <li><span class="en">Touch, edge gestures, volume keys, sound and haptics work; so do the cameras, location and the motion sensors.</span><span class="zh">触控、边缘手势、音量键、声音和振动都能用；摄像头、定位和运动传感器也能用。</span></li>
+          <li><span class="en">Files go both ways between Android and iOS, and unencrypted <code>.ipa</code> apps install. App Store apps do not run.</span><span class="zh">文件可以在 Android 和 iOS 之间互传，未加密的 <code>.ipa</code> 应用可以安装。App Store 的应用不能运行。</span></li>
+          <li><span class="en">Hardware rendering at up to 120 Hz on supported GPUs: Adreno, and tested Mali and PowerVR models.</span><span class="zh">在支持的 GPU 上硬件渲染，最高 120 Hz：Adreno，以及已测试的 Mali、PowerVR 型号。</span></li>
           <li><span class="en">iOS keeps running when you switch away; force-stopping the app shuts it down.</span><span class="zh">切到别的应用时 iOS 继续运行；强行停止应用就会关机。</span></li>
+          <li><span class="en">iPadOS on an iPad mini can be chosen too; macOS and watchOS are experiments.</span><span class="zh">也可以选择 iPad mini 的 iPadOS；macOS 和 watchOS 还是实验性的。</span></li>
         </ul>
-        <p style="margin: 14px 0 0"><span class="en">iDroid is a work in progress: expect rough edges, things that don't work yet, and changes.</span><span class="zh">iDroid 还在开发中：会有粗糙的地方、还不能用的功能，也会经常变化。</span></p>
+        <p style="margin: 14px 0 0"><a href="/devices/"><span class="en">All requirements, GPUs and tested phones</span><span class="zh">完整的设备要求、GPU 和已测试的手机</span> →</a></p>
+        <p style="margin: 14px 0 0"><span class="en">iDroid is a work in progress: expect rough edges, things that don't work yet, and changes. This page describes version 0.10 (December 17, 2026); the <a href="https://github.com/tiann/iDroid/releases">release notes</a> say what changed since.</span><span class="zh">iDroid 还在开发中：会有粗糙的地方、还不能用的功能，也会经常变化。本页内容对应 0.10 版（2026 年 12 月 17 日）；之后的变化见<a href="https://github.com/tiann/iDroid/releases">发布说明</a>。</span></p>
       </div>
     </div>
   </div>
@@ -637,12 +332,20 @@ footer p { margin: 6px 0; max-width: 60em; }
         <p><span class="en">No. There is no flashing and no root; iOS and its files live in the app's own storage, and uninstalling the app removes them. The one thing setup asks you to change is Android's limit on child processes, a setting that stays until you set it back.</span><span class="zh">不会。不刷机也不 root；iOS 和它的文件都放在 App 自己的存储空间里，卸载 App 就一起删掉了。设置过程中唯一要你改的是 Android 对子进程数量的限制，这项设置会一直保留，直到你自己改回去。</span></p>
       </details>
       <details>
-        <summary><span class="en">Is this an emulator?</span><span class="zh">这是模拟器吗？</span></summary>
-        <p><span class="en">No. Nothing translates or interprets iOS's instructions: they run directly on your phone's processor, as they would on an iPhone. Only the kernel underneath is new.</span><span class="zh">不是。没有任何东西在翻译或解释 iOS 的指令：它们直接在你手机的处理器上执行，和在 iPhone 上一样。只有底下的内核是新写的。</span></p>
+        <summary><span class="en">Is iDroid an iOS emulator for Android?</span><span class="zh">iDroid 是 Android 上的 iOS 模拟器吗？</span></summary>
+        <p><span class="en">No. Nothing translates or interprets iOS's instructions, and there is no virtual machine: no QEMU, no hypervisor. iOS's code runs directly on your phone's processor, as it would on an iPhone; only the kernel underneath is new. That is why it runs at native speed.</span><span class="zh">不是。没有任何东西在翻译或解释 iOS 的指令，也没有虚拟机：不用 QEMU，也没有 hypervisor。iOS 的代码直接在你手机的处理器上执行，和在 iPhone 上一样，只有底下的内核是新写的。所以它是原生速度。</span></p>
       </details>
       <details>
         <summary><span class="en">Does iDroid include Apple's software?</span><span class="zh">iDroid 里包含 Apple 的软件吗？</span></summary>
         <p><span class="en">No. iDroid contains no Apple firmware and no Apple code. The app downloads the firmware from Apple's own servers on your behalf; getting it and complying with its license is up to you.</span><span class="zh">不包含。iDroid 里没有 Apple 的固件，也没有 Apple 的代码。固件由应用替你从 Apple 自己的服务器下载；获取固件并遵守其许可协议是你自己的责任。</span></p>
+      </details>
+      <details>
+        <summary><span class="en">Can it run apps from the App Store?</span><span class="zh">能运行 App Store 里的应用吗？</span></summary>
+        <p><span class="en">No. App Store apps are encrypted, and iDroid does not decrypt them. Unencrypted <code>.ipa</code> builds can be installed: share the file to iDroid from Android, or from Files in iOS. <a href="/install-ipa/">How to install an IPA</a>.</span><span class="zh">不能。App Store 的应用是加密的，iDroid 不会解密它们。未加密的 <code>.ipa</code> 可以安装：在 Android 上把文件分享给 iDroid，或者在 iOS 的“文件”里分享。<a href="/install-ipa/">如何安装 IPA</a>。</span></p>
+      </details>
+      <details>
+        <summary><span class="en">How do I go back, or to the Home Screen?</span><span class="zh">怎么返回？怎么回到主屏幕？</span></summary>
+        <p><span class="en">Swipe in from the left edge to go back, as on an iPhone. Swipe in from the right edge (Android's Back gesture), or press Back, to go to the Home Screen. iOS's swipe up from the bottom works too where Android leaves it to the app; Settings → Navigation and input → Android navigation bar keeps Android's bar below the screen, so that swipe always reaches iOS.</span><span class="zh">从屏幕左边缘向右滑是返回，和 iPhone 一样。从右边缘向左滑（也就是 Android 的返回手势），或者按返回键，就回到主屏幕。在 Android 不拦截的手机上，iOS 自己的底部上滑也能用；打开 设置 → 导航与输入 → 安卓导航栏，Android 的导航栏会一直显示在屏幕下方，底部上滑就总能交给 iOS。</span></p>
       </details>
       <details>
         <summary><span class="en">Is iDroid open source?</span><span class="zh">iDroid 开源吗？</span></summary>
@@ -654,11 +357,15 @@ footer p { margin: 6px 0; max-width: 60em; }
       </details>
       <details>
         <summary><span class="en">Which phones can run it?</span><span class="zh">哪些手机能运行？</span></summary>
-        <p><span class="en">An arm64 phone whose processor has LSE atomics, with Linux 5.13 or later (5.10 with PAC key control backported, 4.19 without PAuth), 6 GB of memory (8 GB recommended) and 50 GB of free storage. Support for 4 GB is experimental. Since version 0.3 the processor no longer needs PAuth, RCpc or JSCVT, so phones such as the Pixel 6 run it too. Hardware rendering needs Android 11 or later and a supported GPU. Other devices are not supported: CPU rendering can be chosen there, and is slow. Older cores without LSE atomics, such as Cortex-A53 and A73, are not supported.</span><span class="zh">处理器支持 LSE 原子指令的 arm64 手机，Linux 5.13 或更新（已回移 PAC 密钥控制时为 5.10，没有 PAuth 时为 4.19），6 GB 内存（推荐 8 GB），50 GB 可用存储。4 GB 仅提供实验性支持。从 0.3 版开始，处理器不再需要 PAuth、RCpc 和 JSCVT，所以 Pixel 6 这样的手机也能运行。硬件渲染需要 Android 11 或更新版本以及受支持的 GPU。其他设备不受支持：可以自行选择 CPU 渲染，但很慢。没有 LSE 原子指令的老核心（如 Cortex-A53、A73）不支持。</span></p>
+        <p><span class="en">An arm64 phone whose processor has LSE atomics, with Linux 5.13 or later (5.10 with PAC key control backported, 4.19 without PAuth), 6 GB of memory (8 GB recommended) and 50 GB of free storage. Support for 4 GB is experimental. The processor does not need PAuth, RCpc or JSCVT, so phones such as the Pixel 6 run it too. Hardware rendering needs Android 11 or later and a supported GPU: most Adreno GPUs, and the Mali and PowerVR models tested so far. Other devices are not supported: CPU rendering can be chosen there, and is slow. Older cores without LSE atomics, such as Cortex-A53 and A73, are not supported.</span><span class="zh">处理器支持 LSE 原子指令的 arm64 手机，Linux 5.13 或更新（已回移 PAC 密钥控制时为 5.10，没有 PAuth 时为 4.19），6 GB 内存（推荐 8 GB），50 GB 可用存储。4 GB 仅提供实验性支持。处理器不需要 PAuth、RCpc 和 JSCVT，所以 Pixel 6 这样的手机也能运行。硬件渲染需要 Android 11 或更新版本以及受支持的 GPU：大多数 Adreno，以及目前已测试的 Mali 和 PowerVR 型号。其他设备不受支持：可以自行选择 CPU 渲染，但很慢。没有 LSE 原子指令的老核心（如 Cortex-A53、A73）不支持。</span></p>
       </details>
       <details>
         <summary><span class="en">Why 50 GB of storage?</span><span class="zh">为什么要 50 GB 存储空间？</span></summary>
         <p><span class="en">The firmware is a whole phone's system: unpacked and prepared, iOS takes over 20 GB, and setup needs room for the download beside it while it works. With an IPSW file already on the phone there is nothing to download, and about 39 GB is enough.</span><span class="zh">固件是一整部手机的系统：解包准备好之后 iOS 要占 20 多 GB，安装过程中下载的文件也要同时放得下。如果手机上已经有 IPSW 文件，就不用下载，约 39 GB 就够。</span></p>
+      </details>
+      <details>
+        <summary><span class="en">Is this the iDroid project from 2010?</span><span class="zh">这是 2010 年的那个 iDroid 项目吗？</span></summary>
+        <p><span class="en">No. That was a different project, which ported Android to the first iPhones. This iDroid, released in 2026, does the reverse: it runs iOS on Android phones. The two share only the name.</span><span class="zh">不是。那是另一个项目，把 Android 移植到早期的 iPhone 上。这个 iDroid 发布于 2026 年，方向正好相反：在 Android 手机上运行 iOS。两者只是同名。</span></p>
       </details>
       <details>
         <summary><span class="en">Is iDroid affiliated with Apple or Google?</span><span class="zh">iDroid 和 Apple 或 Google 有关系吗？</span></summary>
@@ -675,21 +382,21 @@ footer p { margin: 6px 0; max-width: 60em; }
     <p class="sub reveal"><span class="en">Systems that run where they were never meant to.</span><span class="zh">让系统跑在它本不该出现的地方。</span></p>
     <div class="works">
       <a class="work reveal" href="https://twoyi.app/" data-zh-href="https://twoyi.app/zh/">
-        <img src="more/twoyi.svg" alt="">
+        <img src="/more/twoyi.svg" alt="">
         <h3><span class="en">Twoyi</span><span class="zh">两仪 Twoyi</span></h3>
         <div class="tag"><span class="en">A full Android, inside one app</span><span class="zh">一部完整的 Android，装进一个 App</span></div>
         <p><span class="en">A separate Android system on your iPhone, iPad or Android phone, with its own home screen, apps and data. Opens in under two seconds, no jailbreak or root.</span><span class="zh">在 iPhone、iPad 或 Android 手机上运行一个独立的 Android 系统，有自己的桌面、应用和数据。不到 2 秒打开，不越狱也不 root。</span></p>
         <span class="go">twoyi.app →</span>
       </a>
       <a class="work reveal" href="https://silike.app/" data-zh-href="https://silike.app/zh/">
-        <img src="more/silike.png" alt="">
+        <img src="/more/silike.png" alt="">
         <h3><span class="en">silike</span><span class="zh">四象 silike</span></h3>
         <div class="tag"><span class="en">iOS apps, anywhere</span><span class="zh">随处运行 iOS 应用</span></div>
         <p><span class="en">Run iOS apps in your browser, and soon on Android: what Wine is to Windows software. No iPhone, no Apple account.</span><span class="zh">在浏览器里运行 iOS 应用，Android 版即将推出，就像 Wine 之于 Windows 软件。不需要 iPhone，也不需要 Apple 账号。</span></p>
         <span class="go">silike.app →</span>
       </a>
       <a class="work reveal" href="https://kernelsu.org/" data-zh-href="https://kernelsu.org/zh_CN/">
-        <img src="more/kernelsu.png" alt="">
+        <img src="/more/kernelsu.png" alt="">
         <h3>KernelSU</h3>
         <div class="tag"><span class="en">A kernel-based root solution for Android</span><span class="zh">Android 上的内核级 root 方案</span></div>
         <p><span class="en">Root that lives in the kernel: only the apps you allow can use or even see it, and modules change /system without touching the partition. Open source.</span><span class="zh">运行在内核里的 root：只有你允许的应用能使用、甚至看见它；模块修改 /system 而不动系统分区。开源。</span></p>
@@ -699,45 +406,6 @@ footer p { margin: 6px 0; max-width: 60em; }
   </div>
 </section>
 
-<footer>
-  <div class="wrap">
-    <div class="top">
-      <a class="brand" href="#"><img src="idroid-logo.svg" alt="">iDroid</a>
-      <span><span class="en">Made by</span><span class="zh">作者</span> <a href="https://github.com/tiann">weishu</a> · <a href="https://github.com/tiann/iDroid"><svg class="ghi" viewBox="0 0 16 16" aria-hidden="true"><use href="#gh-mark"/></svg><span class="en">Source code</span><span class="zh">源代码</span></a></span>
-    </div>
-    <p><span class="en">iDroid is an independent project, not affiliated with or endorsed by Apple or Google. iOS and iPhone are trademarks of Apple Inc.; Android is a trademark of Google LLC.</span><span class="zh">iDroid 是独立项目，与 Apple 和 Google 没有关联，也未获其认可。iOS 和 iPhone 是 Apple Inc. 的商标；Android 是 Google LLC 的商标。</span></p>
-    <p><span class="en">The Android robot is reproduced or modified from work created and shared by Google and used according to terms described in the</span><span class="zh">Android 机器人形象复制或修改自 Google 创作和分享的作品，依据</span> <a href="https://creativecommons.org/licenses/by/3.0/">Creative Commons 3.0 Attribution License</a><span class="en">. The apple is the project's own drawing.</span><span class="zh">中的条款使用。苹果图案为本项目自行绘制。</span></p>
-  </div>
-</footer>
-
-<script>
-(function () {
-  var root = document.documentElement;
-  function set(l) {
-    root.setAttribute('data-lang', l);
-    root.setAttribute('lang', l === 'zh' ? 'zh-CN' : 'en');
-    document.querySelectorAll('[data-zh-href]').forEach(function (a) {
-      if (!a.dataset.enHref) a.dataset.enHref = a.getAttribute('href');
-      a.setAttribute('href', l === 'zh' ? a.dataset.zhHref : a.dataset.enHref);
-    });
-    document.title = l === 'zh' ? 'iDroid — 打开 App，就是 iOS' : "iDroid — Open an app. You're in iOS.";
-  }
-  var saved = null;
-  try { saved = localStorage.getItem('lang'); } catch (e) {}
-  set(saved || (/^zh/i.test(navigator.language || '') ? 'zh' : 'en'));
-  document.getElementById('lang').addEventListener('click', function () {
-    var l = root.getAttribute('data-lang') === 'zh' ? 'en' : 'zh';
-    set(l);
-    try { localStorage.setItem('lang', l); } catch (e) {}
-  });
-
-  var els = document.querySelectorAll('.reveal');
-  if (!('IntersectionObserver' in window)) { els.forEach(function (e) { e.classList.add('in'); }); return; }
-  var io = new IntersectionObserver(function (entries) {
-    entries.forEach(function (en) { if (en.isIntersecting) { en.target.classList.add('in'); io.unobserve(en.target); } });
-  }, { rootMargin: '0px 0px -8% 0px' });
-  els.forEach(function (e) { io.observe(e); });
-})();
-</script>
+<!--#footer-->
 </body>
 </html>

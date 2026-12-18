@@ -277,6 +277,13 @@ int main() {
       if (mp != MAP_FAILED) munmap(mp, vm::kPage);
     }
     if (page) {
+      // A fixed address need only clear the masked bits. A sparse high bit
+      // need not imply a power-of-two alignment larger than the guest range.
+      uint64_t fixed = page;
+      check(vm::map_anon(&fixed, vm::kPage, 1ull << 36, 0, PROT_READ | PROT_WRITE) == 0 && fixed == page,
+            "fixed map accepts a sparse high mask independent of allocator alignment");
+      check(vm::map_anon(&fixed, vm::kPage, page & -page, 0x4000, PROT_READ | PROT_WRITE) == 1,
+            "fixed overwrite rejects an address with a masked bit set");
       check(vm::protect(page + 4, 0, PROT_NONE) == 0,
             "zero-size protect at unaligned address is a no-op");
       auto* p = reinterpret_cast<volatile uint8_t*>(page);

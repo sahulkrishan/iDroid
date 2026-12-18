@@ -7,6 +7,10 @@ drivers). For build instructions, architecture overview, and test commands, see
 
 ## Documents
 
+- [Compiling iOS pipelines ahead of first use](pipeline-precompile.md) — how gpu-host keeps
+  each pipeline create across GPU cache wipes and compiles them again in the background after
+  a wipe, the narrower cache key, and how to measure
+  first-open hitches with and without it.
 - [Where the frame threads run: the host's CPU placement](soc-cpu-placement.md) — how `gpu-host`
   reads a heterogeneous CPU's clusters from its `cpufreq` policies, which threads it places and
   how often it looks, what a Snapdragon 8s Gen 4 (SM8735) gives, and the log lines that say
@@ -22,6 +26,10 @@ drivers). For build instructions, architecture overview, and test commands, see
   Snapdragon 8 Gen 2 is below metal2vulkan's floor, how `gpu-host --driver` loads Turnip through
   libadrenotools, the optional calibrated timestamps, and the `TP_UBWC_FLAG_HINT` mismatch behind
   diamond-shaped black dots.
+- [ARM Mali through Mesa's PanVK](mali-panvk.md) — the bundled PanVK driver built from
+  JimVulkan/mali-panvk, Auto offering it on Mali's kbase and falling back to it when the system
+  driver does not take (or the user chooses it), hidden device extensions, and the PanVK present
+  wait ceiling.
 - [Splitting a 64-bit integer on Adreno 840](adreno-integer-words.md) — how a Vulkan
   bitcast loses half of each word in a buffer copy and how to check the generated code.
 - [Stretched Photos thumbnails on the Adreno 750](adreno-narrow-unsigned-to-float.md) — the

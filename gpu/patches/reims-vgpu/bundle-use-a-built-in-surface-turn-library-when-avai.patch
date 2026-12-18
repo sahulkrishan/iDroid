@@ -1,0 +1,42 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Everett <everettjf@live.com>
+Date: Wed, 16 Dec 2026 14:20:23 -0800
+Subject: [PATCH] bundle: use a built-in surface turn library when available
+
+Upstream-Status: Inappropriate [iDroid builds a guest without a compiler service for standalone tests]
+Signed-off-by: Everett <everettjf@live.com>
+---
+ guest/bundle/src/RgfxRotatedSurface.mm | 13 ++++++++++++-
+ 1 file changed, 12 insertions(+), 1 deletion(-)
+
+diff --git a/guest/bundle/src/RgfxRotatedSurface.mm b/guest/bundle/src/RgfxRotatedSurface.mm
+index dbb784af21a41461dc8c00a9187b99eb1c35fa22..ecb4fe95e46c284e2101c2ee116edcc09a286b9a 100644
+--- a/guest/bundle/src/RgfxRotatedSurface.mm
++++ b/guest/bundle/src/RgfxRotatedSurface.mm
+@@ -4,6 +4,10 @@
+ #import "RgfxRotatedSurface.h"
+ #import "RgfxTexture.h"
+ 
++#if defined(RGFX_EMBED_TURN)
++#include "RgfxTurn.inc"
++#endif
++
+ #include <atomic>
+ #include <mutex>
+ 
+@@ -133,7 +137,14 @@ fragment float4 rgfx_turn_fragment(RgfxTurnVertex in [[stage_in]],
+ 	if (!libraryTried) {
+ 		libraryTried = true;
+ 		NSError *error = nil;
+-		library = [device newLibraryWithSource:kRgfxRotateSource options:nil error:&error];
++#if defined(RGFX_EMBED_TURN)
++		// Standalone clients have no launchd to start MTLCompilerService.
++		dispatch_data_t data = dispatch_data_create(rgfxTurn, sizeof(rgfxTurn), nullptr,
++		                                            DISPATCH_DATA_DESTRUCTOR_DEFAULT);
++		library = [device newLibraryWithData:data error:&error];
++#endif
++		if (library == nil)
++			library = [device newLibraryWithSource:kRgfxRotateSource options:nil error:&error];
+ 		if (library == nil)
+ 			rgfxLogLine(@"RGFX: the turn of turned surfaces did not compile: %@", error);
+ 	}

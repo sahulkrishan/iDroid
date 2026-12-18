@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<resources>
+    <string name="mic_input">Микрофон</string>
+    <string name="mic_disabled">Выкл. · Микрофон будет скрыт при следующем запуске iOS.</string>
+    <string name="mic_enabled">Вкл. · Доступен со следующего запуска iOS, пока iDroid в фокусе.</string>
+    <string name="mic_denied">Разрешите доступ к микрофону для iDroid в настройках Android, затем вернитесь и включите микрофон.</string>
+    <string name="mic_revoked">Вкл., разрешение отсутствует. Нажмите, чтобы выключить.</string>
+</resources>

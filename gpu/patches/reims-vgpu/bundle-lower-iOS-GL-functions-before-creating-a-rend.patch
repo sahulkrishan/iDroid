@@ -1,0 +1,140 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: LiangKam <lweijin87@gmail.com>
+Date: Thu, 17 Dec 2026 11:32:02 +0800
+Subject: [PATCH] bundle: lower iOS GL functions before creating a render
+ pipeline
+
+Upstream-Status: Pending
+Signed-off-by: LiangKam <lweijin87@gmail.com>
+---
+ guest/bundle/src/RgfxGLLowering.cpp           | 28 +++++++++++++++++--
+ guest/bundle/src/RgfxMetalDevice+Pipelines.mm | 26 +++++++++++++++++
+ 2 files changed, 51 insertions(+), 3 deletions(-)
+
+diff --git a/guest/bundle/src/RgfxGLLowering.cpp b/guest/bundle/src/RgfxGLLowering.cpp
+index dc10e764bd229b84e29be3d70a2fc278705392dc..879204024398472ad19e44edbab749f3419fd341 100644
+--- a/guest/bundle/src/RgfxGLLowering.cpp
++++ b/guest/bundle/src/RgfxGLLowering.cpp
+@@ -3,6 +3,7 @@
+  */
+ #include "RgfxGLLowering.hpp"
+ 
++#include <TargetConditionals.h>
+ #include <dlfcn.h>
+ #include <mach-o/loader.h>
+ #include <sys/stat.h>
+@@ -22,16 +23,27 @@
+ namespace {
+ 
+ constexpr char kCompilerVersions[] = "/System/Library/PrivateFrameworks/GPUCompiler.framework/Versions/";
+-constexpr char kPlugins[] = "/System/Library/Extensions/AppleMetalOpenGLRenderer.bundle/Contents/PlugIns/";
++#if TARGET_OS_IOS
++constexpr char kPlugins[] = "/System/Library/Frameworks/OpenGLES.framework/libGLVMPlugin";
++#else
++constexpr char kPlugins[] = "/System/Library/Extensions/AppleMetalOpenGLRenderer.bundle/Contents/PlugIns/libGLDPlugin";
++#endif
+ constexpr char kBuiltins[] = "/System/Library/Extensions/AppleMetalOpenGLRenderer.bundle/Contents/Resources/GLDBuiltins.bc";
+ // The version where GPUCompiler.framework's Current names none (measured: macOS 26.6.1, 26.7.1 and
+ // 27.0.1 all ship 32023).
+ constexpr char kDefaultVersion[] = "32023";
+ 
+ typedef void *Ref;
++#if TARGET_OS_IOS
++typedef Ref (*GenerateFn)(Ref context, const void *ir, size_t length);
++constexpr char kGenerate[] = "oglCodeGenServiceGenerateIR";
++#else
+ typedef Ref (*GenerateFn)(Ref context, const void *ir, size_t length, const void *plugin, size_t pluginLength,
+                           void **returnData, size_t *returnLength);
+ 
++constexpr char kGenerate[] = "oglCodeGenServiceGenerateIRWithPluginDataAndPluginReturnData";
++#endif
++
+ struct Libraries {
+ 	bool loaded = false;
+ 	std::string why;
+@@ -98,7 +110,7 @@ Libraries &libraries()
+ 		const std::string version = compilerVersion();
+ 		const std::string llvmPath = libs.llvmPath =
+ 		    std::string(kCompilerVersions) + version + "/Libraries/libLLVM.dylib";
+-		const std::string pluginPath = libs.pluginPath = std::string(kPlugins) + "libGLDPlugin" + version + ".dylib";
++		const std::string pluginPath = libs.pluginPath = std::string(kPlugins) + version + ".dylib";
+ 		void *llvm = dlopen(llvmPath.c_str(), RTLD_NOW | RTLD_LOCAL);
+ 		if (llvm == nullptr) {
+ 			libs.why = "no " + llvmPath;
+@@ -144,7 +156,7 @@ Libraries &libraries()
+ 		}
+ 		void (*initialize)(void) = nullptr;
+ 		if (!symbol(plugin, "oglCodeGenServiceInitialize", initialize, why) ||
+-		    !symbol(plugin, "oglCodeGenServiceGenerateIRWithPluginDataAndPluginReturnData", libs.generate, why))
++		    !symbol(plugin, kGenerate, libs.generate, why))
+ 			return;
+ 		initialize();
+ 		libs.loaded = true;
+@@ -1841,6 +1853,15 @@ bool RgfxLowerGLIR(const uint8_t *ir, size_t irLength, const uint8_t *plugin, si
+ 	}
+ 	static std::mutex &serial = *new std::mutex(); // never destroyed, as libraries()'s
+ 	std::lock_guard<std::mutex> hold(serial);
++#if TARGET_OS_IOS
++	(void)plugin;
++	if (pluginLength != 0) {
++		why = "the iOS generator takes no variant data";
++		return false;
++	}
++	Ref context = l.contextCreate();
++	Ref module = l.generate(context, ir, irLength);
++#else
+ 	Ref context = l.contextCreate();
+ 	void *returnData = nullptr;
+ 	size_t returnLength = 0;
+@@ -1850,6 +1871,7 @@ bool RgfxLowerGLIR(const uint8_t *ir, size_t irLength, const uint8_t *plugin, si
+ 		out.returnData.assign(r, r + returnLength);
+ 		free(returnData);
+ 	}
++#endif
+ 	bool ok = module != nullptr;
+ 	if (!ok)
+ 		why = "the GL code generator made no module";
+diff --git a/guest/bundle/src/RgfxMetalDevice+Pipelines.mm b/guest/bundle/src/RgfxMetalDevice+Pipelines.mm
+index a8590e9b8ae00d9f58cb5f4d5b4def72a2c5dba6..0caf9ab79d3ce3c38bee4242f308a0b42914947e 100644
+--- a/guest/bundle/src/RgfxMetalDevice+Pipelines.mm
++++ b/guest/bundle/src/RgfxMetalDevice+Pipelines.mm
+@@ -4,6 +4,8 @@
+  */
+ 
+ #import "RgfxMetalDevice+Pipelines.h"
++#import "RgfxGLFunction.h"
++#include <TargetConditionals.h>
+ #include "RgfxLogOnce.hpp"
+ 
+ #import "RgfxArgumentEncoder.h"
+@@ -800,6 +802,30 @@ static State rgfxUnlessRefused(State state, NSError *__autoreleasing *error)
+                             options:(MTLPipelineOption)options
+                               error:(__autoreleasing NSError **)error
+ {
++#if TARGET_OS_IOS
++	// AppleMetalGLRenderer passes the GL functions directly. Lower them on a
++	// copy so the caller can reuse its descriptor and ordinary Metal stages.
++	id<MTLFunction> vertex = descriptor.vertexFunction, fragment = descriptor.fragmentFunction;
++	const bool glVertex = [(id)vertex isKindOfClass:[RgfxGLFunction class]];
++	const bool glFragment = [(id)fragment isKindOfClass:[RgfxGLFunction class]];
++	if (glVertex || glFragment) {
++		auto lower = [](id<MTLFunction> function) {
++			return [(RgfxGLFunction *)function newFunctionWithPluginData:[NSData data] bitcodeType:3];
++		};
++		if (glVertex)
++			vertex = lower(vertex);
++		if (glFragment)
++			fragment = lower(fragment);
++		if ((glVertex && !vertex) || (glFragment && !fragment)) {
++			if (error)
++				*error = RgfxMakeError(RgfxMetalErrorRefused, @"could not lower an OpenGL ES shader");
++			return nil;
++		}
++		descriptor = [descriptor copy];
++		descriptor.vertexFunction = vertex;
++		descriptor.fragmentFunction = fragment;
++	}
++#endif
+ 	// MTLPipelineOptionFailOnBinaryArchiveMiss answers Metal's miss where the descriptor's
+ 	// archives lack one of its functions' compiles; without it a miss compiles as Metal's does.
+ 	if ((options & MTLPipelineOptionFailOnBinaryArchiveMiss) != 0) {

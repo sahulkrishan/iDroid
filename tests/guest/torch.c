@@ -40,6 +40,7 @@ static int fail(const char* msg) {
 int main(void) {
   struct stat st;
   if (stat(TORCH_DEV, &st) != 0) return fail("stat");
+  if (pathconf(TORCH_DEV, _PC_LINK_MAX) <= 0) return fail("pathconf");
   if (!S_ISCHR(st.st_mode)) return fail("not a char device");
   if (access(TORCH_DEV, R_OK | W_OK) != 0) return fail("access R_OK|W_OK");
   if (access(TORCH_DEV, X_OK) == 0 || errno != EACCES) return fail("access X_OK should fail EACCES");

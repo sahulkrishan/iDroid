@@ -14,10 +14,12 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/attr.h>
+#include <sys/clonefile.h>
 #include <sys/event.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 #include <unistd.h>
 
 #include "abi.h"
@@ -49,6 +51,38 @@ static void times(const char* key, const char* name, int flag) {
   }
   REC(key, "access %lld.%09ld modification %lld.%09ld", (long long)st.st_atimespec.tv_sec, st.st_atimespec.tv_nsec,
       (long long)st.st_mtimespec.tv_sec, st.st_mtimespec.tv_nsec);
+}
+
+// The creation time, as stat and getattrlist report it (Safari's download bundles depend on it).
+static void creation(const char* key) {
+  struct stat st;
+  struct attrlist al = {0};
+  al.bitmapcount = ATTR_BIT_MAP_COUNT;
+  al.commonattr = ATTR_CMN_CRTIME;
+  struct {
+    uint32_t len;
+    struct timespec t;
+  } __attribute__((packed)) out;
+  if (fstatat(g_dir, "file", &st, 0) != 0 || getattrlistat(g_dir, "file", &al, &out, sizeof out, 0) != 0) {
+    REC(key, "errno=%d", errno);
+    return;
+  }
+  REC(key, "stat %lld.%09ld getattrlist %lld.%09ld", (long long)st.st_birthtimespec.tv_sec, st.st_birthtimespec.tv_nsec,
+      (long long)out.t.tv_sec, out.t.tv_nsec);
+}
+
+// A creation time as stat reports it.
+static void birth(const char* key, const char* name, int flag) {
+  struct stat st;
+  if (fstatat(g_dir, name, &st, flag) != 0) REC(key, "errno=%d", errno);
+  else REC(key, "creation %lld.%09ld", (long long)st.st_birthtimespec.tv_sec, st.st_birthtimespec.tv_nsec);
+}
+
+// Whether another process sees the write lock this one holds on "locked" (exit 0 if so).
+static void lock_seen(void) {
+  int f = openat(g_dir, "locked", O_RDWR);
+  struct flock l = {.l_type = F_WRLCK, .l_whence = SEEK_SET};
+  _exit(f >= 0 && fcntl(f, F_GETLK, &l) == 0 && l.l_type == F_WRLCK ? 0 : 1);
 }
 
 // A link's own: the modification time only (walking through a link may count as access).
@@ -105,6 +139,7 @@ int main(void) {
          ATTR_CMN_CRTIME | ATTR_CMN_MODTIME | ATTR_CMN_ACCTIME | ATTR_CMN_FNDRINFO | ATTR_CMN_ACCESSMASK | ATTR_CMN_FLAGS,
          &many, sizeof many, 0);
   times("times after the six", "file", 0);
+  creation("creation after the six");
   mode_flags("mode and flags after the six");
   uint32_t word = S_IFREG | 0600;
   set_at("a mode with the type's bits", "file", ATTR_CMN_ACCESSMASK, &word, 4, 0);
@@ -415,6 +450,134 @@ int main(void) {
   snprintf(up, sizeof up, "%s/file", dir);
   set_at("beneath, from the root", up, ATTR_CMN_MODTIME, &one, sizeof one, FSOPT_RESOLVE_BENEATH);
 #endif
+
+  // A creation time read through a descriptor whose file was unlinked since: the open file
+  // keeps it.
+  int gone = openat(g_dir, "gone", O_CREAT | O_RDWR, 0644);
+  struct timespec born = {1500000000, 7};
+  set_at("the creation time of a file to unlink", "gone", ATTR_CMN_CRTIME, &born, sizeof born, 0);
+  unlinkat(g_dir, "gone", 0);
+  if (fstat(gone, &st) != 0) REC("fstat of the unlinked file", "errno=%d", errno);
+  else REC("fstat of the unlinked file", "creation %lld.%09ld", (long long)st.st_birthtimespec.tv_sec, st.st_birthtimespec.tv_nsec);
+  close(gone);
+
+  // A directory's creation time read through an O_SYMLINK descriptor without following:
+  // the directory is no link, so its own is read.
+  mkdirat(g_dir, "born", 0755);
+  set_at("the creation time of a directory", "born", ATTR_CMN_CRTIME, &born, sizeof born, 0);
+  int born_fd = openat(g_dir, "born", O_SYMLINK);
+  struct attrlist cal = {0};
+  cal.bitmapcount = ATTR_BIT_MAP_COUNT;
+  cal.commonattr = ATTR_CMN_CRTIME;
+  struct {
+    uint32_t len;
+    struct timespec t;
+  } __attribute__((packed)) cout;
+  if (born_fd < 0 || fgetattrlist(born_fd, &cal, &cout, sizeof cout, FSOPT_NOFOLLOW) != 0 || fstat(born_fd, &st) != 0)
+    REC("a directory's O_SYMLINK descriptor, not followed", "errno=%d", errno);
+  else
+    REC("a directory's O_SYMLINK descriptor, not followed", "fgetattrlist %lld.%09ld fstat %lld.%09ld",
+        (long long)cout.t.tv_sec, cout.t.tv_nsec, (long long)st.st_birthtimespec.tv_sec, st.st_birthtimespec.tv_nsec);
+  if (born_fd >= 0) close(born_fd);
+  // A clone keeps the creation time, of a directory and of a file in it.
+  close(openat(g_dir, "born/inner", O_CREAT | O_RDWR, 0644));
+  struct timespec inner_born = {1500000000, 9};
+  set_at("the creation time of a file to clone", "born/inner", ATTR_CMN_CRTIME, &inner_born, sizeof inner_born, 0);
+  errno = 0;
+  r = clonefileat(g_dir, "born", g_dir, "born-clone", 0);
+  REC("clonefile of a directory", "r=%d errno=%d", r, r ? errno : 0);
+  birth("the clone of a directory", "born-clone", 0);
+  birth("the clone of a file in it", "born-clone/inner", 0);
+  unlinkat(g_dir, "born-clone/inner", 0);
+  unlinkat(g_dir, "born-clone", AT_REMOVEDIR);
+  unlinkat(g_dir, "born/inner", 0);
+  unlinkat(g_dir, "born", AT_REMOVEDIR);
+  // And a file whose creation time was never set: the clone's is the source's.
+  close(openat(g_dir, "plain", O_CREAT | O_RDWR, 0644));
+  errno = 0;
+  r = clonefileat(g_dir, "plain", g_dir, "plain-clone", 0);
+  REC("clonefile of a file never stamped", "r=%d errno=%d", r, r ? errno : 0);
+  struct stat plain_st, plain_clone_st;
+  if (fstatat(g_dir, "plain", &plain_st, 0) != 0 || fstatat(g_dir, "plain-clone", &plain_clone_st, 0) != 0)
+    REC("the clone of a file never stamped", "errno=%d", errno);
+  else
+    REC("the clone of a file never stamped", "%s",
+        plain_st.st_birthtimespec.tv_sec == plain_clone_st.st_birthtimespec.tv_sec &&
+                plain_st.st_birthtimespec.tv_nsec == plain_clone_st.st_birthtimespec.tv_nsec
+            ? "the source's creation time"
+            : "another");
+  unlinkat(g_dir, "plain-clone", 0);
+  unlinkat(g_dir, "plain", 0);
+
+  // A modification time set before the creation time takes it back with it (APFS), by
+  // setattrlist, utimes, futimes and futimens; but not when the same setattrlist gives the
+  // creation time.
+  int early_fd = openat(g_dir, "early", O_CREAT | O_RDWR, 0644);
+  struct timespec early_cr = {1600000000, 0}, early_mod = {1500000000, 0};
+  set_at("a creation time to move back", "early", ATTR_CMN_CRTIME, &early_cr, sizeof early_cr, 0);
+  set_at("an earlier modification time", "early", ATTR_CMN_MODTIME, &early_mod, sizeof early_mod, 0);
+  birth("after an earlier modification time", "early", 0);
+  struct timespec early_both[2] = {{1650000000, 0}, {1400000000, 0}};
+  set_at("a creation time and an earlier modification time", "early", ATTR_CMN_CRTIME | ATTR_CMN_MODTIME, early_both,
+         sizeof early_both, 0);
+  birth("after both", "early", 0);
+  struct timespec early_later = {1700000000, 0};
+  set_at("a later modification time", "early", ATTR_CMN_MODTIME, &early_later, sizeof early_later, 0);
+  birth("after a later modification time", "early", 0);
+  char early_path[PATH_MAX];
+  snprintf(early_path, sizeof early_path, "%s/early", dir);
+  struct timeval early_tv[2] = {{1300000000, 0}, {1300000000, 0}};
+  errno = 0;
+  r = utimes(early_path, early_tv);
+  REC("utimes, earlier", "r=%d errno=%d", r, r ? errno : 0);
+  birth("after utimes, earlier", "early", 0);
+  early_tv[1].tv_sec = 1200000000;
+  errno = 0;
+  r = futimes(early_fd, early_tv);
+  REC("futimes, earlier", "r=%d errno=%d", r, r ? errno : 0);
+  birth("after futimes, earlier", "early", 0);
+  struct timespec early_ft[2] = {{0, UTIME_OMIT}, {1100000000, 3}};
+  errno = 0;
+  r = futimens(early_fd, early_ft);
+  REC("futimens, earlier", "r=%d errno=%d", r, r ? errno : 0);
+  birth("after futimens, earlier", "early", 0);
+  close(early_fd);
+  // A creation time ahead of the clock comes back to the modification time utimes(NULL) sets.
+  struct timespec ahead = {4000000000, 0};
+  set_at("a creation time ahead", "early", ATTR_CMN_CRTIME, &ahead, sizeof ahead, 0);
+  utimes(early_path, NULL);
+  if (fstatat(g_dir, "early", &st, 0) != 0) REC("after utimes of the current time", "errno=%d", errno);
+  else
+    REC("after utimes of the current time", "%s",
+        st.st_birthtimespec.tv_sec == st.st_mtimespec.tv_sec && st.st_birthtimespec.tv_nsec == st.st_mtimespec.tv_nsec
+            ? "the modification time"
+            : "another");
+  unlinkat(g_dir, "early", 0);
+  // The same for a file whose creation time was never set.
+  close(openat(g_dir, "fresh", O_CREAT | O_RDWR, 0644));
+  set_at("an earlier modification time of a new file", "fresh", ATTR_CMN_MODTIME, &early_mod, sizeof early_mod, 0);
+  birth("a new file after an earlier modification time", "fresh", 0);
+  unlinkat(g_dir, "fresh", 0);
+
+  // Setting a file's times by its descriptor leaves the process's record locks on it.
+  int locked = openat(g_dir, "locked", O_CREAT | O_RDWR, 0644);
+  struct flock wr = {.l_type = F_WRLCK, .l_whence = SEEK_SET};
+  if (locked < 0 || fcntl(locked, F_SETLK, &wr) != 0) REC("a record lock", "errno=%d", errno);
+  abi_child("a record lock, seen by another process", lock_seen);
+  struct timeval locked_tv[2] = {{1300000000, 0}, {1300000000, 0}};
+  futimes(locked, locked_tv);
+  abi_child("a record lock after futimes", lock_seen);
+  struct timespec locked_ts[2] = {{0, UTIME_OMIT}, {1200000000, 0}};
+  futimens(locked, locked_ts);
+  abi_child("a record lock after futimens", lock_seen);
+  close(locked);
+  unlinkat(g_dir, "locked", 0);
+
+  // A link keeps a creation time of its own.
+  struct timespec link_born = {1400000000, 0};
+  set_at("the creation time of a link", "link", ATTR_CMN_CRTIME, &link_born, sizeof link_born, FSOPT_NOFOLLOW);
+  if (fstatat(g_dir, "link", &st, AT_SYMLINK_NOFOLLOW) != 0) REC("a link's creation time", "errno=%d", errno);
+  else REC("a link's creation time", "%s", st.st_birthtimespec.tv_sec == 1400000000 ? "kept" : "not kept");
 
   close(fd);
   unlinkat(g_dir, "sub/inner", 0);

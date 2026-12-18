@@ -129,7 +129,7 @@ final class InstallHistory {
         if (all.isEmpty()) label(rows, activity.getString(R.string.ipa_none), 15, ui.textPrimary);
         for (InstallJobs.Job j : all) {
             View line = new View(activity);
-            line.setBackgroundColor(0x33ffffff);
+            line.setBackgroundColor(ui.line);
             rows.addView(line, -1, 1);
             LinearLayout item = column();
             item.setPadding(0,dp(10),0,dp(10));

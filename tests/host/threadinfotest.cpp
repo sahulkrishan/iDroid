@@ -13,6 +13,7 @@
 #include <unistd.h>
 
 #include <atomic>
+#include <cerrno>
 #include <cstdarg>
 #include <cstdint>
 #include <cstdio>
@@ -25,6 +26,7 @@
 #include "../../kernel/mig.h"
 #include "../../kernel/proc.h"
 #include "../../kernel/signals.h"
+#include "../../kernel/threads.h"
 #include "../../kernel/vm.h"
 
 namespace idroid {
@@ -93,17 +95,56 @@ int port_destroy(int task, uint32_t name, int32_t expected_pid) {
 int port_get_refs(int, uint32_t, uint32_t, uint32_t*) { return 4; }
 int port_get_context(uint32_t, uint64_t*) { return 4; }
 int port_set_context(uint32_t, uint64_t) { return 0; }
+static int extract_calls = 0;
+static int extract_task = -1;
+static int32_t extract_pid = -1;
+static uint32_t extract_name = 0, extract_disp = 0;
+static int extract_rc = 0;
+int port_extract_right(int task, int32_t expected_pid, uint32_t name, uint32_t disposition,
+                       uint32_t* out_name, uint32_t* out_disposition) {
+  ++extract_calls;
+  extract_task = task;
+  extract_pid = expected_pid;
+  extract_name = name;
+  extract_disp = disposition;
+  if (extract_rc) return extract_rc;
+  if (task == 0) {  // current_task(): checked only, the reply takes the right as it stands
+    *out_name = name;
+    *out_disposition = disposition;
+    return 0;
+  }
+  *out_name = 0x7703;
+  *out_disposition = 16;  // MOVE_RECEIVE
+  return 0;
+}
 mig::Kobj kobject_of(uint32_t, uint64_t*) { return mig::Kobj::kNone; }
 uint32_t kobject_port(mig::Kobj, uint64_t) { return 0; }
+void kobject_destroy(uint32_t) {}
+void kobject_destroy_key(uint64_t) {}
 static uint32_t owned_thread;
+static uint32_t owned_self;
+// A thread's port as copyout_send hands it out again after the thread dropped its own right:
+// another name for the same port, which has the same key.
+static uint32_t remap_from, remap_to;
 uint64_t kobject_key(uint32_t name, mig::Kobj kind) {
-  return name && name == owned_thread && kind == mig::Kobj::kThread ? 1 : 0;
+  if (!name || kind != mig::Kobj::kThread) return 0;
+  if (remap_to && name == remap_to) return (1ull << 32) | remap_from;
+  return name == owned_thread || name == owned_self ? (1ull << 32) | name : 0;
+}
+uint32_t kobject_copyout_send(uint64_t key, mig::Kobj kind) {
+  if (!key || kind != mig::Kobj::kThread) return 0;
+  uint32_t name = static_cast<uint32_t>(key);
+  return remap_to && name == remap_from ? remap_to : name;
 }
 void processor_set_counts(uint32_t& tasks, uint32_t& threads) { tasks = 1; threads = 1; }
 bool port_space_basic_info(int, uint32_t& table_size, uint32_t& inuse) { table_size = 0; inuse = 0; return false; }
 void set_reclaim_buffer(uint64_t, uint64_t) {}
 bool get_reclaim_buffer(int, uint64_t*, uint64_t*) { return false; }
 }  // namespace ipc
+
+namespace threads {
+int spawn_state(const GuestState&, uint32_t) { return EAGAIN; }
+}  // namespace threads
 
 namespace proc {
 int32_t self_pid() { return getpid(); }
@@ -114,9 +155,18 @@ bool dyld_info_of_pid(int32_t, uint64_t*, uint64_t*) { return false; }
 Cred& cred() { static Cred c{}; return c; }
 int32_t host_pid_of(int32_t p) { return p == getpid() ? getpid() : -1; }
 int task_of_pid(int32_t) { return -1; }
-int32_t memorystatus_level() { return 0; }
-bool host_mem_available_bytes(uint64_t*) { return false; }
+static MemoryPressure pressure{80, false};
+static int host_reads;
+static constexpr uint64_t kFreeBytes = 4096;
+MemoryPressure memory_pressure() { return pressure; }
+bool host_mem_available_bytes(uint64_t* out) {
+  ++host_reads;
+  *out = kFreeBytes;
+  return true;
+}
 int task_suspend_resume(int, bool) { return 0; }
+bool task_role_of_pid(int32_t, int32_t*) { return false; }
+bool set_task_role_of_pid(int32_t, int32_t) { return false; }
 bool crash_report(int, int, uint64_t, uint64_t, uint64_t, uint64_t) { return false; }
 int darwin_signal_to_linux(int s) { return s; }
 void note_exit(int) {}
@@ -134,10 +184,12 @@ int logical_prot(uint64_t, int p) { return p; }
 bool cow_fault(uint64_t) { return false; }
 bool prepare_write(uint64_t, uint64_t) { return false; }
 bool region(uint64_t, Region*) { return false; }
+bool region_from_maps_fd(int, uint64_t, Region*) { return false; }
 }  // namespace memobj
 
 namespace identity {
 bool ios() { return true; }
+bool mac() { return false; }
 }  // namespace identity
 
 namespace iokit {
@@ -158,7 +210,7 @@ bool copy_out(uint64_t dst, const void* src, size_t n) {
 }
 int translate_signal(int s) { return s; }
 bool deliver_signal(int, const siginfo_t*, ucontext_t*) { return false; }
-int32_t audit_auid_of(int32_t) { return -1; }
+AuditIdentity audit_identity_of_pid(int32_t pid) { return {proc::asid_of_pid(pid), -1}; }
 bool entitlement(const char*, const char*, char*, size_t) { return false; }
 }  // namespace trap
 
@@ -208,7 +260,7 @@ struct ReplyView {
 };
 
 static bool call_thread_info(uint32_t port, mig::Kobj kind, int32_t flavor, uint32_t count,
-                             uint32_t payload_bytes, ReplyView* out) {
+                             uint32_t payload_bytes, ReplyView* out, uint32_t id = kMigThreadInfo) {
   uint8_t body[16] = {};
   static const uint8_t kNdr[8] = {0, 0, 0, 0, 1, 0, 0, 0};
   memcpy(body, kNdr, 8);
@@ -219,7 +271,7 @@ static bool call_thread_info(uint32_t port, mig::Kobj kind, int32_t flavor, uint
   rq.size = 24 + 8 + payload_bytes;
   rq.remote = port;
   rq.local = 0x2003;
-  rq.id = kMigThreadInfo;
+  rq.id = id;
   rq.body = body;
   if (!mig::parse(rq)) return false;
 
@@ -263,6 +315,28 @@ static void* peer_main(void* arg) {
   return nullptr;
 }
 
+// Both os_proc_available_memory and TASK_VM_INFO use the same RSS budget.
+// A missing MemAvailable must not publish zero or skip the host cap.
+static void check_budget(long available, int expected_level, bool capped) {
+  proc::pressure = proc::pressure.sample(10000, available);
+  check(proc::memorystatus_level() == expected_level, "guest pressure reading");
+  proc::host_reads = 0;
+  const uint64_t self = mig::self_limit_bytes_remaining();
+  check(capped ? self == proc::kFreeBytes : self > proc::kFreeBytes, "self memory budget");
+  check(proc::host_reads == (capped ? 1 : 0), "self fallback count");
+
+  ReplyView reply{};
+  proc::host_reads = 0;
+  constexpr uint32_t kTaskPort = 0x4003, kTaskInfo = 3405;
+  check(call_thread_info(kTaskPort, mig::Kobj::kTask, 22, 93, 8, &reply, kTaskInfo) &&
+            reply.id == kTaskInfo + 100 && reply.ret == kKernSuccess && reply.count == 93,
+        "TASK_VM_INFO reply");
+  uint64_t remaining = 0;
+  memcpy(&remaining, reply.words + 336 / 4, sizeof remaining);
+  check(capped ? remaining == proc::kFreeBytes : remaining > proc::kFreeBytes, "task memory budget");
+  check(proc::host_reads == (capped ? 1 : 0), "task fallback count");
+}
+
 int main() {
   constexpr uint32_t kSelfPort = 0x5003;
   constexpr uint64_t kSelfTsd = 0x16f012340ull;
@@ -270,6 +344,13 @@ int main() {
   ThreadHost* self = thread_prepare();
   self->tsd = kSelfTsd;
   __atomic_store_n(&self->thread_port, kSelfPort, __ATOMIC_RELEASE);
+
+  check_budget(6000, 60, false);
+  check_budget(-1, 60, true);  // MemTotal only
+  check_budget(-1, 60, true);
+  check_budget(2500, 25, false);
+  check_budget(2499, 24, true);
+  check_budget(7000, 70, false);
 
   // 1. Self THREAD_BASIC_INFO (flavor 3, count 10), including larger input count.
   ReplyView r1{};
@@ -396,6 +477,141 @@ int main() {
   check(psusp.ret == kKernSuccess && psbi[6] == 2 && psbi[8] == 1, "peer suspended state=STOPPED susp=1");
   __atomic_store_n(&pth->suspend_count, 0, __ATOMIC_SEQ_CST);
 
+  // 4a. task_threads (MIG 3402): an OOL array of send rights, one per live thread of this task.
+  {
+    ipc::owned_self = kSelfPort;
+    auto task_threads = [&](mig::Kobj kind, uint64_t task, uint32_t* count, uint32_t out[8], uint8_t* dtype,
+                            uint8_t* ddisp, uint32_t* ret) {
+      uint8_t body[8] = {0, 0, 0, 0, 1, 0, 0, 0};
+      mig::Request rq{};
+      rq.size = 24 + 8;
+      rq.remote = 0x2003;
+      rq.local = 0x2003;
+      rq.id = 3402;
+      rq.body = body;
+      if (!mig::parse(rq)) return false;
+      rq.kobj_data = task;
+      trap::Ctx ctx{};
+      uint8_t reply[256] = {};
+      uint32_t rsize = 0;
+      uint64_t notifier = 0;
+      mig::serve(ctx, kind, rq, reply, sizeof reply, &rsize, &notifier);
+      uint32_t bits;
+      memcpy(&bits, reply, 4);
+      if (!(bits & 0x80000000u)) {
+        if (rsize < 36) return false;
+        memcpy(ret, reply + 32, 4);
+        *count = 0;
+        return true;
+      }
+      uint32_t ndesc, dcount, cnt2;
+      uint64_t addr;
+      memcpy(&ndesc, reply + 24, 4);
+      memcpy(&addr, reply + 28, 8);
+      *ddisp = reply[38];
+      *dtype = reply[39];
+      memcpy(&dcount, reply + 40, 4);
+      if (rsize < 56) return false;
+      memcpy(&cnt2, reply + 52, 4);
+      *ret = (ndesc == 1 && dcount == cnt2) ? 0 : 0xffffffffu;
+      *count = dcount;
+      for (uint32_t i = 0; i < dcount && i < 8; ++i) out[i] = reinterpret_cast<const uint32_t*>(addr)[i];
+      return true;
+    };
+    auto has = [](const uint32_t* a, uint32_t n, uint32_t v) {
+      for (uint32_t i = 0; i < n; ++i)
+        if (a[i] == v) return true;
+      return false;
+    };
+    uint32_t names[8] = {}, cnt = 0, ret = 99;
+    uint8_t dtype = 0, ddisp = 0;
+    check(task_threads(mig::Kobj::kTask, 0, &cnt, names, &dtype, &ddisp, &ret) && ret == 0,
+          "task_threads complex reply parsed");
+    check(dtype == 2 && ddisp == 17, "task_threads descriptor is OOL ports, MOVE_SEND");
+    check(cnt == 2 && has(names, cnt, kSelfPort) && has(names, cnt, PeerState::kPort),
+          "task_threads lists exactly the self and peer thread ports");
+    printf("     task_threads count %u names %#x %#x\n", cnt, names[0], names[1]);
+    uint32_t c2 = 7, r2v = 0;
+    check(task_threads(mig::Kobj::kTask, 1, &c2, names, &dtype, &ddisp, &r2v) && r2v == kKernInvalidArgument,
+          "task_threads of another task is KERN_INVALID_ARGUMENT");
+    check(task_threads(mig::Kobj::kThread, 0, &c2, names, &dtype, &ddisp, &r2v) && r2v == kKernInvalidArgument,
+          "task_threads on a non-task port is KERN_INVALID_ARGUMENT");
+
+    // live_threads keeps a key a thread already has and only derives one for a thread without.
+    {
+      const uint64_t kKept = (1ull << 32) | 0x7777, kDerived = (1ull << 32) | PeerState::kPort;
+      uint64_t self_saved = __atomic_load_n(&self->thread_port_key, __ATOMIC_ACQUIRE);
+      __atomic_store_n(&self->thread_port_key, kKept, __ATOMIC_RELEASE);
+      __atomic_store_n(&pth->thread_port_key, 0, __ATOMIC_RELEASE);
+      LiveThread lt[8];
+      uint32_t ln = live_threads(lt, 8);
+      uint64_t self_key = 0, peer_key = 0;
+      for (uint32_t i = 0; i < ln; ++i) {
+        if (lt[i].port == kSelfPort) self_key = lt[i].key;
+        if (lt[i].port == PeerState::kPort) peer_key = lt[i].key;
+      }
+      check(self_key == kKept && __atomic_load_n(&self->thread_port_key, __ATOMIC_ACQUIRE) == kKept,
+            "live_threads keeps a thread's existing port key");
+      check(peer_key == kDerived && __atomic_load_n(&pth->thread_port_key, __ATOMIC_ACQUIRE) == kDerived,
+            "live_threads derives and caches a key for a thread without one");
+      __atomic_store_n(&self->thread_port_key, self_saved, __ATOMIC_RELEASE);
+    }
+
+    // The peer dropped its own right: copyout_send makes another name for the same port, and
+    // thread_info must resolve it through the port's key.
+    ipc::owned_thread = 0;
+    ipc::remap_from = PeerState::kPort;
+    ipc::remap_to = 0x5999;
+    cnt = 0;
+    check(task_threads(mig::Kobj::kTask, 0, &cnt, names, &dtype, &ddisp, &ret) && ret == 0 && cnt == 2,
+          "task_threads after the peer dropped its right parsed");
+    check(has(names, cnt, 0x5999) && !has(names, cnt, PeerState::kPort),
+          "task_threads gives the dropped-right peer a different name");
+    ReplyView viaNew{};
+    check(call_thread_info(0x5999, mig::Kobj::kThread, 3, 10, 8, &viaNew) && viaNew.ret == kKernSuccess &&
+              viaNew.count == 10,
+          "thread_info resolves the returned name of a dropped-right thread");
+    ReplyView viaOld{};
+    check(call_thread_info(0x5998, mig::Kobj::kThread, 3, 10, 8, &viaOld) && viaOld.ret == kKernInvalidArgument,
+          "thread_info still rejects an unrelated name");
+    ipc::remap_from = ipc::remap_to = 0;
+    ipc::owned_self = 0;
+    ipc::owned_thread = PeerState::kPort;
+  }
+
+  // thread_terminate finds its thread by the port's key, never by a thread's own name: the
+  // peer's own name (kPort) is stale here, a name that now stands for this thread's port. Taking
+  // the peer would send it kTerminateSignal, which this test has no handler for; this thread is
+  // only marked (it would end as its call returned).
+  {
+    const uint64_t kSelfKey = (1ull << 32) | kSelfPort, kPeerKey = (1ull << 32) | PeerState::kPort;
+    const uint64_t self_saved = __atomic_load_n(&self->thread_port_key, __ATOMIC_ACQUIRE);
+    const uint64_t peer_saved = __atomic_load_n(&pth->thread_port_key, __ATOMIC_ACQUIRE);
+    __atomic_store_n(&self->thread_port_key, kSelfKey, __ATOMIC_RELEASE);
+    __atomic_store_n(&pth->thread_port_key, kPeerKey, __ATOMIC_RELEASE);
+    ipc::owned_thread = 0;
+    ipc::remap_from = kSelfPort;
+    ipc::remap_to = PeerState::kPort;
+    const int32_t self_count = __atomic_load_n(&self->suspend_count, __ATOMIC_SEQ_CST);
+    check(thread_terminate_port(PeerState::kPort) == 0 && __atomic_load_n(&self->terminating, __ATOMIC_SEQ_CST) == 1 &&
+              __atomic_load_n(&pth->terminating, __ATOMIC_SEQ_CST) == 0,
+          "thread_terminate takes the thread whose port a stale own name now names, by its key");
+    check(thread_terminate_port(PeerState::kPort) == 37, "a second thread_terminate is KERN_TERMINATED");
+    __atomic_store_n(&self->terminating, 0, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&self->suspend_count, self_count, __ATOMIC_SEQ_CST);
+    // A pthread's thread (bsdthread_create's, a workqueue thread's) is refused, as XNU does.
+    ipc::remap_from = ipc::remap_to = 0;
+    ipc::owned_thread = PeerState::kPort;
+    __atomic_store_n(&pth->pthread_made, 1, __ATOMIC_SEQ_CST);
+    check(thread_terminate_port(PeerState::kPort) == 53 && __atomic_load_n(&pth->terminating, __ATOMIC_SEQ_CST) == 0 &&
+              __atomic_load_n(&pth->suspend_count, __ATOMIC_SEQ_CST) == 0,
+          "thread_terminate refuses a pthread's thread with KERN_DENIED and marks nothing");
+    __atomic_store_n(&pth->pthread_made, 0, __ATOMIC_SEQ_CST);
+    check(thread_terminate_port(0x5998) == 4, "thread_terminate of a name that is no thread is KERN_INVALID_ARGUMENT");
+    __atomic_store_n(&self->thread_port_key, self_saved, __ATOMIC_RELEASE);
+    __atomic_store_n(&pth->thread_port_key, peer_saved, __ATOMIC_RELEASE);
+  }
+
   peer.stop.store(true, std::memory_order_release);
   pthread_join(pt, nullptr);
 
@@ -478,6 +694,71 @@ int main() {
     check(call_port_destroy(mig::Kobj::kTaskInfo, 3, 4242, 0, 0x1503, 4, &rsize, &rid, &ret) &&
               ret == -303 && ipc::port_destroy_calls == before,
           "mach_port_destroy rejects task_info port via MIG kobject filter");
+  }
+
+  // 4c. mach_port_extract_right (MIG 3215): another task's goes to ipc with the pid captured
+  // with its task port (rq.kobj_pid), which ipc checks the slot against under its lock.
+  {
+    struct Extracted { int32_t ret; uint32_t name, disp; bool complex; };
+    auto call_extract = [](mig::Kobj kind, uint64_t kdata, int32_t kpid, uint32_t name, uint32_t disp,
+                           Extracted* out) {
+      uint8_t body[16] = {0, 0, 0, 0, 1, 0, 0, 0};
+      memcpy(body + 8, &name, 4);
+      memcpy(body + 12, &disp, 4);
+      mig::Request rq{};
+      rq.size = 24 + sizeof body;
+      rq.remote = 0x103;
+      rq.local = 0x2003;
+      rq.id = 3215;  // MIG_mach_port_extract_right
+      rq.body = body;
+      rq.kobj_data = kdata;
+      rq.kobj_pid = kpid;
+      if (!mig::parse(rq)) return false;
+      trap::Ctx ctx{};
+      uint8_t reply[128] = {};
+      uint32_t rsize = 0, bits = 0;
+      uint64_t notifier = 0;
+      mig::serve(ctx, kind, rq, reply, sizeof reply, &rsize, &notifier);
+      if (rsize < 36) return false;
+      memcpy(&bits, reply, 4);
+      out->complex = (bits & 0x80000000u) != 0;
+      if (out->complex) {  // header, descriptor count, port descriptor
+        uint32_t dbits = 0;
+        out->ret = 0;
+        memcpy(&out->name, reply + 28, 4);
+        memcpy(&dbits, reply + 36, 4);
+        out->disp = (dbits >> 16) & 0xFF;
+      } else {
+        memcpy(&out->ret, reply + 32, 4);
+      }
+      return true;
+    };
+
+    Extracted x{};
+    ipc::extract_calls = 0;
+    ipc::extract_rc = 0;
+    check(call_extract(mig::Kobj::kTask, 3, 4242, 0x1503, 16, &x) && x.complex && x.name == 0x7703 &&
+              x.disp == 16 && ipc::extract_calls == 1 && ipc::extract_task == 3 &&
+              ipc::extract_pid == 4242 && ipc::extract_name == 0x1503 && ipc::extract_disp == 16,
+          "mach_port_extract_right forwards another task's slot, pid, name and disposition");
+
+    ipc::extract_rc = 16;  // KERN_INVALID_TASK: the slot is another task's by now
+    check(call_extract(mig::Kobj::kTask, 3, 4242, 0x1503, 16, &x) && !x.complex && x.ret == 16 &&
+              ipc::extract_calls == 2,
+          "mach_port_extract_right propagates KERN_INVALID_TASK");
+    ipc::extract_rc = 0;
+
+    check(call_extract(mig::Kobj::kTask, 0 /* current_task() */, 4242, 0x1503, 20, &x) && x.complex &&
+              x.name == 0x1503 && x.disp == 20 && ipc::extract_calls == 3 && ipc::extract_task == 0,
+          "mach_port_extract_right on this task's port is checked, then hands the right back by its own name");
+    ipc::extract_rc = 18;  // KERN_INVALID_VALUE: no right's disposition
+    check(call_extract(mig::Kobj::kTask, 0, 4242, 0x1503, 5, &x) && !x.complex && x.ret == 18 &&
+              ipc::extract_calls == 4,
+          "mach_port_extract_right on this task's port propagates the check's error");
+    ipc::extract_rc = 0;
+    check(call_extract(mig::Kobj::kThread, 0, 4242, 0x1503, 20, &x) && !x.complex && x.ret == 16 &&
+              ipc::extract_calls == 4,
+          "mach_port_extract_right on a thread port is KERN_INVALID_TASK");
   }
 
   // 5. Error paths: short buffers, unknown flavor, invalid kobject, unknown port, short request.

@@ -1,0 +1,12 @@
+another reader: opened 1 errno 0
+exclusive: opened 0 errno 35
+exclusive truncate: opened 0 errno 35
+length: 3
+mapped with duplicate: opened 0 errno 35
+mapped after last close: opened 1 errno 0
+reader during write: opened 0 errno 35
+writer still open: opened 0 errno 35
+last close: opened 1 errno 0
+truncate after release: length 0 readonly 1
+directory: opened 0 errno 21
+end: reached

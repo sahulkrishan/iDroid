@@ -1,0 +1,8 @@
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<resources>
+    <string name="mic_input">الميكروفون</string>
+    <string name="mic_disabled">متوقف · سيُخفى الميكروفون في المرة القادمة التي يبدأ فيها iOS.</string>
+    <string name="mic_enabled">يعمل · متاح من بدء تشغيل iOS القادم ما دام iDroid في الواجهة.</string>
+    <string name="mic_denied">اسمح لـ iDroid بالوصول إلى الميكروفون في إعدادات Android، ثم عُد إلى هنا وشغّل الميكروفون.</string>
+    <string name="mic_revoked">يعمل، لكن الإذن مفقود. انقر لإيقافه.</string>
+</resources>

@@ -816,7 +816,7 @@ test('a report without logs is closed with one reply that announces it only once
     assert.doesNotMatch(h.state.posts[0].body, /Closing/);
     assert.ok(h.state.posts[0].body.endsWith(`${marker(inputId(h.live(), []), 'pending')}\n*iDroid Bot*`));
     const reply = h.triage();
-    assert.match(reply, /Share logs/);
+    assert.ok(reply.includes('**Settings** → **Feedback and diagnostics** → **Share logs**'));
     assert.match(reply, /Closing until the logs are here: reply with them, and it is reopened/);
     assert.ok(reply.endsWith(`${marker(inputId(h.live(), []), 'closed')}\n*iDroid Bot*`));
     assert.deepEqual(h.labels(), ['bug', 'triage:needs-info', 'needs-logs']);
@@ -1028,6 +1028,7 @@ test('a report waiting for its author past STALE_DAYS is closed with one reply',
     assert.equal(h.state.posts.length, 1);
     assert.doesNotMatch(h.state.posts[0].body, /Closing/);
     const reply = h.triage();
+    assert.ok(reply.includes('**Settings** → **Feedback and diagnostics** → **Share logs**'));
     assert.match(reply, /waited 7 days for what was asked above\. Closing it until that is here/);
     assert.ok(reply.endsWith(`${marker(inputId(h.live(), []), 'stale')}\n*iDroid Bot*`));
     assert.deepEqual(h.labels(), ['bug', 'triage:needs-info']);
@@ -1060,6 +1061,7 @@ test('the stale rule waits on the author, and on a person in the project\'s thre
         events: [LABELED_BY('tiann', '2026-12-01T01:00:00Z')],
     });
     assert.deepEqual((await byPerson.stale('2026-12-20T00:00:00Z')).closed, [1700]);
+    assert.ok(byPerson.triage().includes('**设置** → **反馈与诊断** → **分享日志**'));
     assert.match(byPerson.triage(), /已经 7 天了。先关闭/);
 
     for (const [name, overrides] of [

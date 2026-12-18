@@ -36,6 +36,7 @@ final class QuickButton extends FrameLayout {
         button = new ImageButton(context);
         button.setBackground(background);
         button.setImageResource(R.drawable.nav_assist);
+        button.setColorFilter(context.getColor(R.color.text_primary));
         button.setScaleType(ImageButton.ScaleType.CENTER);
         button.setContentDescription(context.getString(R.string.nav_title));
         button.setOnClickListener(v -> show.run());

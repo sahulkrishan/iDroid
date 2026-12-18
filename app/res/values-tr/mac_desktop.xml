@@ -66,6 +66,28 @@
     <string name="mac_desktop_mode_external">Harici Ekran / DeX</string>
     <string name="mac_desktop_mode_external_desc">scrcpy olmadan doğrudan USB-C HDMI/DP, DeX veya geliştirici masaüstü ekranı</string>
 
+    <string name="mac_desktop_video_codec">Video kodeği</string>
+    <string name="mac_desktop_video_codec_h265">H.265 (HEVC)</string>
+    <string name="mac_desktop_video_codec_h265_desc">Daha yüksek sıkıştırma verimliliğiyle daha keskin metin ve geçişler (desteklendiğinde önerilir)</string>
+    <string name="mac_desktop_video_codec_h264">H.264 (AVC)</string>
+    <string name="mac_desktop_video_codec_h264_desc">Eski cihazlar için en geniş kodlayıcı uyumluluğu</string>
+    <string name="mac_desktop_video_codec_av1">AV1</string>
+    <string name="mac_desktop_video_codec_av1_desc">Donanım AV1 kodlayıcılı cihazlarda en yüksek sıkıştırma verimliliği</string>
+
+    <string name="mac_desktop_video_bitrate">Video bit hızı</string>
+    <string name="mac_desktop_video_bitrate_24">24 Mbps</string>
+    <string name="mac_desktop_video_bitrate_24_desc">Daha düşük bant genişliği — kablosuz ADB için uygundur</string>
+    <string name="mac_desktop_video_bitrate_40">40 Mbps</string>
+    <string name="mac_desktop_video_bitrate_40_desc">Dengeli ayrıntı ve renk netliği (önerilen)</string>
+    <string name="mac_desktop_video_bitrate_60">60 Mbps</string>
+    <string name="mac_desktop_video_bitrate_60_desc">USB üzerinden QHD / WQXGA için yüksek kalite</string>
+    <string name="mac_desktop_video_bitrate_80">80 Mbps</string>
+    <string name="mac_desktop_video_bitrate_80_desc">USB üzerinden en yüksek görüntü kalitesi</string>
+
+    <string name="mac_desktop_full_range_color">Tam aralık BT.709 renk</string>
+    <string name="mac_desktop_full_range_color_on">Soluk renkleri azaltmak için tam 0–255 BT.709 çıkışı ister (color-range=1, color-standard=1)</string>
+    <string name="mac_desktop_full_range_color_off">Kodlayıcının varsayılan renk aralığını ve matrisini kullanır</string>
+
     <string name="mac_desktop_swap_alt_cmd">Alt ↔ Cmd değiştir</string>
     <string name="mac_desktop_swap_alt_cmd_on">Alt, Command (⌘) ve Meta/Win, Option (⌥) olarak davranır — Windows/Linux klavyelerde kullanışlıdır</string>
     <string name="mac_desktop_swap_alt_cmd_off">Standart eşleme: Alt → Option (⌥), Meta/Win/Cmd → Command (⌘)</string>

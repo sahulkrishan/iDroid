@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-// AVC and HEVC decoders for the simulated iPhone. The callbacks below run on guest threads
+// VideoToolbox decoders for the simulated iPhone and Mac. The callbacks below run on guest threads
 // with guest TLS. Keep this translation unit freestanding: no host system calls,
 // C++ runtime initialization, or host allocator. Ikernel provides the device fd.
 //
@@ -9,6 +9,7 @@
 // On this arm64e cache CMBaseClassVersion is pointer-aligned. The emulator only
 // selects this implementation for the cache and registration in kernel/avc.h.
 #include "avc.h"
+#include "log.h"
 
 namespace idroid::avc {
 namespace {
@@ -25,6 +26,7 @@ constexpr unsigned kDoNotOutput = 2, kAsynchronous = 1, kDropped = 2;
 
 using Factory = int (*)(unsigned, Ref, Ref*);
 constexpr unsigned kX420 = 0x78343230;  // 10-bit video-range bi-planar YCbCr
+constexpr bool packet_codec(unsigned codec) { return codec == kVp9 || codec == kAv1; }
 
 template <class F>
 F symbol(const char* name) {
@@ -67,8 +69,13 @@ struct Api {
   Size (*CVPixelBufferGetBytesPerRowOfPlane)(Ref, Size);
   Size (*CVPixelBufferGetHeightOfPlane)(Ref, Size);
   int (*CVPixelBufferUnlockBaseAddress)(Ref, Size);
+  Ref (*CVPixelBufferGetIOSurface)(Ref);
+  unsigned (*IOSurfaceGetID)(Ref);
+  // Darwin arm64 passes the variadic ioctl argument on the stack. Place
+  // it there as well as in x2 for the non-variadic syscall entry point.
+  int (*ioctl)(int, Size, Ref, Ref, Ref, Ref, Ref, Ref, Ref);
 
-  bool load(bool hevc) {
+  bool load(unsigned codec) {
 #define RESOLVE(fn) \
   if (!(fn = symbol<decltype(fn)>(#fn))) return false
     RESOLVE(open);
@@ -91,10 +98,12 @@ struct Api {
     RESOLVE(CMDerivedObjectCreate);
     RESOLVE(CMBaseObjectGetDerivedStorage);
     RESOLVE(CMVideoFormatDescriptionGetDimensions);
-    getParameterSet =
-        symbol<decltype(getParameterSet)>(hevc ? "CMVideoFormatDescriptionGetHEVCParameterSetAtIndex"
-                                               : "CMVideoFormatDescriptionGetH264ParameterSetAtIndex");
-    if (!getParameterSet) return false;
+    if (!packet_codec(codec)) {
+      getParameterSet =
+          symbol<decltype(getParameterSet)>(codec == kHevc ? "CMVideoFormatDescriptionGetHEVCParameterSetAtIndex"
+                                                          : "CMVideoFormatDescriptionGetH264ParameterSetAtIndex");
+      if (!getParameterSet) return false;
+    }
     RESOLVE(CMSampleBufferGetDataBuffer);
     RESOLVE(CMBlockBufferGetDataLength);
     RESOLVE(CMBlockBufferCopyDataBytes);
@@ -110,11 +119,19 @@ struct Api {
     RESOLVE(CVPixelBufferGetBytesPerRowOfPlane);
     RESOLVE(CVPixelBufferGetHeightOfPlane);
     RESOLVE(CVPixelBufferUnlockBaseAddress);
+    if (active.mac) {
+      CVPixelBufferGetIOSurface = symbol<decltype(CVPixelBufferGetIOSurface)>("CVPixelBufferGetIOSurface");
+      IOSurfaceGetID = symbol<decltype(IOSurfaceGetID)>("IOSurfaceGetID");
+      ioctl = symbol<decltype(ioctl)>("ioctl");
+    }
 #undef RESOLVE
     return true;
   }
 
-  int connect(bool hevc) const { return open(hevc ? kHevcDevice : kDevice, 2); }  // O_RDWR
+  int connect(unsigned codec) const {
+    const char* path = codec == kVp9 ? kVp9Device : codec == kAv1 ? kAv1Device : codec == kHevc ? kHevcDevice : kDevice;
+    return open(path, 2);  // O_RDWR
+  }
 };
 
 struct Pending {
@@ -126,8 +143,9 @@ struct Video {
   Api api;
   Ref session, format;
   int fd;
-  bool stopped, changingFd, hevc, primeIsCra, skipRasl;
-  unsigned pixelFormat, rowBytes;
+  unsigned codec;
+  bool stopped, changingFd, primeIsCra, skipRasl, surfaces;
+  unsigned pixelFormat, rowBytes, temporalLimit;
   unsigned width, height, submitted, delivered;
   static constexpr Size kChunkRows = 32;
   uint8_t *bytes, *scratch, *prime;
@@ -185,7 +203,7 @@ struct Video {
     if (old >= 0) api.close(old);
   }
   bool reconnect() {
-    int next = api.connect(hevc);
+    int next = api.connect(codec);
     if (next < 0) return false;
     lockFd();
     bool accept = !cancelled();
@@ -195,14 +213,35 @@ struct Video {
     return accept;
   }
 
-  bool configure() {
-    auto dim = api.CMVideoFormatDescriptionGetDimensions(format);
-    if (dim.width <= 0 || dim.height <= 0 || dim.width > 4096 || dim.height > 4096 ||
-        dim.width * dim.height > 4096 * 2304 || ((dim.width | dim.height) & 1))
+  // AV1 and VP9 use the sample description record, not NAL parameter
+  // sets. An elementary stream may carry its configuration in-band.
+  bool sendRecord() {
+    auto extension = symbol<Ref (*)(Ref, Ref)>("CMFormatDescriptionGetExtension");
+    auto atoms = symbol<Ref*>("kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms");
+    auto string = symbol<Ref (*)(Ref, const char*, uint32_t)>("CFStringCreateWithCString");
+    auto value = symbol<Ref (*)(Ref, Ref)>("CFDictionaryGetValue");
+    auto length = symbol<Size (*)(Ref)>("CFDataGetLength");
+    auto data = symbol<const uint8_t* (*)(Ref)>("CFDataGetBytePtr");
+    auto type = symbol<Size (*)(Ref)>("CFGetTypeID");
+    auto dictType = symbol<Size (*)()>("CFDictionaryGetTypeID");
+    auto dataType = symbol<Size (*)()>("CFDataGetTypeID");
+    if (!extension || !atoms || !*atoms || !string || !value || !length || !data || !type || !dictType || !dataType)
       return false;
-    width = dim.width;
-    height = dim.height;
-    if (!put(hevc ? 0x49485631 : 0x49415631) || !put(width) || !put(height)) return false;  // IHV1 / IAV1
+    Ref dict = extension(format, *atoms);
+    if (!dict) return put(0);
+    if (type(dict) != dictType()) return false;
+    Ref key = string(nullptr, codec == kVp9 ? "vpcC" : "av1C", 0x08000100u);
+    if (!key) return false;
+    Ref record = value(dict, key);
+    api.CFRelease(key);
+    if (!record) return put(0);
+    if (type(record) != dataType()) return false;
+    Size n = length(record);
+    return n <= 65535 && put(n) && (!n || (data(record) && writeAll(data(record), n)));
+  }
+
+  bool sendParameters() {
+    bool hevc = codec == kHevc;
     const Size sets = hevc ? 3 : 2;  // VPS (HEVC only), SPS, PPS
     const uint8_t* params[3]{};
     Size sizes[3]{}, count = 1;
@@ -227,8 +266,37 @@ struct Video {
     }
     for (Size i = 0; i < sets; i++)
       if (!params[i] || !put(sizes[i]) || !writeAll(params[i], sizes[i])) return false;
+    return true;
+  }
+
+  bool configure() {
+    auto dim = api.CMVideoFormatDescriptionGetDimensions(format);
+    if (dim.width <= 0 || dim.height <= 0 || dim.width > 4096 || dim.height > 4096 ||
+        dim.width * dim.height > 4096 * 2304 || ((dim.width | dim.height) & 1))
+      return false;
+    unsigned oldWidth = width, oldHeight = height;
+    width = dim.width;
+    height = dim.height;
+    bool aerial = codec == kHevc && active.aerial;
+    unsigned magic = aerial ? 0x49485632 : codec == kHevc ? 0x49485631 : codec == kVp9 ? 0x49565039
+                     : codec == kAv1 ? 0x49414f31 : 0x49415631;
+    surfaces = active.mac && api.CVPixelBufferGetIOSurface && api.IOSurfaceGetID && api.ioctl;
+    if (surfaces) magic |= 0x80000000u;
+    if (!put(magic) || !put(width) || !put(height)) return false;
+    if (aerial && (!put(active.panel_width) || !put(active.panel_height))) return false;
+    if (!(packet_codec(codec) ? sendRecord() : sendParameters())) return false;
     uint32_t status;
-    if (!get(status) || (status != 0 && !(hevc && status == 10))) return false;
+    if (!get(status) || (status != 0 && !(codec != kAvc && status == 10))) return false;
+    if (aerial) {
+      uint32_t limit, w, h;
+      if (status != 0 || !get(limit) || !limit || limit > 7 || (temporalLimit && temporalLimit != limit) ||
+          !get(w) || !get(h) || !w || !h || ((w | h) & 1) || w > width || h > height ||
+          w * height != h * width || (oldWidth && (w != oldWidth || h != oldHeight)))
+        return false;
+      temporalLimit = limit;
+      width = w;
+      height = h;
+    }
     // 重建会话时不能改变既有像素池的位深。P010 与 x420 的有效位均在高 10 位。
     unsigned next = status == 10 ? kX420 : k420v;
     if (pixelFormat && pixelFormat != next) return false;
@@ -280,8 +348,30 @@ struct Video {
         api.CVPixelBufferGetPlaneCount(buffer) != 2 || api.CVPixelBufferLockBaseAddress(buffer, 0))
       return kFailed;
     int rc = 0;
+    if (surfaces) {
+      Ref surface = api.CVPixelBufferGetIOSurface(buffer);
+      int transfer = -1;
+      auto y = reinterpret_cast<uint64_t>(api.CVPixelBufferGetBaseAddressOfPlane(buffer, 0));
+      auto uv = reinterpret_cast<uint64_t>(api.CVPixelBufferGetBaseAddressOfPlane(buffer, 1));
+      if (surface && y && uv && api.CVPixelBufferGetBytesPerRowOfPlane(buffer, 0) == rowBytes &&
+          api.CVPixelBufferGetBytesPerRowOfPlane(buffer, 1) == rowBytes &&
+          api.CVPixelBufferGetHeightOfPlane(buffer, 0) >= height &&
+          api.CVPixelBufferGetHeightOfPlane(buffer, 1) >= height / 2) {
+        VideoSurface range{y, uv, api.IOSurfaceGetID(surface), rowBytes * height};
+        transfer = api.ioctl(fd, kVideoSurface, &range, nullptr, nullptr, nullptr, nullptr, nullptr, &range);
+      }
+      if (transfer >= 0) {
+        // The ioctl owns the entire transfer, including cancellation. Only
+        // a failure before sending the mode byte can use the socket fallback.
+        if (transfer != 0 || cancelled()) rc = kFailed;
+        if (api.CVPixelBufferUnlockBaseAddress(buffer, 0)) rc = kFailed;
+        return rc;
+      }
+      uint8_t fallback = 0;
+      if (!writeAll(&fallback, 1)) rc = kFailed;
+    }
     // 管道使用紧凑 NV12 或 P010，两平面按客体返回的行距分别写入。
-    for (int p = 0; p < 2; p++) {
+    for (int p = 0; !rc && p < 2; p++) {
       auto dst = api.CVPixelBufferGetBaseAddressOfPlane(buffer, p);
       Size stride = api.CVPixelBufferGetBytesPerRowOfPlane(buffer, p);
       Size rows = p ? height / 2 : height;
@@ -299,7 +389,10 @@ struct Video {
     Ref buffer = nullptr;
     int rc = 0;
     if (!p.frame || (p.flags & kDoNotOutput)) {
-      if (!readRows(nullptr, 0, height * 3 / 2)) rc = kFailed;
+      if (surfaces) {
+        uint8_t discard = 2;
+        if (!writeAll(&discard, 1)) rc = kFailed;
+      } else if (!readRows(nullptr, 0, height * 3 / 2)) rc = kFailed;
       if (!p.frame) return rc;  // reference frame replayed after a preview drain
     } else {
       Ref pool = api.VTDecoderSessionGetPixelBufferPool(session);
@@ -389,7 +482,7 @@ int start(Ref obj, Ref session, Ref format) {
 enum class Picture { Other, Idr, Cra, Rasl };
 
 // Only the four-byte lengths advertised in the format description are accepted.
-bool annexB(uint8_t* bytes, Size n, bool hevc, Picture& picture) {
+bool annexB(uint8_t* bytes, Size n, bool hevc, Picture& picture, unsigned& temporal) {
   bool seenVcl = false;
   for (Size pos = 0; pos < n;) {
     if (n - pos < 4) return false;
@@ -403,6 +496,7 @@ bool annexB(uint8_t* bytes, Size n, bool hevc, Picture& picture) {
       // AUD and SEI can precede the first slice. Classify the picture once.
       if (type < 32 && !seenVcl) {
         seenVcl = true;
+        temporal = bytes[pos + 5] & 7;  // nuh_temporal_id_plus1
         if (type == 19 || type == 20) picture = Picture::Idr;
         if (type == 21) picture = Picture::Cra;
         if (type == 8 || type == 9) picture = Picture::Rasl;
@@ -413,6 +507,32 @@ bool annexB(uint8_t* bytes, Size n, bool hevc, Picture& picture) {
     uint32_t prefix = 0x01000000;
     __builtin_memcpy(bytes + pos, &prefix, 4);
     pos += 4 + size;
+  }
+  return true;
+}
+
+// CoreMedia's per-sample NotSync flag defaults to false. Consult it only
+// at a packet-stream boundary, not on every frame. If a player supplies
+// no attachments after draining a one-frame preview, keep replaying its
+// saved reference so that an unmarked inter frame can follow it.
+bool packetSync(Ref sample, bool havePreview) {
+  auto attachments = symbol<Ref (*)(Ref, uint8_t)>("CMSampleBufferGetSampleAttachmentsArray");
+  if (!attachments) return false;
+  Ref array = attachments(sample, false);
+  if (!array) return !havePreview;
+  auto count = symbol<long (*)(Ref)>("CFArrayGetCount");
+  auto item = symbol<Ref (*)(Ref, long)>("CFArrayGetValueAtIndex");
+  auto get = symbol<Ref (*)(Ref, Ref)>("CFDictionaryGetValue");
+  auto cfFalse = symbol<Ref*>("kCFBooleanFalse");
+  if (!count || !item || !get || !cfFalse || !*cfFalse || count(array) != 1) return false;
+  Ref dict = item(array, 0);
+  if (!dict) return false;
+  for (auto name : {"kCMSampleAttachmentKey_NotSync", "kCMSampleAttachmentKey_PartialSync",
+                    "kCMSampleAttachmentKey_DependsOnOthers"}) {
+    auto key = symbol<Ref*>(name);
+    if (!key || !*key) return false;
+    Ref value = get(dict, *key);
+    if (value && value != *cfFalse) return false;
   }
   return true;
 }
@@ -433,12 +553,17 @@ int decode(Ref obj, Ref frame, Ref sample, unsigned flags, unsigned* info) {
     v.capacity = n;
   }
   Picture picture = Picture::Other;
-  if (v.api.CMBlockBufferCopyDataBytes(block, 0, n, v.bytes) || !annexB(v.bytes, n, v.hevc, picture))
+  unsigned temporal = 0;
+  if (v.api.CMBlockBufferCopyDataBytes(block, 0, n, v.bytes) ||
+      (!packet_codec(v.codec) && !annexB(v.bytes, n, v.codec == kHevc, picture, temporal)))
     return kBadData;
+  if (v.temporalLimit && temporal > v.temporalLimit)
+    return v.api.VTDecoderSessionEmitDecodedFrame(v.session, frame, 0, kDropped, nullptr);
 
   // AVPlayer drains the initial preview before continuing the same session.
   // Re-prime the new codec without emitting the preview twice.
   bool access = picture == Picture::Idr || picture == Picture::Cra;
+  if (packet_codec(v.codec) && (!v.submitted || v.fd < 0)) access = packetSync(sample, v.prime != nullptr);
   if (v.fd < 0) {
     if (!access && !v.prime) return v.fail(kFailed);
     if (!v.reconnect() || !v.configure()) return v.fail(kFailed);
@@ -502,12 +627,12 @@ constexpr Decoder decoder = {3, start, decode, nullptr, nullptr, nullptr, nullpt
 constexpr Table table = {nullptr, &base, &decoder};
 }  // namespace
 
-static int create_decoder(unsigned type, Ref allocator, Ref* out, bool hevc) {
-  auto original = reinterpret_cast<Factory>(hevc ? active.hevc_factory : active.factory);
+static int create_decoder(unsigned type, Ref allocator, Ref* out, unsigned codec) {
+  auto original = reinterpret_cast<Factory>(codec == kHevc ? active.hevc_factory : active.factory);
   auto fallback = [&]() -> int { return original ? original(type, allocator, out) : kUnsupported; };
-  Api api;
-  if (!api.load(hevc)) return fallback();
-  int fd = api.connect(hevc);
+  Api api{};
+  if (!api.load(codec)) return fallback();
+  int fd = api.connect(codec);
   if (fd < 0) return fallback();
   int rc = api.CMDerivedObjectCreate(allocator, &table, api.VTVideoDecoderGetClassID(), out);
   if (rc) {
@@ -517,16 +642,31 @@ static int create_decoder(unsigned type, Ref allocator, Ref* out, bool hevc) {
   Video* v = api.CMBaseObjectGetDerivedStorage(*out);
   *v = {};
   v->api = api;
-  v->hevc = hevc;
+  v->codec = codec;
   v->fd = fd;
   return 0;
 }
 
-int create(unsigned type, Ref allocator, Ref* out) { return create_decoder(type, allocator, out, false); }
-int create_hevc(unsigned type, Ref allocator, Ref* out) { return create_decoder(type, allocator, out, true); }
+int create(unsigned type, Ref allocator, Ref* out) { return create_decoder(type, allocator, out, kAvc); }
+int create_hevc(unsigned type, Ref allocator, Ref* out) { return create_decoder(type, allocator, out, kHevc); }
+static int create_vp9(unsigned type, Ref allocator, Ref* out) { return create_decoder(type, allocator, out, kVp9); }
+static int create_av1(unsigned type, Ref allocator, Ref* out) { return create_decoder(type, allocator, out, kAv1); }
 
 namespace {
-void register_mac_decoders() {
+void log_line(const char* msg, Size len) {
+#ifdef __aarch64__
+  register long x0 asm("x0") = kLogFd;
+  register long x1 asm("x1") = reinterpret_cast<long>(msg);
+  register long x2 asm("x2") = static_cast<long>(len);
+  register long x8 asm("x8") = 64;  // Linux aarch64 __NR_write
+  asm volatile("svc #0" : "+r"(x0) : "r"(x1), "r"(x2), "r"(x8) : "memory");
+#else
+  (void)msg;
+  (void)len;
+#endif
+}
+
+bool register_rated_decoder(unsigned codec, Factory factory) {
   auto cfStr = symbol<Ref (*)(Ref, const char*, uint32_t)>("CFStringCreateWithCString");
   auto cfNum = symbol<Ref (*)(Ref, long, const void*)>("CFNumberCreate");
   auto cfDict = symbol<Ref (*)(Ref, Ref*, Ref*, long, Ref, Ref)>("CFDictionaryCreate");
@@ -534,7 +674,7 @@ void register_mac_decoders() {
   auto keyCb = symbol<Ref>("kCFTypeDictionaryKeyCallBacks");
   auto valCb = symbol<Ref>("kCFTypeDictionaryValueCallBacks");
   auto cfTrue = symbol<Ref*>("kCFBooleanTrue");
-  if (!cfStr || !cfNum || !cfDict || !cfRel || !keyCb || !valCb || !cfTrue || !*cfTrue) return;
+  if (!cfStr || !cfNum || !cfDict || !cfRel || !keyCb || !valCb || !cfTrue || !*cfTrue) return false;
 
   constexpr uint32_t kUtf8 = 0x08000100u;
   int32_t rating = 500;  // above AppleH264SW (200), VCPHEVC (default), and AppleVideoDecoder (400)
@@ -552,14 +692,58 @@ void register_mac_decoders() {
   if (kHw) cfRel(kHw);
   if (kSandbox) cfRel(kSandbox);
   if (vRating) cfRel(vRating);
-  if (!info) return;
+  if (!info) return false;
 
   auto reg = reinterpret_cast<int (*)(unsigned, Ref, Factory)>(active.registration);
-  if ((requested & kAvc) && reg(0x61766331u /*avc1*/, info, create) == 0)
-    registered.fetch_or(kAvc, std::memory_order_release);
+  const bool ok = reg(codec, info, factory) == 0;
   cfRel(info);
+  return ok;
+}
+
+void register_mac_decoders() {
+  // macOS otherwise filters out VP9 before consulting our decoder factory.
+  if (active.mac_codecs & kVp9) {
+    auto enable = symbol<void (*)(unsigned)>("VTRegisterSupplementalVideoDecoderIfAvailable");
+    if (enable) enable(0x76703039u /*vp09*/);
+  }
+  if ((active.mac_codecs & kAvc) && register_rated_decoder(0x61766331u /*avc1*/, create)) {
+    registered.fetch_or(kAvc, std::memory_order_release);
+    static constexpr char msg[] = "ikernel: registered Android AVC decoder for macOS\n";
+    log_line(msg, sizeof(msg) - 1);
+  }
+  if ((active.mac_codecs & kHevc) && register_rated_decoder(0x68766331u /*hvc1*/, create_hevc)) {
+    registered.fetch_or(kHevc, std::memory_order_release);
+    static constexpr char msg[] = "ikernel: registered Android HEVC decoder for macOS\n";
+    log_line(msg, sizeof(msg) - 1);
+  }
+  if ((active.mac_codecs & kVp9) && register_rated_decoder(0x76703039u /*vp09*/, create_vp9)) {
+    registered.fetch_or(kVp9, std::memory_order_release);
+    static constexpr char msg[] = "ikernel: registered Android VP9 decoder for macOS\n";
+    log_line(msg, sizeof(msg) - 1);
+  }
+  if ((active.mac_codecs & kAv1) && register_rated_decoder(0x61763031u /*av01*/, create_av1)) {
+    registered.fetch_or(kAv1, std::memory_order_release);
+    static constexpr char msg[] = "ikernel: registered Android AV1 decoder for macOS\n";
+    log_line(msg, sizeof(msg) - 1);
+  }
 }
 }  // namespace
+
+int register_ios_hevc(unsigned type, Ref info, void* original_factory) {
+  auto reg = reinterpret_cast<int (*)(unsigned, Ref, Factory)>(active.registration);
+  // Keep Apple's built-in VCPHEVCDecoder registered so ImageIO/CMPhoto HEIC still
+  // images (including monochrome alpha channels and decoder property queries) fall
+  // back to it instead of failing when create_hevc declines them.
+  int rc = reg(type, info, reinterpret_cast<Factory>(original_factory));
+  if (rc != 0) return rc;
+  if (register_rated_decoder(0x68766331u /*hvc1*/, create_hevc)) {
+    if (!(registered.fetch_or(kHevc, std::memory_order_release) & kHevc)) {
+      static constexpr char kMsg[] = "ikernel: registered Android HEVC decoder\n";
+      log_line(kMsg, sizeof(kMsg) - 1);
+    }
+  }
+  return rc;
+}
 
 int mac_create_session(void* a0, void* a1, void* a2, void* a3, void* a4, void* a5, void* a6) {
   int expected = 0;

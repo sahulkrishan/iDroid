@@ -1,0 +1,15 @@
+locked open: 1
+children before any child: 0
+children before any child, nothing used: 1
+self: 0
+self user time shows: 1
+self usec in range: 1
+self maxrss in bytes: 1
+wait4: 1
+wait4 child user time shows: 1
+children: 0
+children user time shows: 1
+waitpid: 1
+children after waitpid grew: 1
+bad who: -1 errno 22
+end: reached

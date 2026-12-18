@@ -18,6 +18,40 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+static int listed_id(const char* path, const char* name, uint64_t expected) {
+  DIR* dir = opendir(path);
+  if (!dir) return 0;
+  int ok = 0;
+  struct dirent* e;
+  while ((e = readdir(dir))) {
+    if (!strcmp(e->d_name, name)) { ok = e->d_ino == expected; break; }
+  }
+  closedir(dir);
+  return ok;
+}
+
+// revisiond opens the root of the document's volume by object ID, before
+// any directory listing could have recorded that ID in the inode cache.
+static int volume_root(void) {
+  struct attrlist al = {.bitmapcount = ATTR_BIT_MAP_COUNT, .commonattr = ATTR_CMN_FSID | ATTR_CMN_FILEID};
+  struct __attribute__((packed)) { uint32_t len; fsid_t fsid; uint64_t ino; } r;
+  if (getattrlist("/", &al, &r, sizeof r, 0) || r.ino != 2) return 0;
+  fsid_t fs = r.fsid;
+  uint64_t ino = r.ino;
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+  int fd = syscall(SYS_openbyid_np, &fs, &ino, O_EVTONLY | O_NOFOLLOW | O_NONBLOCK);
+#pragma clang diagnostic pop
+  if (fd < 0) return 0;
+  struct stat st, opened;
+  char path[1024];
+  int ok = !stat("/", &st) && !fstat(fd, &opened) && S_ISDIR(opened.st_mode) &&
+           st.st_dev == opened.st_dev && st.st_ino == r.ino && opened.st_ino == r.ino &&
+           fsgetpath(path, sizeof path, &fs, ino) > 0 && !strcmp(path, "/");
+  close(fd);
+  return ok;
+}
+
 // Resolving one missing bookmark component must not forget the others.
 // Put the target beyond the fallback walk's depth, so only the path learned
 // from getattrlist can answer. The wide directory exercises cache pressure.
@@ -87,7 +121,22 @@ static int renamed_hint(const char* dir) {
   return ok;
 }
 
+static const char* packed_string(const unsigned char* r, unsigned len, unsigned at) {
+  attrreference_t ref;
+  if (at > len || sizeof ref > len - at) return NULL;
+  memcpy(&ref, r + at, sizeof ref);
+  if (ref.attr_dataoffset < 0 || (unsigned)ref.attr_dataoffset > len - at) return NULL;
+  at += ref.attr_dataoffset;
+  if (!ref.attr_length || ref.attr_length > len - at || r[at + ref.attr_length - 1]) return NULL;
+  return (const char*)r + at;
+}
+
 int main(void) {
+  int root = volume_root() && listed_id("/", ".", 2) && listed_id("/", "..", 2) && listed_id("/usr", "..", 2);
+  struct stat cryptex;
+  if (!lstat("/System/Cryptexes/OS", &cryptex) && S_ISLNK(cryptex.st_mode))
+    root &= listed_id("/System/Cryptexes", "OS", cryptex.st_ino);
+  printf("open volume root by id: %s\n", root ? "found" : "lost");
   const char* dir = "/tmp/bigdir";
   enum { kFiles = 700 };
   removefile(dir, NULL, REMOVEFILE_RECURSIVE);
@@ -99,8 +148,11 @@ int main(void) {
   }
   struct attrlist al = {0};
   al.bitmapcount = ATTR_BIT_MAP_COUNT;
-  al.commonattr = ATTR_CMN_RETURNED_ATTRS | ATTR_CMN_NAME | ATTR_CMN_OBJTYPE | ATTR_CMN_FILEID;
+  al.commonattr = ATTR_CMN_RETURNED_ATTRS | ATTR_CMN_NAME | ATTR_CMN_OBJTYPE | ATTR_CMN_FILEID | ATTR_CMN_FULLPATH;
   int d = open(dir, O_RDONLY | O_DIRECTORY);
+  char parent[1024];
+  if (fcntl(d, F_GETPATH, parent) < 0) return 1;
+  size_t plen = strlen(parent);
   static unsigned char buf[8192];
   static char seen[kFiles];
   int total = 0, calls = 0, bad = 0, n;
@@ -109,12 +161,17 @@ int main(void) {
     unsigned char* r = buf;
     for (int i = 0; i < n; ++i) {
       unsigned len;
+      if (buf + sizeof buf - r < 4) { ++bad; break; }
       memcpy(&len, r, 4);
-      attrreference_t name;
-      memcpy(&name, r + 4 + sizeof(attribute_set_t), sizeof name);
-      const char* nm = (const char*)r + 4 + sizeof(attribute_set_t) + name.attr_dataoffset;
-      if (r + len > buf + sizeof buf || (const unsigned char*)nm + name.attr_length > buf + sizeof buf) { ++bad; break; }
-      int idx = atoi(nm + strlen("entry-with-a-rather-long-name-"));
+      if (len > buf + sizeof buf - r) { ++bad; break; }
+      const unsigned start = 4 + sizeof(attribute_set_t);
+      const char* nm = packed_string(r, len, start);
+      // FULLPATH follows the name reference, object type and 64-bit file ID.
+      const char* full = packed_string(r, len, start + sizeof(attrreference_t) + 4 + 8);
+      static const char prefix[] = "entry-with-a-rather-long-name-";
+      if (!nm || !full || strncmp(nm, prefix, sizeof prefix - 1) ||
+          strncmp(full, parent, plen) || full[plen] != '/' || strcmp(full + plen + 1, nm)) { ++bad; break; }
+      int idx = atoi(nm + sizeof prefix - 1);
       if (idx >= 0 && idx < kFiles) seen[idx]++;
       r += len;
       ++total;
@@ -138,7 +195,7 @@ int main(void) {
   printf("open by id after rename: %s\n", renamed ? "found" : "lost");
   int rr = removefile(dir, NULL, REMOVEFILE_RECURSIVE);
   printf("removefile: %d, directory %s\n", rr, access(dir, F_OK) == 0 ? "still there" : "gone");
-  printf(total == kFiles && once == kFiles && !bad && walked == kFiles + 1 && kept && renamed && rr == 0
+  printf(root && total == kFiles && once == kFiles && !bad && walked == kFiles + 1 && kept && renamed && rr == 0
              ? "done\n" : "FAILED\n");
   return 0;
 }

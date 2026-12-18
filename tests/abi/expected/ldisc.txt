@@ -1,0 +1,10 @@
+openpty: r=0 errno=0
+master getd: r=0 errno=0 ldisc=0
+slave getd: r=0 errno=0 ldisc=0
+master setd ttydisc: r=0 errno=0 ldisc=0
+master getd after setd: r=0 errno=0 ldisc=0
+master getd null: r=-1 errno=14 ldisc=-1
+master setd null: r=-1 errno=14 ldisc=-1
+pipe getd: r=-1 errno=25 ldisc=-1
+pipe setd: r=-1 errno=25 ldisc=0
+end: reached

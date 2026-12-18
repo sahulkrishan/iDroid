@@ -1,0 +1,7 @@
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<resources>
+    <string name="panel_brightness">سطوع iDroid</string>
+    <string name="panel_brightness_follow">اتباع سطوع النظام</string>
+    <string name="panel_guest">استخدام سطوع النظام الضيف</string>
+    <string name="panel_guest_detail">استخدم شريط التمرير في مركز التحكم بدلًا من الإعدادات أعلاه أثناء تشغيل النظام الضيف. يؤثر في هذه النافذة فقط.</string>
+</resources>

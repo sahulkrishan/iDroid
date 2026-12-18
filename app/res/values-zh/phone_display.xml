@@ -5,7 +5,10 @@
     <string name="phone_zoom">界面大小</string>
     <string name="phone_quality">渲染质量</string>
     <string name="phone_quality_no_clock">状态栏不显示时间</string>
+    <string name="phone_pixel_perfect">逐像素显示</string>
+    <string name="phone_pixel_perfect_detail">窗口足够大时，iPhone 画面按 1:1 居中显示，留出黑边。窗口较小时，画面会缩小以适应窗口。</string>
     <string name="phone_points">宽 %1$d 点 · 点数越少，界面越大</string>
+    <string name="phone_points_native">宽 %1$d 点 · 以 3× 渲染时与当前屏幕的分辨率一致</string>
     <string name="phone_next_boot">已保存。在安卓应用设置中强行停止 iDroid，再重新打开即可生效。默认宽度为 390 点，倍率为 3×。</string>
     <string name="phone_quality_auto">自动 · 启动时安卓处于省电模式用 2×，否则用 3×</string>
 </resources>

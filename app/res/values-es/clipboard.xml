@@ -1,0 +1,10 @@
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<resources>
+    <string name="clip_send">Enviar texto a iOS</string>
+    <string name="clip_get">Copiar texto de iOS</string>
+    <string name="clip_ok">Texto copiado</string>
+    <string name="clip_failed">No hay texto o el portapapeles no está disponible</string>
+    <string name="clip_long">El texto supera los 4087 bytes UTF-8</string>
+    <string name="clip_title">Portapapeles</string>
+    <string name="clip_detail">Transfiere texto sin formato mediante el Asistente de iDroid</string>
+</resources>

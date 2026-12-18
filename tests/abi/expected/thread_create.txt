@@ -1,0 +1,25 @@
+create with ARM_THREAD_STATE64: kr=0 port=named
+ARM_THREAD_STATE64 thread runs: yes
+terminate ARM_THREAD_STATE64 thread: kr=0
+ARM_THREAD_STATE64 thread's name after: kr=15 type=0
+terminate ARM_THREAD_STATE64 thread again: kr=0x10000003
+create with ARM_THREAD_STATE: kr=0 port=named
+ARM_THREAD_STATE thread runs: yes
+terminate ARM_THREAD_STATE thread: kr=0
+ARM_THREAD_STATE thread's name after: kr=15 type=0
+terminate ARM_THREAD_STATE thread again: kr=0x10000003
+create, a word short: kr=4
+create, unified a word short: kr=4
+create, flavor 0x63: kr=4
+create, ARM_NEON_STATE64: kr=4
+terminate the task port: kr=0x4
+create a thread that receives: kr=0
+terminate it in the receive: kr=0
+send to its port after: kr=0
+messages queued on it: kr=0 count=1
+the ended thread took one: no
+received here: kr=0 id=4242
+terminate a pthread's thread: kr=53
+it goes on and returns: yes
+terminate a workqueue thread: kr=53
+end: reached

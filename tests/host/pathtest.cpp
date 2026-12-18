@@ -4,6 +4,7 @@
 // looked up inside a directory, as XNU's namei does, so a path prefix that is a file is
 // ENOTDIR and one that is not there ENOENT; symbolic links are resolved before them.
 //   scripts/test-host.sh
+#include <fcntl.h>
 #include <atomic>
 #include <cerrno>
 #include <cstdarg>
@@ -387,6 +388,63 @@ int main() {
                           "/System/Volumes/Data", "/System/Volumes", "/System"}) {
       at(d, p);
       rmdir(p);
+    }
+  }
+
+  // Rootless /private/var/jb SELinux hardlink fallback (EACCES -> atomic copy preserving mode & owner).
+  {
+    char jb1[path::kMax], jb2[path::kMax], jbsym[path::kMax], jbsym2[path::kMax];
+    at("/private", jb1); mkdir(jb1, 0755);
+    at("/private/var", jb1); mkdir(jb1, 0755);
+    at("/private/var/jb", jb1); mkdir(jb1, 0755);
+    at("/private/var/jb/status", jb1);
+    at("/private/var/jb/status-old", jb2);
+    int sfd = open(jb1, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    if (sfd >= 0) {
+      (void)write(sfd, "Package: dpkg\n", 14);
+      close(sfd);
+    }
+    (void)darwin::set_guest_mode(jb1, -1, 04755);
+    (void)darwin::set_owner(jb1, -1, 501, 501);
+    int r1 = path::link_fallback(jb1, jb2, EACCES);
+    int r_dup = path::link_fallback(jb1, jb2, EACCES);
+    struct stat st2{};
+    bool ok_jb = (r1 == 0 && r_dup == EEXIST && stat(jb2, &st2) == 0);
+    if (ok_jb) {
+      darwin::apply_guest_mode(st2, jb2, -1);
+      ok_jb = ((st2.st_mode & 07777) == 04755 && st2.st_uid == 501 && st2.st_gid == 501 && st2.st_size == 14);
+    }
+    at("/private/var/jb/sym", jbsym);
+    at("/private/var/jb/sym-copy", jbsym2);
+    (void)symlink("status", jbsym);
+    int r_sym = path::link_fallback(jbsym, jbsym2, EACCES);
+    struct stat lsym{};
+    ok_jb = ok_jb && (r_sym == 0 && lstat(jbsym2, &lsym) == 0 && S_ISLNK(lsym.st_mode));
+    if (!ok_jb) {
+      fprintf(stderr, "FAIL /private/var/jb link_fallback (r1=%d r_dup=%d r_sym=%d)\n", r1, r_dup, r_sym);
+      ++failures;
+    } else {
+      printf("ok /private/var/jb link_fallback\n");
+    }
+    unlink(jbsym2); unlink(jbsym); unlink(jb2); unlink(jb1);
+    at("/private/var/jb", jb1); rmdir(jb1);
+    at("/private/var", jb1); rmdir(jb1);
+    at("/private", jb1); rmdir(jb1);
+  }
+
+  {
+    char stripped[path::kMax] = {};
+    char sibling[path::kMax] = {};
+    snprintf(sibling, sizeof sibling, "%s-sibling/file", root);
+    bool ok_strip = path::strip_root(root, stripped) && strcmp(stripped, "/") == 0;
+    snprintf(p, sizeof p, "%s/dir/file", root);
+    ok_strip = ok_strip && path::strip_root(p, stripped) && strcmp(stripped, "/dir/file") == 0;
+    ok_strip = ok_strip && !path::strip_root(sibling, stripped);
+    if (!ok_strip) {
+      fprintf(stderr, "FAIL path::strip_root root-boundary check\n");
+      ++failures;
+    } else {
+      printf("ok path::strip_root root-boundary check\n");
     }
   }
 

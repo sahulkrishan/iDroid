@@ -1,6 +1,22 @@
 <!-- SPDX-License-Identifier: GPL-3.0-or-later -->
 <resources>
     <string name="files_root_files">我的 iPhone</string>
+    <string name="files_mac_downloads">Mac 下载</string>
+    <string name="files_mac_downloads_summary">访达中的“下载”文件夹</string>
+    <string name="mac_downloads_detail">在 Android 文件管理器中打开“下载”，与访达互传文件</string>
+    <string name="mac_downloads_help">设置好 macOS 后，请打开 Android 文件管理器，在位置列表中选择“Mac 下载”。</string>
+    <string name="mac_dmg">从 DMG 提取应用</string>
+    <string name="mac_dmg_detail">选择“Mac 下载”中的磁盘映像。应用会放入映像旁边的新文件夹。</string>
+    <string name="mac_dmg_pick">选择要提取的映像。应用会留在“下载”中，可在访达里移动或打开。</string>
+    <string name="mac_dmg_none">请在 Mac 上将 .dmg 文件保存到“下载”，也可以在 Android 文件管理器中将它复制到“Mac 下载”。</string>
+    <string name="mac_dmg_busy">正在从磁盘映像提取应用，请等提取完成后再试。</string>
+    <string name="mac_dmg_working">正在从 %1$s 提取应用…</string>
+    <string name="mac_dmg_done">请在访达中打开“下载 › %1$s”，双击其中的应用即可打开。</string>
+    <string name="mac_dmg_exists">“下载”中已有名为“%1$s”的项目。请重命名磁盘映像或移走现有项目后重试。</string>
+    <string name="mac_dmg_no_apps">磁盘映像的顶层没有 .app 应用。暂不支持安装器软件包。</string>
+    <string name="mac_dmg_unsupported">暂不支持这个映像或其中的某个文件。请选择未加密的 HFS+ 或 APFS 映像，其中的应用应位于映像顶层。</string>
+    <string name="mac_dmg_space">存储空间不足，请在 Android 上腾出空间后重试。</string>
+    <string name="mac_dmg_failed">无法提取应用。请检查下载是否已完成、磁盘映像是否完整。</string>
     <string name="files_root_files_summary">iOS“文件”应用的存储</string>
     <string name="files_root_mobile">iOS 用户文件夹</string>
     <string name="files_root_mobile_summary">iOS 的全部用户数据：请谨慎修改</string>

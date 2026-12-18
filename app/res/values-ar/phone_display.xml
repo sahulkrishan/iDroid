@@ -1,0 +1,14 @@
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<resources>
+    <string name="phone_display">العرض</string>
+    <string name="display_next_boot">يُطبَّق عند الإقلاع القادم لجهاز iPhone.</string>
+    <string name="phone_zoom">حجم الواجهة</string>
+    <string name="phone_quality">جودة العرض</string>
+    <string name="phone_quality_no_clock">بلا ساعة في شريط الحالة</string>
+    <string name="phone_pixel_perfect">عرض مطابق للبكسل</string>
+    <string name="phone_pixel_perfect_detail">يوسّط شاشة iPhone بنسبة 1:1 مع أشرطة سوداء عندما تتسع لها. ويصغّرها لتناسب النوافذ الأصغر.</string>
+    <string name="phone_points">العرض %1$d نقطة · عدد نقاط أقل يكبّر الواجهة</string>
+    <string name="phone_points_native">العرض %1$d نقطة · يطابق دقة هذه الشاشة عند 3×</string>
+    <string name="phone_next_boot">حُفظ. أوقف iDroid إجباريًا من إعدادات تطبيقات Android وأعد فتحه للتطبيق. القيمة الافتراضية 390 نقطة عند 3×.</string>
+    <string name="phone_quality_auto">تلقائي · 2× مع توفير شحن البطارية في Android عند الإقلاع، وإلا 3×</string>
+</resources>

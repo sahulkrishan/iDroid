@@ -43,6 +43,8 @@
 //               as Core Animation's compositing pass draws its folders
 //       ROUNDED 1: a translucent rounded card in each cell, preserving the background outside
 //               its curved boundary through framebuffer fetch (one attachment, no overlap/blend).
+//       SMALL   1: with NOSEED and READ0, draw in one eighth of each cell on each axis.
+//               Check both the accumulated colour and the untouched pixels around it.
 // One render pass (cleared, stored), the scissor set for each draw. Then the target is copied
 // to a texture the CPU reads. Prints the pixels that are not what Metal leaves; "done" where
 // none is.
@@ -98,6 +100,9 @@ int main(int argc, char** argv) {
     // DRAWS: each cell's number of reading draws, in place of 1 to 3.
     const int draws_each = three && argc > 17 ? atoi(argv[17]) : 0;
     const BOOL rounded = argc > 18 && atoi(argv[18]);
+    const BOOL small = argc > 19 && atoi(argv[19]);
+    if (small && (!noseed || !read0 || cells <= 0 || width / cells < 8 || height / cells < 8))
+      return fail("SMALL requires NOSEED, READ0 and cells at least 8x8", nil);
     if (rounded && (three || overlap || blended)) return fail("ROUNDED takes one attachment, no overlap or blend", nil);
     const BOOL half = format == MTLPixelFormatRGBA16Float;
     if (!half && format != MTLPixelFormatBGRA8Unorm) return fail("formats 115 and 80 only", nil);
@@ -211,6 +216,7 @@ int main(int argc, char** argv) {
            plain ? ", private scratch" : "", mixed ? ", mixed with colour-0 draws" : "",
            noseed ? ", nothing written first" : "", blended ? ", the reading draws blend" : "",
            read0 ? (tiles ? ", colour 0 read and loaded, in small tiles" : ", colour 0 read and loaded") : "");
+    if (small) puts("metalfetch: small scissor");
     int bad_total = 0;
     for (int round = 0; round < rounds; ++round) {
       id<MTLCommandBuffer> cb = [queue commandBuffer];
@@ -233,9 +239,10 @@ int main(int argc, char** argv) {
         [re drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
       }
       const NSUInteger cw = width / cells, ch = height / cells;
+      const NSUInteger sw = small ? cw / 8 : cw - cw / 4, sh = small ? ch / 8 : ch - ch / 4;
       for (int i = 0; i < cells * cells; ++i) {
-        // The cell's middle: a margin of an eighth stays the clear colour.
-        MTLScissorRect r = {(i % cells) * cw + cw / 8, (i / cells) * ch + ch / 8, cw - cw / 4, ch - ch / 4};
+        // Leave a margin of at least an eighth at the edges.
+        MTLScissorRect r = {(i % cells) * cw + cw / 8, (i / cells) * ch + ch / 8, sw, sh};
         [re setScissorRect:r];
         if (three) {  // the cell's own number of draws, each reading what the one before left
           for (int d = 0; d < (draws_each ? draws_each : 1 + i % 3); ++d) {
@@ -281,7 +288,7 @@ int main(int argc, char** argv) {
           const NSUInteger cx = x / cw, cy = y / ch;
           if (cx >= (NSUInteger)cells || cy >= (NSUInteger)cells) continue;
           const NSUInteger ix = x - cx * cw, iy = y - cy * ch;
-          const BOOL inside = ix >= cw / 8 && ix < cw / 8 + cw - cw / 4 && iy >= ch / 8 && iy < ch / 8 + ch - ch / 4;
+          const BOOL inside = ix >= cw / 8 && ix < cw / 8 + sw && iy >= ch / 8 && iy < ch / 8 + sh;
           const int i = (int)(cy * cells + cx);
           const int draws = draws_each ? draws_each : 1 + i % 3;
           // Each fetch draw raises red by a quarter: twice where its two triangles overlap.

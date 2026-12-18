@@ -16,11 +16,11 @@ LOCALE = re.compile(r'values-(?!car$)(?:[a-z]{2,3}(?:-r(?:[A-Z]{2}|[0-9]{3}))?'
 FORMAT = re.compile(r'%%|%n|%(?:([1-9][0-9]*)\$)?([bBhHsScCdoxXeEfgGaA])')
 
 
-def arguments(node):
+def arguments(node, *, expect_format=False):
     text = ''.join(node.itertext())
     if not text.strip():
         raise ValueError('empty text (omit an untranslated resource to allow fallback)')
-    if node.get('formatted') == 'false':
+    if not expect_format and node.get('formatted') == 'false':
         return []
     args = []
     end = 0
@@ -31,7 +31,7 @@ def arguments(node):
         index, kind = match.groups()
         if kind:
             args.append((int(index) if index else None, kind))
-    if (end and '%' in text[end:]) or re.search(r'%[0-9]+\$', text[end:]):
+    if ((expect_format or end) and '%' in text[end:]) or re.search(r'%[0-9]+\$', text[end:]):
         raise ValueError('unsupported format (use %% for a percent sign in formatted text)')
     if len(args) > 1 and any(i is None for i, _ in args):
         raise ValueError('number each argument, e.g. %1$s and %2$d')
@@ -39,7 +39,24 @@ def arguments(node):
     return sorted((i or 1, kind) for i, kind in args)
 
 
-def read(folder):
+def plural_arguments(node, *, expect_format=False):
+    forms = {}
+    for item in node.findall('item'):
+        quantity = item.get('quantity')
+        if quantity not in ('zero', 'one', 'two', 'few', 'many', 'other'):
+            raise ValueError(f'invalid plural quantity: {quantity!r}')
+        if quantity in forms:
+            raise ValueError(f'duplicate plural quantity: {quantity}')
+        try:
+            forms[quantity] = arguments(item, expect_format=expect_format)
+        except ValueError as e:
+            raise ValueError(f'{quantity}: {e}') from e
+    if 'other' not in forms:
+        raise ValueError('missing plural quantity: other')
+    return forms
+
+
+def read(folder, formatted_plurals=()):
     entries = {}
     for path in sorted(folder.glob('*.xml')):
         try:
@@ -47,7 +64,7 @@ def read(folder):
         except ET.ParseError as e:
             raise ValueError(f'{path}: {e}') from e
         for node in root:
-            if node.tag not in ('string', 'string-array'):
+            if node.tag not in ('string', 'string-array', 'plurals'):
                 continue
             name = node.get('name')
             if not name:
@@ -55,10 +72,13 @@ def read(folder):
             key = (node.tag, name)
             if key in entries:
                 raise ValueError(f'{path}: duplicate {name} (also in {entries[key][0]})')
-            # An array is indexed by code: check each item's arguments at its own index.
-            items = [node] if node.tag == 'string' else node.findall('item')
             try:
-                signature = [arguments(item) for item in items]
+                if node.tag == 'plurals':
+                    signature = plural_arguments(node, expect_format=name in formatted_plurals)
+                else:
+                    # An array is indexed by code: check each item's arguments at its own index.
+                    items = [node] if node.tag == 'string' else node.findall('item')
+                    signature = [arguments(item) for item in items]
             except ValueError as e:
                 raise ValueError(f'{path}: {name}: {e}') from e
             entries[key] = (path, signature, node.get('translatable') != 'false')
@@ -70,6 +90,9 @@ def check(res, missing, required):
     if not defaults:
         raise ValueError(f'{res}/values: no default strings')
     keys = {key for key, (_, _, translate) in defaults.items() if translate}
+    # A translated quantity may omit all arguments, but the caller still formats its text.
+    formatted_plurals = {name for (kind, name), (_, forms, _) in defaults.items()
+                        if kind == 'plurals' and any(forms.values())}
     folders = {p for p in res.iterdir() if p.is_dir() and LOCALE.fullmatch(p.name)}
     for language in required + ([missing] if missing else []):
         if not LOCALE.fullmatch(language):
@@ -77,13 +100,21 @@ def check(res, missing, required):
         folders.add(res / language)
     errors = []
     for folder in sorted(folders):
-        translated = read(folder)
+        translated = read(folder, formatted_plurals)
         for key, (path, signature, _) in translated.items():
             _, name = key
             if key not in defaults:
                 errors.append(f'{path}: {name}: no default resource')
             elif key not in keys:
                 errors.append(f'{path}: {name}: marked translatable="false" in values')
+            elif key[0] == 'plurals':
+                # All forms share the caller's arguments, not the default locale's quantity rules.
+                allowed = {arg for form in defaults[key][1].values() for arg in form}
+                for quantity, args in signature.items():
+                    unexpected = set(args) - allowed
+                    if unexpected:
+                        errors.append(f'{path}: {name}[{quantity}]: unsupported arguments '
+                                      f'{sorted(unexpected)}; allowed {sorted(allowed)}')
             elif signature != defaults[key][1]:
                 errors.append(f'{path}: {name}: expected {defaults[key][1]}, got {signature}')
         absent = keys - translated.keys()

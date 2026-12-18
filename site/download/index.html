@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="en">
+<head>
+<!--#head-->
+<title><span class="en">Download iDroid {{version}}: the official APK</span><span class="zh">下载 iDroid {{version}}：官方 APK</span></title>
+<meta name="description" content="Download iDroid {{version}}, the official APK from the project's GitHub releases: free and open source, with its SHA-256 to check. Not on Google Play; there is no paid or MOD version." data-zh-content="下载 iDroid {{version}}：来自项目 GitHub Releases 的官方 APK，免费开源，附 SHA-256 校验值。不在 Google Play 上，也没有付费版或 MOD 版。">
+</head>
+<body>
+<!--#nav-->
+<main class="page">
+  <div class="wrap">
+    <!--#crumbs-->
+    <h1><span class="en">Download iDroid</span><span class="zh">下载 iDroid</span></h1>
+    <p class="lede"><span class="en">iDroid is one Android app, free and open source. It installs like any other APK; the app then downloads iOS from Apple's servers and prepares it on the phone.</span><span class="zh">iDroid 就是一个 Android App，免费开源，像其他 APK 一样安装。之后由 App 从 Apple 的服务器下载 iOS，并在手机上完成准备。</span></p>
+
+    <div class="dlcard">
+      <p class="ver">iDroid {{version}}</p>
+      <p class="meta"><span class="en">Released {{release_date_en}} · {{apk_mb}} MB · Android, arm64</span><span class="zh">{{release_date_zh}}发布 · {{apk_mb}} MB · Android，arm64</span></p>
+      <div class="cta">
+        <a class="btn primary" href="{{apk_url}}"><span class="en">Download {{apk_name}}</span><span class="zh">下载 {{apk_name}}</span> ↓</a>
+        <a class="btn" href="{{notes_path}}"><span class="en">What's new in {{version}}</span><span class="zh">{{version}} 更新说明</span></a>
+      </div>
+      <p class="sha">SHA-256 {{apk_sha256}}</p>
+    </div>
+
+    <h2><span class="en">The only official download</span><span class="zh">唯一的官方下载渠道</span></h2>
+    <ul>
+      <li><span class="en">iDroid is published in one place: the <a href="https://github.com/tiann/iDroid/releases">releases</a> of its repository on GitHub, <code>tiann/iDroid</code>. The app's update check offers new versions from there.</span><span class="zh">iDroid 只在一个地方发布：GitHub 上 <code>tiann/iDroid</code> 仓库的 <a href="https://github.com/tiann/iDroid/releases">Releases</a>。App 的更新检查也从那里获取新版本。</span></li>
+      <li><span class="en">It is not on Google Play, and there is no paid, "premium" or "MOD" version. An APK offered elsewhere under iDroid's name is not the project's: it may be old, changed or harmful.</span><span class="zh">它不在 Google Play 上，也没有付费版、“高级版”或“MOD 版”。其他网站以 iDroid 名义提供的 APK 都不是本项目发布的：可能是旧版、被改过，甚至有害。</span></li>
+      <li><span class="en">Android installs an update over iDroid only when both are signed with the same key, and the project's key is private, so a changed build cannot replace the official app. Android also refuses an older version over a newer one: a release does not install over a beta built after it, though both are the project's.</span><span class="zh">Android 只在签名密钥相同时才允许覆盖安装，而本项目的签名密钥不公开，所以被改过的版本无法替换官方 App。Android 也不允许用旧版本覆盖新版本：装着比某个正式版更晚构建的测试版时，这个正式版就装不上，但两者都是本项目发布的。</span></li>
+      <li><span class="en">To check a download on a computer, compare <code>sha256sum {{apk_name}}</code> with the SHA-256 above.</span><span class="zh">要校验下载的文件，可以在电脑上运行 <code>sha256sum {{apk_name}}</code>，与上面的 SHA-256 对比。</span></li>
+    </ul>
+
+    <h2><span class="en">Before you install</span><span class="zh">安装之前</span></h2>
+    <p><span class="en">The phone needs an arm64 processor with LSE atomics, 6 GB of memory (8 GB recommended), 50 GB of free storage, and Android 11 or later with a GPU that can draw iOS. <a href="/devices/">Which phones run iDroid</a> has the details and the GPUs tested so far. The setup downloads about 11 GB from Apple: use Wi-Fi.</span><span class="zh">手机需要支持 LSE 原子指令的 arm64 处理器、6 GB 内存（推荐 8 GB）、50 GB 可用存储，以及 Android 11 或更新版本和能绘制 iOS 的 GPU。详情和目前测试过的 GPU 见<a href="/devices/">哪些手机能运行 iDroid</a>。设置过程要从 Apple 下载约 11 GB，建议使用 Wi-Fi。</span></p>
+
+    <h2><span class="en">Install and set up</span><span class="zh">安装和设置</span></h2>
+    <ol class="steps-list">
+      <li><span class="en">Download the APK on the phone and open it. Android asks once to let your browser or file manager install apps.</span><span class="zh">在手机上下载 APK 并打开。Android 会询问一次，是否允许浏览器或文件管理器安装应用。</span></li>
+      <li><span class="en">Open iDroid. Its guide checks the processor, kernel, memory, storage and GPU, then asks you to lift Android's limit on child processes (<b>Disable child process restrictions</b> in Developer options on Android 13 and later, ADB on Android 12) and to let the app run in the background.</span><span class="zh">打开 iDroid。设置向导会检查处理器、内核、内存、存储和 GPU，然后请你解除 Android 的子进程限制（Android 13 及以上在开发者选项中打开<b>停用子进程限制</b>，Android 12 需要用 ADB），并允许 App 在后台运行。</span></li>
+      <li><span class="en">It downloads the firmware from Apple's servers, resumably, and prepares it on the phone in about two minutes.</span><span class="zh">App 从 Apple 的服务器下载固件（可断点续传），然后在手机上准备，大约两分钟。</span></li>
+      <li><span class="en">The first boot takes a while, as after restoring an iPhone. After that, iOS starts in under a minute. To go back, swipe in from the left edge; for the Home Screen, swipe in from the right edge.</span><span class="zh">第一次启动比较久，就像 iPhone 刚刷完机。之后每次不到一分钟。返回：从左边缘向右滑；回到主屏幕：从右边缘向左滑。</span></li>
+    </ol>
+    <p><span class="en">Then: <a href="/install-ipa/">install apps from IPA files</a>.</span><span class="zh">接下来可以<a href="/install-ipa/">从 IPA 文件安装 App</a>。</span></p>
+
+    <h2><span class="en">Updates and beta builds</span><span class="zh">更新和测试版</span></h2>
+    <p><span class="en">A new version installs over the one before and keeps the iOS system and its data; <b>Settings → About and updates</b> offers it. Between releases every change is built as a beta, published without being tested: turn on <b>Beta builds</b> there to be offered them. Every version and its notes: <a href="/releases/">Releases</a>.</span><span class="zh">新版本可以覆盖安装在旧版本上，iOS 系统和数据都会保留；<b>设置 → 关于与更新</b> 会提示新版本。两个正式版之间，每次改动都会构建一个测试版，发布前未经测试：在同一页打开<b>接收测试版</b>即可收到。所有版本和更新说明见<a href="/releases/">版本</a>。</span></p>
+  </div>
+</main>
+<!--#footer-->
+</body>
+</html>

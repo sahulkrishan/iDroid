@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
+from collections import deque
+import os
 import plistlib
 import posixpath
-import re
+import shutil
 import stat
 import struct
 import sys
@@ -24,23 +26,53 @@ def fail(message, code=1):
     sys.exit(code)
 
 
+def is_directory(info):
+    return info.is_dir() and not stat.S_ISLNK(info.external_attr >> 16)
+
+
+def resolve(archive, members, root, name):
+    # Expand links before "..", as the staged filesystem does.
+    parts = root.rstrip("/").split("/")
+    base = len(parts)
+    pending = deque(name.split("/"))
+    links = 0
+    while pending:
+        part = pending.popleft()
+        if part in ("", "."):
+            continue
+        if part == "..":
+            if len(parts) == base:
+                return None
+            parts.pop()
+            continue
+        path = "/".join([*parts, part])
+        info = members.get(path)
+        if info is not None and stat.S_ISLNK(info.external_attr >> 16):
+            links += 1
+            if links > 40 or info.file_size > 4096:
+                return None
+            target = archive.read(info).decode("utf-8", errors="surrogateescape")
+            if not target or posixpath.isabs(target):
+                return None
+            pending.extendleft(reversed(target.split("/")))
+        else:
+            if pending and not (
+                info is not None and is_directory(info)
+                or info is None and any(key.startswith(path + "/") for key in members)
+            ):
+                return None
+            parts.append(part)
+    return "/".join(parts)
+
+
 def member(archive, members, root, name, code):
-    # Resolve an in-bundle link the same way as the install-ipa.sh extractor.
-    seen = set()
-    path = root + name
-    while path.startswith(root) and path not in seen:
-        seen.add(path)
-        try:
-            info = members[path]
-        except KeyError:
-            fail(f"missing {path}", code)
-        if not stat.S_ISLNK(info.external_attr >> 16):
-            return info
-        if info.file_size > 4096:
-            break
-        target = archive.read(info).decode("utf-8")
-        path = posixpath.normpath(posixpath.join(posixpath.dirname(path), target))
-    fail(f"invalid link for {name}", code)
+    path = resolve(archive, members, root, name)
+    if path is None:
+        fail(f"invalid link for {name}", code)
+    info = members.get(path)
+    if info is None or is_directory(info):
+        fail(f"missing {path}", code)
+    return info
 
 
 def read_at(stream, offset, size, end):
@@ -101,32 +133,69 @@ def check_executable(stream, size):
         previous_end = start + length
 
 
-def member_name(path):
-    return re.sub(r"^(?:\./)+", "", path)
-
-
-def preflight(archive):
+def payload(archive):
+    # Index exactly what will be staged. AppleDouble metadata is not a second app.
     apps = set()
-    for path in archive.namelist():
-        parts = member_name(path).split("/", 2)
-        if len(parts) == 3 and parts[0] == "Payload" and parts[1].endswith(".app") and not parts[1].startswith("._"):
-            apps.add(parts[1])
-    if len(apps) != 1:
-        fail("expected one .app directory in Payload/")
-    app = apps.pop()
-    root = "Payload/" + app + "/"
-    # Retain ZipInfo for reading while matching the extractor's treatment of ./.
     members = {}
     for entry in archive.infolist():
-        name = member_name(entry.filename)
-        if entry.is_dir() or not name.startswith(root):
+        parts = [s for s in entry.filename.split("/") if s not in ("", ".")]
+        if not parts or parts[0] != "Payload" or entry.filename.startswith("/"):
             continue
-        if ".." in entry.filename.split("/"):
+        if ".." in parts or "\\" in entry.filename:
             fail("invalid app member path")
-        path = posixpath.normpath(name)
+        if len(parts) < 2 or any(s.startswith("._") for s in parts):
+            continue
+        if not parts[1].endswith(".app"):
+            continue
+        apps.add(parts[1])
+        path = "/".join(parts)
         if path in members:
+            if is_directory(entry) and is_directory(members[path]):
+                continue
             fail(f"ambiguous app member: {path}")
         members[path] = entry
+    if len(apps) != 1:
+        fail("expected one .app directory in Payload/")
+    # Never write through a link. Check both archive orders before staging.
+    for path in members:
+        parent = posixpath.dirname(path)
+        while parent != "Payload":
+            if parent in members and not is_directory(members[parent]):
+                fail(f"app member below a non-directory: {path}")
+            parent = posixpath.dirname(parent)
+    return apps.pop(), members
+
+
+def extract(archive, members, root, out):
+    # Start in a fresh directory. Install leaf links last, so even a
+    # case-insensitive host never follows one while creating regular files.
+    os.mkdir(os.path.join(out, "Payload"))
+    links = []
+    for name, info in members.items():
+        dest = os.path.join(out, name)
+        if is_directory(info):
+            os.makedirs(dest, exist_ok=True)
+            continue
+        os.makedirs(os.path.dirname(dest), exist_ok=True)
+        if stat.S_ISLNK(info.external_attr >> 16):
+            if info.file_size <= 4096:
+                links.append((name, dest, archive.read(info).decode("utf-8", errors="surrogateescape")))
+            continue
+        with archive.open(info) as src, open(dest, "xb") as dst:
+            shutil.copyfileobj(src, dst)
+        perm = (info.external_attr >> 16) & 0o777
+        if perm:
+            os.chmod(dest, perm)
+    for name, dest, target in links:
+        if os.path.isabs(target) or resolve(archive, members, root, name[len(root):]) is None:
+            continue
+        # Resolve against the complete index, including links not created yet.
+        os.symlink(target, dest)
+
+
+def preflight(archive, out=None):
+    app, members = payload(archive)
+    root = "Payload/" + app + "/"
     plist = member(archive, members, root, "Info.plist", 1)
     if plist.file_size > 16 * 1024 * 1024:
         fail("Info.plist is too large")
@@ -146,13 +215,19 @@ def preflight(archive):
         fail("missing CFBundleIdentifier in Info.plist")
     version = info.get("CFBundleShortVersionString", info.get("CFBundleVersion", "?"))
     minimum = info.get("MinimumOSVersion", "?")
+    if out is not None:
+        extract(archive, members, root, out)
+        print(app)
     print(f"preflight: {bundle} {version} [arm64] minos={minimum} cryptid=0", file=sys.stderr)
 
 
 if __name__ == "__main__":
     try:
         with zipfile.ZipFile(sys.argv[1]) as archive:
-            preflight(archive)
+            if len(sys.argv) == 4 and sys.argv[2] == "--extract":
+                preflight(archive, sys.argv[3])
+            else:
+                preflight(archive)
     except (OSError, ValueError, EOFError, RuntimeError, zipfile.BadZipFile,
             plistlib.InvalidFileException, xml.parsers.expat.ExpatError, struct.error, zlib.error, OverflowError) as error:
         fail(f"cannot read IPA: {error}")

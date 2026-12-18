@@ -1,0 +1,146 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: basic049 <198170029+basic049@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 18:56:36 +0800
+Subject: [PATCH] Export coherence call wall time through runtime diagnostics
+
+Append the existing runtime flush/invalidate nanoseconds, calls, bytes
+and failure totals to rtmetrics without moving its original 18 values.
+Fold the two durations into degradation counts by their rise. Forward the
+default-off coherence-trace diagnostic feature to the runtime.
+
+Validation: all-targets coherence-trace cargo check; the new cumulative
+duration fold regression and traced-commit RTX exact test both pass.
+Clippy passes with a temporary allowance of the pre-existing Instant
+lint at write_pass_line; that allowance is excluded. Existing formatter
+differences outside the added code are preserved.
+
+Upstream-Status: Pending
+Signed-off-by: basic049 <198170029+basic049@users.noreply.github.com>
+---
+ crates/reims-vgpu-vulkan/Cargo.toml           |  2 ++
+ crates/reims-vgpu-vulkan/src/rt_platform.rs   |  2 +-
+ .../src/rt_platform/command.rs                | 11 +++++-
+ .../src/rt_platform/device.rs                 | 34 ++++++++++++++++++-
+ 4 files changed, 46 insertions(+), 3 deletions(-)
+
+diff --git a/crates/reims-vgpu-vulkan/Cargo.toml b/crates/reims-vgpu-vulkan/Cargo.toml
+index 6de7cf8ff2e6dbe34f58860ca74472a39f12d7b0..f64610c155a9597a6b392d271539109ad08383c2 100644
+--- a/crates/reims-vgpu-vulkan/Cargo.toml
++++ b/crates/reims-vgpu-vulkan/Cargo.toml
+@@ -10,6 +10,8 @@ license.workspace = true
+ [features]
+ # core::testkit and testkit::capture outside this crate's own unit tests (architecture 13.2).
+ testkit = []
++# Default-off diagnostic provenance and per-settle stderr records in the runtime.
++coherence-trace = ["metal2vulkan-runtime/coherence-trace"]
+ 
+ [dependencies]
+ # core (`core`): its locks (`core::sync`), and the guest's physical ranges as bytes (`core::host`).
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform.rs b/crates/reims-vgpu-vulkan/src/rt_platform.rs
+index 5b14bcc9b43e71adaf0382c1ec48769268a0fc38..e248c15453768c27f07bfa193e0fd989e2da1817 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform.rs
+@@ -799,7 +799,7 @@ mod tests {
+         }
+         let metrics = lines("rtmetrics");
+         assert!(!metrics.is_empty(), "{text}");
+-        assert!(metrics.iter().all(|f| f.len() == 19), "{text}");
++        assert!(metrics.iter().all(|f| f.len() == 26), "{text}");
+         let counts = lines("rtcounts");
+         assert_eq!(counts.len(), metrics.len(), "{text}");
+         assert!(
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/command.rs b/crates/reims-vgpu-vulkan/src/rt_platform/command.rs
+index 3fce7d09528c36702bc351a0974b79e89824d0d6..697b9d98c1f9590e9e76181b5ef4eebe1f36e3bb 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/command.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/command.rs
+@@ -317,7 +317,9 @@ fn trace_metrics(now: u64) {
+     // of them that waited first for a `vkQueueSubmit2` call inside the driver; the states' main
+     // pipelines their finishes made and the finishes' nanoseconds; and the first-use waits for a
+     // main pipeline no finish had made, their nanoseconds and the longest. A value added goes at
+-    // the end, after those a reader of an older trace knows.
++    // the end, after those a reader of an older trace knows. The appended coherence fields are
++    // flush/invalidate wall-clock nanoseconds (including driver waits), flush calls/bytes,
++    // invalidate calls/bytes, then failed calls. All are cumulative, not CPU time.
+     trace::event_at(
+         now,
+         "rtmetrics",
+@@ -340,6 +342,13 @@ fn trace_metrics(now: u64) {
+             m.first_use_unfinished_waits,
+             m.first_use_unfinished_wait_nanos,
+             m.first_use_unfinished_wait_max_nanos,
++            m.shared_flush_nanos,
++            m.shared_invalidate_nanos,
++            m.shared_flushes,
++            m.shared_flushed_bytes,
++            m.shared_invalidates,
++            m.shared_invalidated_bytes,
++            m.shared_coherence_failures,
+         ],
+     );
+     trace::event_at(now, "rtcounts", &counts(&m));
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/device.rs b/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
+index e38fb30b487ed4e782918630cf5312b85522770b..1c8a4e667580b1aa91d49b1d470aab889920eeaa 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
+@@ -952,6 +952,12 @@ pub const SHARED_INVALIDATED_BYTES_CODE: &str = "rt-shared-invalidated-bytes";
+ /// work goes on as after a success.
+ pub const SHARED_COHERENCE_FAILURES_CODE: &str = "rt-shared-coherence-failures";
+ 
++/// Wall-clock nanoseconds inside rt's mapped-memory flush calls, including driver waits.
++pub const SHARED_FLUSH_NS_CODE: &str = "rt-shared-flush-ns";
++
++/// Wall-clock nanoseconds inside rt's mapped-memory invalidate calls, including driver waits.
++pub const SHARED_INVALIDATE_NS_CODE: &str = "rt-shared-invalidate-ns";
++
+ /// The code of rt's makes of a texture in place over host memory that copied the bytes under it
+ /// out and back, each counted once its wait returned (`Metrics::restoring_makes`), an amount on
+ /// the counts line ([`fold_metrics`]; the module's docs, "Its restoring makes' waits").
+@@ -1412,7 +1418,7 @@ const UNKEPT_KIND_METRICS: usize = 16;
+ /// Private memory, the render makes' parts, and the command buffers by their wait to their
+ /// scheduling, the waits' sum and the segments held for an event by their hold, and the
+ /// submissions during frees and their time.
+-const FOLDED_METRICS: usize = OVER_COPY_METRICS + UNKEPT_KIND_METRICS + 127;
++const FOLDED_METRICS: usize = OVER_COPY_METRICS + UNKEPT_KIND_METRICS + 129;
+ 
+ /// The metrics the counts line carries at their highest ([`highest_metrics`]): rt's maxima since
+ /// a device was made.
+@@ -2061,6 +2067,8 @@ fn folded_counts(m: &rt::Metrics) -> [(&'static str, u64); FOLDED_METRICS] {
+         (SHARED_INVALIDATES_CODE, m.shared_invalidates),
+         (SHARED_INVALIDATED_BYTES_CODE, m.shared_invalidated_bytes),
+         (SHARED_COHERENCE_FAILURES_CODE, m.shared_coherence_failures),
++        (SHARED_FLUSH_NS_CODE, m.shared_flush_nanos),
++        (SHARED_INVALIDATE_NS_CODE, m.shared_invalidate_nanos),
+         (RESTORING_MAKES_CODE, m.restoring_makes),
+         (RESTORING_MAKE_DRAIN_NS_CODE, m.restoring_make_drain_nanos),
+         (RESTORING_MAKE_WAIT_NS_CODE, m.restoring_make_wait_nanos),
+@@ -5147,6 +5155,30 @@ mod tests {
+         assert_eq!(rose, [5, 50_500_000]);
+     }
+ 
++    /// Coherence call durations are cumulative wall time, folded once per rise.
++    #[test]
++    fn coherence_call_nanos_fold_by_their_rise() {
++        let codes = [SHARED_FLUSH_NS_CODE, SHARED_INVALIDATE_NS_CODE];
++        let counts = || {
++            let all = crate::answer::degradation_counts();
++            codes.map(|code| all.iter().find(|(c, _)| c == code).map_or(0, |&(_, n)| n))
++        };
++        let before = counts();
++        let mut m = rt::Metrics::default();
++        let mut folded = [0; FOLDED_METRICS];
++        m.shared_flush_nanos = 7_000;
++        m.shared_invalidate_nanos = 11_000;
++        fold(&mut folded, folded_counts(&m));
++        fold(&mut folded, folded_counts(&m));
++        m.shared_flush_nanos += 3_000;
++        m.shared_invalidate_nanos += 2_000;
++        fold(&mut folded, folded_counts(&m));
++        assert_eq!(
++            std::array::from_fn::<_, 2, _>(|i| counts()[i] - before[i]),
++            [10_000, 13_000]
++        );
++    }
++
+     /// The longest first-use wait goes to the counts at its longest over the process's devices
+     /// ([`note_highest_metrics`]), as the heaviest render stage does: counted by its rise over the
+     /// longest counted, so a device whose longest is shorter leaves the count as it was.

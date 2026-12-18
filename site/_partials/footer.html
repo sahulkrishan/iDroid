@@ -1,0 +1,33 @@
+<footer>
+  <div class="wrap">
+    <div class="top">
+      <a class="brand" href="/"><img src="/idroid-logo.svg" alt="">iDroid</a>
+      <span><span class="en">Made by</span><span class="zh">作者</span> <a href="https://github.com/tiann">weishu</a> · <a href="https://github.com/tiann/iDroid"><svg class="ghi" viewBox="0 0 16 16" aria-hidden="true"><use href="#gh-mark"/></svg><span class="en">Source code</span><span class="zh">源代码</span></a></span>
+    </div>
+    <p class="flinks">
+      <a href="/download/"><span class="en">Download</span><span class="zh">下载</span></a>
+      <a href="/devices/"><span class="en">Devices</span><span class="zh">设备要求</span></a>
+      <a href="/install-ipa/"><span class="en">Install IPAs</span><span class="zh">安装 IPA</span></a>
+      <a href="/releases/"><span class="en">Releases</span><span class="zh">版本与更新说明</span></a>
+      <a href="https://github.com/tiann/iDroid/blob/main/KNOWN-ISSUES.md"><span class="en">Known issues</span><span class="zh">已知问题</span></a>
+      <a href="https://github.com/tiann/iDroid/discussions"><span class="en">Discussions</span><span class="zh">讨论区</span></a>
+    </p>
+    <p><span class="en">iDroid is an independent project, not affiliated with or endorsed by Apple or Google. iOS and iPhone are trademarks of Apple Inc.; Android is a trademark of Google LLC.</span><span class="zh">iDroid 是独立项目，与 Apple 和 Google 没有关联，也未获其认可。iOS 和 iPhone 是 Apple Inc. 的商标；Android 是 Google LLC 的商标。</span></p>
+    <p><span class="en">The Android robot is reproduced or modified from work created and shared by Google and used according to terms described in the</span><span class="zh">Android 机器人形象复制或修改自 Google 创作和分享的作品，依据</span> <a href="https://creativecommons.org/licenses/by/3.0/">Creative Commons 3.0 Attribution License</a><span class="en">. The apple is the project's own drawing.</span><span class="zh">中的条款使用。苹果图案为本项目自行绘制。</span></p>
+  </div>
+</footer>
+<script>
+(function () {
+  // A language picked here is kept: the redirect in the head reads it.
+  var l = document.querySelector('a.lang');
+  if (l) l.addEventListener('click', function () {
+    try { localStorage.setItem('lang', l.getAttribute('data-lang-to')); } catch (e) {}
+  });
+  var els = document.querySelectorAll('.reveal');
+  if (!('IntersectionObserver' in window)) { els.forEach(function (e) { e.classList.add('in'); }); return; }
+  var io = new IntersectionObserver(function (entries) {
+    entries.forEach(function (en) { if (en.isIntersecting) { en.target.classList.add('in'); io.unobserve(en.target); } });
+  }, { rootMargin: '0px 0px -8% 0px' });
+  els.forEach(function (e) { io.observe(e); });
+})();
+</script>

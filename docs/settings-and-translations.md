@@ -4,20 +4,27 @@
 ## Where does a new setting go?
 
 Give it one home in the Android launcher's [SettingsActivity](../app/src/dev/idroid/panel/SettingsActivity.java).
-Group by what the person wants to do. Keep everyday controls first, advanced choices in
-a labelled group below them and feedback within reach without enabling a developer mode.
+Its first page lists the categories and each one is a page of its own (a `Page` and its
+method). Group by what the person wants to do. Keep everyday controls first, advanced
+choices in a labelled group below them and feedback within reach without enabling a
+developer mode.
 
-Use these groups when adding a row. The [category pages proposed in #1463](https://github.com/tiann/iDroid/pull/1463)
-can use the same groups. On a branch with a single list, put the row beside its peers.
+Add a row to the page it belongs to, beside its peers.
 
-| Group | Examples | When to show it |
+| Page | Examples | When to show it |
 | --- | --- | --- |
-| Device | Switch system, watch charger | All devices. Charger only on Watch |
-| Navigation | Quick actions, floating button, picture in picture, Android navigation bar | iPhone. Check PiP support and Android version for the respective controls |
-| Apps | Install an IPA, install history, clipboard | iPhone and iPad. Clipboard only on iPhone |
-| Display and graphics | Brightness, refresh rate, interface size, rendering quality, advanced graphics | All devices. Size and quality only on iPhone. Turnip mode only in builds carrying the driver and shim |
-| Diagnostics and support | Network check, feedback, share logs, developer diagnostics | All devices. Network check and app crash reports only on iPhone and iPad |
-| About | Version, updates, project links, licenses | All devices |
+| Device (`device`) | Switch system, safe mode, watch charger, serial number, download connections, Sileo, delete a system | All devices. Safe mode and Sileo only on iPhone, charger only on Watch |
+| Display and graphics (`display`) | Interface size, rendering quality, cutout, brightness, refresh rate, performance overlay, advanced graphics | All devices. Size, quality and cutout only on iPhone. Driver choices only in builds carrying a bundled Mesa driver (Turnip or PanVK) |
+| Navigation and input (`controls`) | Quick actions, floating button, picture in picture, Android bars, iPad zoom, Mac touch input | iPhone, iPad and Mac. Check PiP support and the Android version for the respective controls |
+| Apps and files (`apps`) | Install an IPA, install history, iDroid Assistant, clipboard, shared Android folder, extract Mac apps, Mac Downloads | iPhone, iPad and Mac. Clipboard only on iPhone. Mac only shows DMG extraction and Downloads |
+| Hardware and permissions (`hardware`) | Camera, microphone, system sound effects, location permission, local network | iPhone and iPad, and any device on Android 17+ for the local network. Camera and audio only on iPhone |
+| Language (`language`) | App language, guest system language | All devices. Guest language only on iPhone and iPad |
+| Feedback and diagnostics (`support`) | Feedback, share logs, network check, developer diagnostics | All devices. Network check and app crash reports only on iPhone and iPad |
+| About and updates (`about`) | Version, updates, beta builds, project links, licenses | All devices |
+
+**Desktop on a computer** (Mac) and **Shut down all instances** stay on the first page.
+A page with nothing to show for the running device is left out: list it in `available`,
+which is also asked of a page restored after the device changed.
 
 - Prefer **Settings → category → control**. Reserve another page for a real task such
   as reading a license. A new top-level category needs a reason the existing ones do
@@ -31,7 +38,7 @@ can use the same groups. On a branch with a single list, put the row beside its 
   longer explanation of scope, when a change applies, how to undo it or what data
   would be shared.
 
-The **Language** group sits above **Device**. **App language** offers the system default
+On the **Language** page, **App language** offers the system default
 and the translated languages listed in [AppLanguage](../app/src/dev/idroid/panel/AppLanguage.java);
 it changes only this app's interface through wrapped contexts and leaves the guest's
 preferences alone. On iOS, **Guest system language** defaults to **Follow Android**, which
@@ -89,7 +96,8 @@ For example, a translation of the information button goes in
   and remaining gaps. Follow the [sign-off rules](../CONTRIBUTING.md#sign-off-developer-certificate-of-origin).
 - Add a reviewed language to `AppLanguage.TAGS` and its native name to
   `AppLanguage.NATIVE_NAMES` when it should appear in Settings → Language. Offered
-  languages should have a complete translation (`values-tr` is complete). This
+  languages should have a complete translation. Check the proposed locale with
+  `--require-complete` before adding it to the picker. This
   project builds with aapt2, without Gradle, and uses `AppLanguage` rather than a
   manifest locale config. Keep the Android UI language separate from the system
   preferences passed to the guest by `Locales.apply` and `fwprep locale`: App language
@@ -101,9 +109,8 @@ For example, a translation of the information button goes in
 ```sh
 python3 scripts/check-translations.py
 python3 tests/android/test_translations.py
-# Optional full coverage check for selected directories
-python3 scripts/check-translations.py --require-complete values-zh values-ja
-python3 scripts/check-translations.py --require-complete values-tr
+# Optional: require full coverage for a particular locale (here, Simplified Chinese).
+python3 scripts/check-translations.py --require-complete values-zh
 ```
 
 The Test workflow checks `string` and `string-array` resources in the default and

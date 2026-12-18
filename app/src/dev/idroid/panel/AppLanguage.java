@@ -22,9 +22,9 @@ final class AppLanguage {
     private static final String GUEST_KEY = "guest-language";
 
     /** BCP 47 tags offered in Settings; "" follows Android (or the app's default). */
-    static final String[] TAGS = {"", "en-US", "tr-TR", "ja-JP", "zh-CN"};
+    static final String[] TAGS = {"", "en-US", "es-ES", "id-ID", "tr-TR", "ja-JP", "zh-CN"};
     /** Each language's name in itself; the first is replaced by a translated resource. */
-    private static final String[] NATIVE_NAMES = {null, "English", "Türkçe", "日本語", "简体中文"};
+    private static final String[] NATIVE_NAMES = {null, "English", "Español", "Bahasa Indonesia", "Türkçe", "日本語", "简体中文"};
 
     private AppLanguage() { }
 

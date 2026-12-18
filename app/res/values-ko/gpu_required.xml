@@ -2,6 +2,7 @@
 <resources>
     <string name="gpu_required">iOS에는 화면을 그릴 수 있는 GPU가 필요하지만, 이 기기의 GPU로는 그릴 수 없습니다. 설치된 내용은 유지됩니다.</string>
     <string name="gpu_unsupported">GPU가 iOS를 그릴 수 없습니다. 이 기기는 지원되지 않습니다.</string>
+    <string name="gpu_required_before">이전 버전에서는 이 기기에서 iOS를 자동으로 프로세서로 그렸습니다. 이제는 직접 선택해야 하며, 이 페이지 하단에서 선택할 수 있습니다. 설치된 내용은 유지됩니다.</string>
     <string name="gpu_required_android">하드웨어 렌더링에는 Android 11 이상이 필요합니다. 이 기기는 지원되지 않습니다.</string>
     <string name="gpu_required_build">이 빌드의 앱에는 GPU 지원이 없습니다.</string>
     <string name="gpu_required_report">이 기기의 GPU를 제보하려면 아래 세부 정보를 복사하세요.</string>
@@ -12,4 +13,5 @@
     <string name="gpu_cpu_wait">그래도 사용(%1$d)</string>
     <string name="settings_cpu_rendering">CPU 렌더링(지원되지 않음)</string>
     <string name="settings_cpu_rendering_detail">이 기기의 GPU가 iOS를 그릴 수 없어도 iOS를 시작합니다. 느리며, 속도나 표시 문제는 예상된 동작입니다.</string>
+    <string name="settings_cpu_rendering_lighter">프로세서 부담을 줄이기 위해 iPhone을 2×로 그리고 iOS의 ‘투명도 줄이기’를 켭니다. 다음 iPhone 부팅 시 적용됩니다.</string>
 </resources>

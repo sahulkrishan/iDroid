@@ -1,0 +1,2010 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: iamr0s <271257581@qq.com>
+Date: Wed, 16 Dec 2026 10:56:53 +0800
+Subject: [PATCH] bundle: unify separate depth and stencil attachments onto
+ Depth32Float_Stencil8
+
+Metal allows render and mesh pipelines as well as render passes to bind
+distinct depth and stencil pixel formats and views (for example
+Depth32Float alongside Stencil8), whereas Vulkan requires a single
+combined depth-stencil format and image view.
+
+Unify distinct 32-bit float depth and stencil attachment formats on render
+and mesh pipelines onto Depth32Float_Stencil8, and substitute a pooled
+Private Depth32Float_Stencil8 attachment on render passes with separate
+views. Fixed-point depth formats such as Depth16Unorm are left untouched
+so depth comparisons never lose fixed-point precision across passes.
+
+Upstream-Status: Pending
+Signed-off-by: iamr0s <41138521+iamr0s@users.noreply.github.com>
+---
+ guest/bundle/src/RgfxCommandObjects.mm       |   31 +
+ guest/bundle/src/RgfxRenderPipelineState.mm  |   11 +-
+ guest/bundle/src/RgfxSeparateDepthStencil.h  |   65 ++
+ guest/bundle/src/RgfxSeparateDepthStencil.mm | 1093 ++++++++++++++++++
+ guest/bundle/src/RgfxTexture.h               |    4 +
+ guest/bundle/src/RgfxTexture.mm              |   62 +-
+ guest/bundle/tests/shell_tests.mm            |  482 ++++++++
+ 7 files changed, 1736 insertions(+), 12 deletions(-)
+ create mode 100644 guest/bundle/src/RgfxSeparateDepthStencil.h
+ create mode 100644 guest/bundle/src/RgfxSeparateDepthStencil.mm
+
+diff --git a/guest/bundle/src/RgfxCommandObjects.mm b/guest/bundle/src/RgfxCommandObjects.mm
+index 36980e9ad506a09b0cb7f2da92f61b3f9c509153..b912eefce9d4e0984ca1022aad92f861f6b89323 100644
+--- a/guest/bundle/src/RgfxCommandObjects.mm
++++ b/guest/bundle/src/RgfxCommandObjects.mm
+@@ -68,6 +68,7 @@
+ #import "RgfxResidencySet.h"
+ #import "RgfxRotatedSurface.h"
+ #import "RgfxPvrtc.h"
++#import "RgfxSeparateDepthStencil.h"
+ #import "RgfxUnsupported.h"
+ #import "RgfxUploads.h"
+ 
+@@ -1800,6 +1801,7 @@ static void rgfxRaiseAtNilSet(BOOL adding)
+ // command buffer vends them.
+ @interface RgfxRenderCommandEncoder ()
+ @property(nonatomic, strong) MTLRenderPassDescriptor *rgfxRotatedStores;
++@property(nonatomic, strong) RgfxSeparateDepthStencil *rgfxSeparateDepthStencil;
+ // At a draw: each stage's bound textures over IOSurfaces its function writes, as written. Direct:
+ // a draw calls it with no message.
+ - (void)rgfxNoteDrawWrites __attribute__((objc_direct));
+@@ -1832,6 +1834,7 @@ static void rgfxRaiseAtNilSet(BOOL adding)
+ @end
+ @interface RgfxParallelRenderCommandEncoder ()
+ @property(nonatomic, strong) MTLRenderPassDescriptor *rgfxRotatedStores;
++@property(nonatomic, strong) RgfxSeparateDepthStencil *rgfxSeparateDepthStencil;
+ // The command buffer that made it (commandBuffer).
+ - (void)rgfxSetCommandBuffer:(id<MTLCommandBuffer>)commandBuffer;
+ - (void)rgfxSetUploads:(std::shared_ptr<RgfxUploadArena>)uploads;
+@@ -2215,6 +2218,8 @@ enum RgfxStage : unsigned {
+ 	MTLRenderPassDescriptor *stores = nil;
+ 	if (rotate)
+ 		renderPassDescriptor = rgfxRotatedPrepare(self, renderPassDescriptor, &stores);
++	RgfxSeparateDepthStencil *dsStores = nil;
++	renderPassDescriptor = rgfxSeparateDepthStencilPrepare(self, renderPassDescriptor, &dsStores);
+ 	RgfxRenderPassDesc desc = {};
+ 	std::vector<RgfxRenderPassColorAttachment> colors;
+ 	uint32_t count = fillRenderPass(renderPassDescriptor, &desc, &colors);
+@@ -2233,6 +2238,8 @@ enum RgfxStage : unsigned {
+ 	[enc rgfxSetUploads:_uploads];
+ 	if (stores != nil)
+ 		enc.rgfxRotatedStores = stores;
++	if (dsStores != nil)
++		enc.rgfxSeparateDepthStencil = dsStores;
+ 	[enc rgfxSetTileWidth:renderPassDescriptor.tileWidth height:renderPassDescriptor.tileHeight];
+ 	[enc rgfxSetBarrierSlot:[_queue rgfxTakeBarrierSlot] begin:YES];
+ 	return enc;
+@@ -2355,6 +2362,8 @@ enum RgfxStage : unsigned {
+ 		return nil;
+ 	MTLRenderPassDescriptor *stores = nil;
+ 	renderPassDescriptor = rgfxRotatedPrepare(self, renderPassDescriptor, &stores);
++	RgfxSeparateDepthStencil *dsStores = nil;
++	renderPassDescriptor = rgfxSeparateDepthStencilPrepare(self, renderPassDescriptor, &dsStores);
+ 	RgfxRenderPassDesc desc = {};
+ 	std::vector<RgfxRenderPassColorAttachment> colors;
+ 	uint32_t count = fillRenderPass(renderPassDescriptor, &desc, &colors);
+@@ -2372,6 +2381,8 @@ enum RgfxStage : unsigned {
+ 	[enc rgfxSetUploads:_uploads];
+ 	if (stores != nil)
+ 		enc.rgfxRotatedStores = stores;
++	if (dsStores != nil)
++		enc.rgfxSeparateDepthStencil = dsStores;
+ 	[enc rgfxSetTileWidth:renderPassDescriptor.tileWidth height:renderPassDescriptor.tileHeight];
+ 	[enc rgfxSetPass:renderPassDescriptor];
+ 	[enc rgfxSetBarrierSlot:[_queue rgfxTakeBarrierSlot]];
+@@ -4486,6 +4497,11 @@ RGFX_LOG_UNRECOGNIZED
+ 		rgfxRotatedStore((RgfxCmdBuffer *)_commandBufferHold, _rgfxRotatedStores);
+ 		_rgfxRotatedStores = nil;
+ 	}
++	if (_rgfxSeparateDepthStencil != nil) {
++		rgfxSeparateDepthStencilStore((RgfxCmdBuffer *)_commandBufferHold,
++		                              _rgfxSeparateDepthStencil);
++		_rgfxSeparateDepthStencil = nil;
++	}
+ 	// Last: the buffer may go with it, and its RgfxEncoder with it.
+ 	_commandBufferHold = nil;
+ }
+@@ -4610,10 +4626,15 @@ RGFX_LOG_UNRECOGNIZED
+ }
+ - (void)setDepthStoreAction:(MTLStoreAction)storeAction
+ {
++	if (_rgfxSeparateDepthStencil != nil)
++		storeAction = rgfxSeparateDepthStencilSetDepthStore(_rgfxSeparateDepthStencil, storeAction);
+ 	_enc->renderSetDepthStoreAction(static_cast<uint64_t>(storeAction));
+ }
+ - (void)setStencilStoreAction:(MTLStoreAction)storeAction
+ {
++	if (_rgfxSeparateDepthStencil != nil)
++		storeAction =
++		    rgfxSeparateDepthStencilSetStencilStore(_rgfxSeparateDepthStencil, storeAction);
+ 	_enc->renderSetStencilStoreAction(static_cast<uint64_t>(storeAction));
+ }
+ - (void)setColorStoreActionOptions:(MTLStoreActionOptions)storeActionOptions
+@@ -7369,6 +7390,11 @@ RGFX_LOG_UNRECOGNIZED
+ 			rgfxRotatedStore((RgfxCmdBuffer *)_commandBufferHold, _rgfxRotatedStores);
+ 			_rgfxRotatedStores = nil;
+ 		}
++		if (_rgfxSeparateDepthStencil != nil) {
++			rgfxSeparateDepthStencilStore((RgfxCmdBuffer *)_commandBufferHold,
++			                              _rgfxSeparateDepthStencil);
++			_rgfxSeparateDepthStencil = nil;
++		}
+ 	}
+ 	// Last: the buffer may go with it, and its RgfxEncoder with it.
+ 	_commandBufferHold = nil;
+@@ -7382,10 +7408,15 @@ RGFX_LOG_UNRECOGNIZED
+ }
+ - (void)setDepthStoreAction:(MTLStoreAction)storeAction
+ {
++	if (_rgfxSeparateDepthStencil != nil)
++		storeAction = rgfxSeparateDepthStencilSetDepthStore(_rgfxSeparateDepthStencil, storeAction);
+ 	_enc->renderSetDepthStoreAction(static_cast<uint64_t>(storeAction));
+ }
+ - (void)setStencilStoreAction:(MTLStoreAction)storeAction
+ {
++	if (_rgfxSeparateDepthStencil != nil)
++		storeAction =
++		    rgfxSeparateDepthStencilSetStencilStore(_rgfxSeparateDepthStencil, storeAction);
+ 	_enc->renderSetStencilStoreAction(static_cast<uint64_t>(storeAction));
+ }
+ - (void)setColorStoreActionOptions:(MTLStoreActionOptions)storeActionOptions
+diff --git a/guest/bundle/src/RgfxRenderPipelineState.mm b/guest/bundle/src/RgfxRenderPipelineState.mm
+index eb6ec458a5944cc7b12352d96ce8c2d91b2f7754..645d793488c896eb9aa207f35bd1b85ad7a21bfb 100644
+--- a/guest/bundle/src/RgfxRenderPipelineState.mm
++++ b/guest/bundle/src/RgfxRenderPipelineState.mm
+@@ -14,6 +14,7 @@
+ 
+ #import "RgfxFunction.h"
+ #import "RgfxMetalError.h"
++#import "RgfxSeparateDepthStencil.h"
+ #import "RgfxTexture.h" // rgfxAppleGPU
+ 
+ #include "RgfxKnownPipelines.hpp"
+@@ -394,8 +395,9 @@ RgfxRenderPipelinePrivateState privateStateOf(MTLRenderPipelineDescriptor *d)
+ 
+ 	p.color_attachment_count = fillColors(descriptor.colorAttachments, p.colors);
+ 
+-	p.depth_pixel_format = static_cast<uint32_t>(descriptor.depthAttachmentPixelFormat);
+-	p.stencil_pixel_format = static_cast<uint32_t>(descriptor.stencilAttachmentPixelFormat);
++	rgfxUnifyDepthStencilFormats(descriptor.depthAttachmentPixelFormat,
++	                             descriptor.stencilAttachmentPixelFormat, &p.depth_pixel_format,
++	                             &p.stencil_pixel_format);
+ 
+ 	uint32_t flags = 0;
+ 	if (descriptor.isAlphaToCoverageEnabled)
+@@ -635,8 +637,9 @@ RgfxRenderPipelinePrivateState privateStateOf(MTLRenderPipelineDescriptor *d)
+ 
+ 	p.raster_sample_count = rgfxRasterSamples(static_cast<uint32_t>(descriptor.rasterSampleCount));
+ 	p.color_attachment_count = fillColors(descriptor.colorAttachments, p.colors);
+-	p.depth_pixel_format = static_cast<uint32_t>(descriptor.depthAttachmentPixelFormat);
+-	p.stencil_pixel_format = static_cast<uint32_t>(descriptor.stencilAttachmentPixelFormat);
++	rgfxUnifyDepthStencilFormats(descriptor.depthAttachmentPixelFormat,
++	                             descriptor.stencilAttachmentPixelFormat, &p.depth_pixel_format,
++	                             &p.stencil_pixel_format);
+ 
+ 	uint32_t flags = 0;
+ 	if (descriptor.isAlphaToCoverageEnabled)
+diff --git a/guest/bundle/src/RgfxSeparateDepthStencil.h b/guest/bundle/src/RgfxSeparateDepthStencil.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..fbfd7cf5077ad7b95a707c1620b6dcef4c7a2f8e
+--- /dev/null
++++ b/guest/bundle/src/RgfxSeparateDepthStencil.h
+@@ -0,0 +1,65 @@
++// SPDX-License-Identifier: GPL-2.0-or-later OR LGPL-3.0-or-later
++/*
++ * RgfxSeparateDepthStencil: render pipelines and render passes that pair distinct depth and
++ * stencil formats or views.
++ *
++ * Metal permits a render pipeline descriptor and a render pass descriptor to bind two separate
++ * textures for depth and stencil (for example MTLPixelFormatDepth32Float alongside
++ * MTLPixelFormatStencil8, or two levels/slices), as navigation engines and vector map renderers
++ * do. Vulkan requires a single combined depth-stencil attachment format on the pipeline
++ * (VUID-VkGraphicsPipelineCreateInfo-renderPass-06589) and a single image view on the render pass
++ * (VUID-VkRenderingInfo-pDepthAttachment-06085).
++ *
++ * Unify distinct 32-bit float depth and stencil attachment formats on render and mesh pipelines
++ * to MTLPixelFormatDepth32Float_Stencil8, and substitute a Private
++ * MTLPixelFormatDepth32Float_Stencil8 attachment on render passes that bind two distinct depth
++ * and stencil views: Load copies each requested plane into the combined texture before the pass
++ * begins, and Store or MultisampleResolve copies or resolves each requested plane back into the
++ * client's original textures once the pass ends. Fixed-point depth formats such as Depth16Unorm
++ * are left untouched so depth comparisons never lose fixed-point precision across passes.
++ */
++
++#ifndef RGFX_SEPARATE_DEPTH_STENCIL_H_
++#define RGFX_SEPARATE_DEPTH_STENCIL_H_
++
++#import <Metal/Metal.h>
++#include <stdint.h>
++
++#import "RgfxRotatedSurface.h"
++
++NS_ASSUME_NONNULL_BEGIN
++
++@class RgfxSeparateDepthStencil;
++
++/// Writes the wire depth and stencil pixel formats for a render or mesh pipeline descriptor,
++/// unifying valid distinct depth and stencil attachment formats to Depth32Float_Stencil8.
++void rgfxUnifyDepthStencilFormats(MTLPixelFormat depth, MTLPixelFormat stencil,
++                                  uint32_t *outDepth, uint32_t *outStencil);
++
++/// Returns `pass` unchanged unless it binds both depth and stencil to distinct views of valid
++/// depth and stencil textures. Then returns a copy targeting a combined Depth32Float_Stencil8
++/// texture, encodes any Load copies, and records post-pass Store / Resolve targets in `stores`.
++MTLRenderPassDescriptor *rgfxSeparateDepthStencilPrepare(
++    id<RgfxTurnBuffer> buffer, MTLRenderPassDescriptor *pass,
++    RgfxSeparateDepthStencil *_Nullable __strong *_Nonnull stores);
++
++/// Updates a deferred depth store action (`setDepthStoreAction:`) on a unified pass and returns
++/// the store action to record on the underlying combined render encoder.
++MTLStoreAction rgfxSeparateDepthStencilSetDepthStore(RgfxSeparateDepthStencil *stores,
++                                                     MTLStoreAction action);
++
++/// Updates a deferred stencil store action (`setStencilStoreAction:`) on a unified pass and
++/// returns the store action to record on the underlying combined render encoder.
++MTLStoreAction rgfxSeparateDepthStencilSetStencilStore(RgfxSeparateDepthStencil *stores,
++                                                       MTLStoreAction action);
++
++/// After the whole pass (including every parallel sub-encoder) has ended: copies or resolves any
++/// stored depth and stencil planes back to the client's original textures.
++void rgfxSeparateDepthStencilStore(id<RgfxTurnBuffer> buffer, RgfxSeparateDepthStencil *stores);
++
++/// The MSL helper source compiled for separate depth-stencil plane transfers and resolves.
++NSString *rgfxSeparateDepthStencilShaderSource(void);
++
++NS_ASSUME_NONNULL_END
++
++#endif // RGFX_SEPARATE_DEPTH_STENCIL_H_
+diff --git a/guest/bundle/src/RgfxSeparateDepthStencil.mm b/guest/bundle/src/RgfxSeparateDepthStencil.mm
+new file mode 100644
+index 0000000000000000000000000000000000000000..785696bce370757abaf829fab10b7255faca1fef
+--- /dev/null
++++ b/guest/bundle/src/RgfxSeparateDepthStencil.mm
+@@ -0,0 +1,1093 @@
++// SPDX-License-Identifier: GPL-2.0-or-later OR LGPL-3.0-or-later
++// RgfxSeparateDepthStencil: see RgfxSeparateDepthStencil.h.
++
++#import "RgfxSeparateDepthStencil.h"
++#import "RgfxTexture.h"
++
++#import <objc/runtime.h>
++
++#include <algorithm>
++#include <atomic>
++#include <mutex>
++
++#include "RgfxLog.hpp"
++
++namespace {
++
++bool isDepthFormat(MTLPixelFormat f)
++{
++	// Only unify 32-bit float depth formats onto Depth32Float_Stencil8 so depth comparisons
++	// (including MTLCompareFunctionEqual across depth prepasses) stay bit-exact. Fixed-point
++	// formats such as Depth16Unorm are left untouched rather than lossily promoted to float32.
++	return f == MTLPixelFormatDepth32Float || f == MTLPixelFormatDepth32Float_Stencil8;
++}
++
++bool isStencilFormat(MTLPixelFormat f)
++{
++	return f == MTLPixelFormatStencil8 || f == MTLPixelFormatDepth24Unorm_Stencil8 ||
++	       f == MTLPixelFormatDepth32Float_Stencil8 || f == MTLPixelFormatX24_Stencil8 ||
++	       f == MTLPixelFormatX32_Stencil8;
++}
++
++NSUInteger sliceCountOf(id<MTLTexture> t)
++{
++	switch (t.textureType) {
++	case MTLTextureTypeCube:
++		return 6;
++	case MTLTextureTypeCubeArray:
++		return 6 * std::max<NSUInteger>(1, t.arrayLength);
++	case MTLTextureType1DArray:
++	case MTLTextureType2DArray:
++	case MTLTextureType2DMultisampleArray:
++		return std::max<NSUInteger>(1, t.arrayLength);
++	default:
++		return 1;
++	}
++}
++
++bool canShaderRead(id<MTLTexture> t)
++{
++	const MTLTextureUsage u = t.usage;
++	if (u == MTLTextureUsageUnknown || (u & MTLTextureUsageShaderRead) != 0)
++		return true;
++	return [t isKindOfClass:[RgfxTexture class]] && [(RgfxTexture *)t rgfxHostShaderReadable];
++}
++
++MTLStoreAction combinedStoreFor(MTLStoreAction action)
++{
++	if (action == MTLStoreActionMultisampleResolve ||
++	    action == MTLStoreActionStoreAndMultisampleResolve)
++		return MTLStoreActionStore;
++	return action;
++}
++
++} // namespace
++
++void rgfxUnifyDepthStencilFormats(MTLPixelFormat depth, MTLPixelFormat stencil,
++                                  uint32_t *outDepth, uint32_t *outStencil)
++{
++	if (depth != stencil && isDepthFormat(depth) && isStencilFormat(stencil)) {
++		const uint32_t combined = static_cast<uint32_t>(MTLPixelFormatDepth32Float_Stencil8);
++		*outDepth = combined;
++		*outStencil = combined;
++		return;
++	}
++	*outDepth = static_cast<uint32_t>(depth);
++	*outStencil = static_cast<uint32_t>(stencil);
++}
++
++@interface RgfxSeparateDepthStencil : NSObject
++@property(nonatomic, strong) id<MTLTexture> combined;
++@property(nonatomic, assign) NSUInteger width;
++@property(nonatomic, assign) NSUInteger height;
++@property(nonatomic, assign) NSUInteger samples;
++@property(nonatomic, assign) NSUInteger layers;
++
++@property(nonatomic, strong, nullable) id<MTLTexture> depthTexture;
++@property(nonatomic, assign) NSUInteger depthLevel;
++@property(nonatomic, assign) NSUInteger depthSlice;
++@property(nonatomic, strong, nullable) id<MTLTexture> depthResolveTexture;
++@property(nonatomic, assign) NSUInteger depthResolveLevel;
++@property(nonatomic, assign) NSUInteger depthResolveSlice;
++@property(nonatomic, assign) MTLMultisampleDepthResolveFilter depthResolveFilter;
++@property(nonatomic, assign) MTLStoreAction depthStoreAction;
++
++@property(nonatomic, strong, nullable) id<MTLTexture> stencilTexture;
++@property(nonatomic, assign) NSUInteger stencilLevel;
++@property(nonatomic, assign) NSUInteger stencilSlice;
++@property(nonatomic, strong, nullable) id<MTLTexture> stencilResolveTexture;
++@property(nonatomic, assign) NSUInteger stencilResolveLevel;
++@property(nonatomic, assign) NSUInteger stencilResolveSlice;
++@property(nonatomic, assign) MTLMultisampleStencilResolveFilter stencilResolveFilter;
++@property(nonatomic, assign) MTLStoreAction stencilStoreAction;
++@end
++
++@implementation RgfxSeparateDepthStencil
++@end
++
++// Scratch textures and buffers held by a command buffer: reusable across sequential passes in the
++// same command buffer, and returned to the bounded global free-list once the command buffer retires.
++@interface RgfxDepthStencilCmdScratch : NSObject
++@property(nonatomic, strong) NSMutableArray<id<MTLTexture>> *idleTextures;
++@property(nonatomic, strong) NSMutableArray<id<MTLBuffer>> *idleBuffers;
++@end
++
++@implementation RgfxDepthStencilCmdScratch
++- (instancetype)init
++{
++	self = [super init];
++	if (self != nil) {
++		_idleTextures = [NSMutableArray array];
++		_idleBuffers = [NSMutableArray array];
++	}
++	return self;
++}
++@end
++
++namespace {
++
++constexpr NSUInteger kMaxPooledTextures = 8;
++constexpr NSUInteger kMaxPooledBuffers = 8;
++const char kCmdScratchKey = 0;
++
++std::mutex gPoolLock;
++NSMutableArray<id<MTLTexture>> *gFreeTextures = nil;
++NSMutableArray<id<MTLBuffer>> *gFreeBuffers = nil;
++std::atomic<bool> gLoggedOnce{false};
++
++bool matchesCombinedShape(id<MTLTexture> t, id<MTLDevice> device, MTLTextureType type,
++                          NSUInteger width, NSUInteger height, NSUInteger samples,
++                          NSUInteger layers)
++{
++	return t.device == device && t.pixelFormat == MTLPixelFormatDepth32Float_Stencil8 &&
++	       t.textureType == type && t.width == width && t.height == height &&
++	       t.sampleCount == samples && std::max<NSUInteger>(1, t.arrayLength) == layers;
++}
++
++RgfxDepthStencilCmdScratch *scratchForCommandBuffer(id<MTLCommandBuffer> buffer)
++{
++	RgfxDepthStencilCmdScratch *s = objc_getAssociatedObject(buffer, &kCmdScratchKey);
++	if (s != nil)
++		return s;
++	s = [RgfxDepthStencilCmdScratch new];
++	objc_setAssociatedObject(buffer, &kCmdScratchKey, s, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
++	[buffer addCompletedHandler:^(id<MTLCommandBuffer> _Nonnull done) {
++		(void)done;
++		std::lock_guard<std::mutex> hold(gPoolLock);
++		if (gFreeTextures == nil)
++			gFreeTextures = [NSMutableArray array];
++		for (id<MTLTexture> tex in s.idleTextures) {
++			if (gFreeTextures.count >= kMaxPooledTextures)
++				[gFreeTextures removeObjectAtIndex:0];
++			[gFreeTextures addObject:tex];
++		}
++		[s.idleTextures removeAllObjects];
++		if (gFreeBuffers == nil)
++			gFreeBuffers = [NSMutableArray array];
++		for (id<MTLBuffer> buf in s.idleBuffers) {
++			if (gFreeBuffers.count >= kMaxPooledBuffers)
++				[gFreeBuffers removeObjectAtIndex:0];
++			[gFreeBuffers addObject:buf];
++		}
++		[s.idleBuffers removeAllObjects];
++	}];
++	return s;
++}
++
++id<MTLTexture> acquireCombinedTexture(id<MTLCommandBuffer> buffer, NSUInteger width,
++                                      NSUInteger height, NSUInteger samples, NSUInteger layers)
++{
++	id<MTLDevice> device = buffer.device;
++	const MTLTextureType type =
++	    samples > 1 ? (layers > 1 ? MTLTextureType2DMultisampleArray : MTLTextureType2DMultisample)
++	                : (layers > 1 ? MTLTextureType2DArray : MTLTextureType2D);
++	RgfxDepthStencilCmdScratch *s = scratchForCommandBuffer(buffer);
++	for (NSUInteger i = 0; i < s.idleTextures.count; i++) {
++		id<MTLTexture> cand = s.idleTextures[i];
++		if (matchesCombinedShape(cand, device, type, width, height, samples, layers)) {
++			[s.idleTextures removeObjectAtIndex:i];
++			return cand;
++		}
++	}
++	{
++		std::lock_guard<std::mutex> hold(gPoolLock);
++		for (NSUInteger i = 0; gFreeTextures != nil && i < gFreeTextures.count; i++) {
++			id<MTLTexture> cand = gFreeTextures[i];
++			if (matchesCombinedShape(cand, device, type, width, height, samples, layers)) {
++				[gFreeTextures removeObjectAtIndex:i];
++				return cand;
++			}
++		}
++	}
++	MTLTextureDescriptor *td = [MTLTextureDescriptor new];
++	td.textureType = type;
++	td.pixelFormat = MTLPixelFormatDepth32Float_Stencil8;
++	td.width = width;
++	td.height = height;
++	td.sampleCount = samples;
++	td.arrayLength = layers;
++	td.mipmapLevelCount = 1;
++	td.storageMode = MTLStorageModePrivate;
++	td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
++	return [device newTextureWithDescriptor:td];
++}
++
++void recycleCombinedTexture(id<MTLCommandBuffer> buffer, id<MTLTexture> tex)
++{
++	if (tex == nil)
++		return;
++	RgfxDepthStencilCmdScratch *s = scratchForCommandBuffer(buffer);
++	[s.idleTextures addObject:tex];
++}
++
++id<MTLBuffer> acquireScratchBuffer(id<MTLCommandBuffer> buffer, NSUInteger minBytes)
++{
++	id<MTLDevice> device = buffer.device;
++	const NSUInteger aligned = std::max<NSUInteger>(256, (minBytes + 255) & ~NSUInteger(255));
++	RgfxDepthStencilCmdScratch *s = scratchForCommandBuffer(buffer);
++	for (NSUInteger i = 0; i < s.idleBuffers.count; i++) {
++		id<MTLBuffer> cand = s.idleBuffers[i];
++		if (cand.device == device && cand.length >= aligned) {
++			[s.idleBuffers removeObjectAtIndex:i];
++			return cand;
++		}
++	}
++	{
++		std::lock_guard<std::mutex> hold(gPoolLock);
++		for (NSUInteger i = 0; gFreeBuffers != nil && i < gFreeBuffers.count; i++) {
++			id<MTLBuffer> cand = gFreeBuffers[i];
++			if (cand.device == device && cand.length >= aligned) {
++				[gFreeBuffers removeObjectAtIndex:i];
++				return cand;
++			}
++		}
++	}
++	return [device newBufferWithLength:aligned options:MTLResourceStorageModePrivate];
++}
++
++void recycleScratchBuffer(id<MTLCommandBuffer> buffer, id<MTLBuffer> buf)
++{
++	if (buf == nil)
++		return;
++	RgfxDepthStencilCmdScratch *s = scratchForCommandBuffer(buffer);
++	[s.idleBuffers addObject:buf];
++}
++
++static NSString *const kRgfxDepthStencilSource = @R"(
++#include <metal_stdlib>
++using namespace metal;
++
++struct RgfxDsVertex { float4 position [[position]]; };
++struct RgfxDsFragOut { float depth [[depth(any)]]; };
++
++vertex RgfxDsVertex rgfx_ds_vertex(uint vid [[vertex_id]])
++{
++	float2 p = float2(float((vid << 1) & 2), float(vid & 2));
++	RgfxDsVertex out;
++	out.position = float4(p * 2.0 - 1.0, 0.0, 1.0);
++	return out;
++}
++
++fragment RgfxDsFragOut rgfx_ds_copy_2d(RgfxDsVertex in [[stage_in]],
++                                       depth2d<float, access::read> src [[texture(0)]])
++{
++	uint2 s = uint2(in.position.xy);
++	uint w = src.get_width(), h = src.get_height();
++	RgfxDsFragOut out;
++	out.depth = src.read(min(s, uint2(w - 1, h - 1)));
++	return out;
++}
++
++fragment RgfxDsFragOut rgfx_ds_copy_ms(RgfxDsVertex in [[stage_in]],
++                                       uint sid [[sample_id]],
++                                       depth2d_ms<float, access::read> src [[texture(0)]])
++{
++	uint2 s = uint2(in.position.xy);
++	uint w = src.get_width(), h = src.get_height();
++	uint n = src.get_num_samples();
++	RgfxDsFragOut out;
++	out.depth = src.read(min(s, uint2(w - 1, h - 1)), min(sid, n - 1));
++	return out;
++}
++
++fragment RgfxDsFragOut rgfx_ds_copy_ms_array(RgfxDsVertex in [[stage_in]],
++                                             uint sid [[sample_id]],
++                                             depth2d_ms_array<float, access::read> src [[texture(0)]],
++                                             constant uint &slice [[buffer(0)]])
++{
++	uint2 s = uint2(in.position.xy);
++	uint w = src.get_width(), h = src.get_height();
++	uint n = src.get_num_samples();
++	RgfxDsFragOut out;
++	out.depth = src.read(min(s, uint2(w - 1, h - 1)), slice, min(sid, n - 1));
++	return out;
++}
++
++struct RgfxDepthResolveArgs {
++	uint mode;
++	uint slice;
++};
++
++fragment RgfxDsFragOut rgfx_ds_resolve_ms(RgfxDsVertex in [[stage_in]],
++                                          depth2d_ms<float, access::read> src [[texture(0)]],
++                                          constant RgfxDepthResolveArgs &args [[buffer(0)]])
++{
++	uint2 s = uint2(in.position.xy);
++	uint w = src.get_width(), h = src.get_height();
++	uint2 c = min(s, uint2(w - 1, h - 1));
++	uint n = src.get_num_samples();
++	float d = src.read(c, 0);
++	if (args.mode == 1) {
++		for (uint i = 1; i < n; i++)
++			d = min(d, src.read(c, i));
++	} else if (args.mode == 2) {
++		for (uint i = 1; i < n; i++)
++			d = max(d, src.read(c, i));
++	}
++	RgfxDsFragOut out;
++	out.depth = d;
++	return out;
++}
++
++fragment RgfxDsFragOut rgfx_ds_resolve_ms_array(RgfxDsVertex in [[stage_in]],
++                                                depth2d_ms_array<float, access::read> src [[texture(0)]],
++                                                constant RgfxDepthResolveArgs &args [[buffer(0)]])
++{
++	uint2 s = uint2(in.position.xy);
++	uint w = src.get_width(), h = src.get_height();
++	uint2 c = min(s, uint2(w - 1, h - 1));
++	uint n = src.get_num_samples();
++	float d = src.read(c, args.slice, 0);
++	if (args.mode == 1) {
++		for (uint i = 1; i < n; i++)
++			d = min(d, src.read(c, args.slice, i));
++	} else if (args.mode == 2) {
++		for (uint i = 1; i < n; i++)
++			d = max(d, src.read(c, args.slice, i));
++	}
++	RgfxDsFragOut out;
++	out.depth = d;
++	return out;
++}
++
++struct RgfxStencilResolveParams {
++	uint width;
++	uint height;
++	uint samples;
++	uint mode;
++	uint slice;
++};
++
++kernel void rgfx_resolve_s8_s0(device const uchar *src [[buffer(0)]],
++                               device uchar *dst [[buffer(1)]],
++                               constant RgfxStencilResolveParams &p [[buffer(2)]],
++                               uint2 gid [[thread_position_in_grid]])
++{
++	if (gid.x >= p.width || gid.y >= p.height)
++		return;
++	uint idx = gid.y * p.width + gid.x;
++	dst[idx] = src[idx * p.samples];
++}
++
++kernel void rgfx_resolve_s8_depth(device const uchar *src [[buffer(0)]],
++                                  device uchar *dst [[buffer(1)]],
++                                  constant RgfxStencilResolveParams &p [[buffer(2)]],
++                                  depth2d_ms<float, access::read> depth [[texture(0)]],
++                                  uint2 gid [[thread_position_in_grid]])
++{
++	if (gid.x >= p.width || gid.y >= p.height)
++		return;
++	uint chosen = 0;
++	if (p.mode != 0 && p.samples > 1) {
++		float best = depth.read(gid, 0);
++		for (uint i = 1; i < p.samples; i++) {
++			float d = depth.read(gid, i);
++			if ((p.mode == 1 && d < best) || (p.mode == 2 && d > best)) {
++				best = d;
++				chosen = i;
++			}
++		}
++	}
++	uint idx = gid.y * p.width + gid.x;
++	dst[idx] = src[idx * p.samples + chosen];
++}
++
++kernel void rgfx_resolve_s8_depth_array(device const uchar *src [[buffer(0)]],
++                                        device uchar *dst [[buffer(1)]],
++                                        constant RgfxStencilResolveParams &p [[buffer(2)]],
++                                        depth2d_ms_array<float, access::read> depth [[texture(0)]],
++                                        uint2 gid [[thread_position_in_grid]])
++{
++	if (gid.x >= p.width || gid.y >= p.height)
++		return;
++	uint chosen = 0;
++	if (p.mode != 0 && p.samples > 1) {
++		float best = depth.read(gid, p.slice, 0);
++		for (uint i = 1; i < p.samples; i++) {
++			float d = depth.read(gid, p.slice, i);
++			if ((p.mode == 1 && d < best) || (p.mode == 2 && d > best)) {
++				best = d;
++				chosen = i;
++			}
++		}
++	}
++	uint idx = gid.y * p.width + gid.x;
++	dst[idx] = src[idx * p.samples + chosen];
++}
++)";
++
++struct HelperCache {
++	std::mutex lock;
++	__weak id<MTLDevice> device = nil;
++	bool libraryTried = false;
++	id<MTLLibrary> library = nil;
++	id<MTLDepthStencilState> depthWriteState = nil;
++	NSMutableDictionary<NSString *, id<MTLComputePipelineState>> *computePipelines = nil;
++	NSMutableDictionary<NSString *, id<MTLRenderPipelineState>> *renderPipelines = nil;
++
++	void ensureDeviceLocked(id<MTLDevice> dev)
++	{
++		id<MTLDevice> held = device;
++		if (held == dev && held != nil)
++			return;
++		device = dev;
++		libraryTried = false;
++		library = nil;
++		depthWriteState = nil;
++		computePipelines = [NSMutableDictionary dictionary];
++		renderPipelines = [NSMutableDictionary dictionary];
++	}
++
++	id<MTLLibrary> libraryLocked(id<MTLDevice> dev)
++	{
++		ensureDeviceLocked(dev);
++		if (!libraryTried) {
++			libraryTried = true;
++			NSError *error = nil;
++			library = [dev newLibraryWithSource:kRgfxDepthStencilSource options:nil error:&error];
++			if (library == nil)
++				rgfxLogLine(@"RGFX: separate depth-stencil helper library did not compile: %@",
++				            error);
++		}
++		return library;
++	}
++};
++
++HelperCache &helpers()
++{
++	static HelperCache cache;
++	return cache;
++}
++
++id<MTLDepthStencilState> depthAlwaysWriteState(id<MTLDevice> device)
++{
++	HelperCache &c = helpers();
++	std::lock_guard<std::mutex> hold(c.lock);
++	c.ensureDeviceLocked(device);
++	if (c.depthWriteState == nil) {
++		MTLDepthStencilDescriptor *d = [MTLDepthStencilDescriptor new];
++		d.depthCompareFunction = MTLCompareFunctionAlways;
++		d.depthWriteEnabled = YES;
++		c.depthWriteState = [device newDepthStencilStateWithDescriptor:d];
++	}
++	return c.depthWriteState;
++}
++
++id<MTLComputePipelineState> computePipeline(id<MTLDevice> device, NSString *name)
++{
++	HelperCache &c = helpers();
++	std::lock_guard<std::mutex> hold(c.lock);
++	id<MTLLibrary> lib = c.libraryLocked(device);
++	if (lib == nil)
++		return nil;
++	id<MTLComputePipelineState> state = c.computePipelines[name];
++	if (state != nil)
++		return state;
++	id<MTLFunction> fn = [lib newFunctionWithName:name];
++	if (fn == nil)
++		return nil;
++	NSError *error = nil;
++	state = [device newComputePipelineStateWithFunction:fn error:&error];
++	if (state == nil) {
++		rgfxLogLine(@"RGFX: no depth-stencil compute pipeline %@: %@", name, error);
++		return nil;
++	}
++	c.computePipelines[name] = state;
++	return state;
++}
++
++id<MTLRenderPipelineState> depthRenderPipeline(id<MTLDevice> device, NSString *fragName,
++                                               MTLPixelFormat depthFormat, NSUInteger samples)
++{
++	HelperCache &c = helpers();
++	std::lock_guard<std::mutex> hold(c.lock);
++	id<MTLLibrary> lib = c.libraryLocked(device);
++	if (lib == nil)
++		return nil;
++	NSString *key = [NSString stringWithFormat:@"%@:%lu:%lu", fragName,
++	                                           (unsigned long)depthFormat, (unsigned long)samples];
++	id<MTLRenderPipelineState> state = c.renderPipelines[key];
++	if (state != nil)
++		return state;
++	MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
++	d.label = @"RGFX separate depth-stencil";
++	d.vertexFunction = [lib newFunctionWithName:@"rgfx_ds_vertex"];
++	d.fragmentFunction = [lib newFunctionWithName:fragName];
++	d.rasterSampleCount = samples;
++	d.depthAttachmentPixelFormat = depthFormat;
++	NSError *error = nil;
++	state = [device newRenderPipelineStateWithDescriptor:d error:&error];
++	if (state == nil) {
++		rgfxLogLine(@"RGFX: no depth-stencil render pipeline %@: %@", key, error);
++		return nil;
++	}
++	c.renderPipelines[key] = state;
++	return state;
++}
++
++id<MTLTexture> singleSlice2DView(id<MTLTexture> tex, NSUInteger level, NSUInteger slice,
++                                 bool multisample)
++{
++	const MTLTextureType want = multisample ? MTLTextureType2DMultisample : MTLTextureType2D;
++	if (tex.textureType == want && level == 0 && slice == 0 && tex.mipmapLevelCount == 1)
++		return tex;
++	return [tex newTextureViewWithPixelFormat:tex.pixelFormat
++	                              textureType:want
++	                                   levels:NSMakeRange(level, 1)
++	                                   slices:NSMakeRange(slice, 1)];
++}
++
++// Combined multisample depth+stencil textures bind depth as their primary sampled aspect in
++// metal2vulkan (blit/samples.rs rejects direct stencil readback with MultisampleStencilBesideDepth).
++// Read multisample stencil through an X32_Stencil8 / X24_Stencil8 view, whose sampled aspect is
++// STENCIL.
++id<MTLTexture> stencilReadSource(id<MTLTexture> src, NSUInteger *ioLevel, NSUInteger *ioSlice,
++                                 NSUInteger samples)
++{
++	if (samples <= 1 ||
++	    (src.pixelFormat != MTLPixelFormatDepth32Float_Stencil8 &&
++	     src.pixelFormat != MTLPixelFormatDepth24Unorm_Stencil8))
++		return src;
++	const MTLPixelFormat viewFmt = src.pixelFormat == MTLPixelFormatDepth24Unorm_Stencil8
++	                                   ? MTLPixelFormatX24_Stencil8
++	                                   : MTLPixelFormatX32_Stencil8;
++	if (src.textureType == MTLTextureType2DMultisample) {
++		id<MTLTexture> view = [src newTextureViewWithPixelFormat:viewFmt
++		                                             textureType:MTLTextureType2DMultisample
++		                                                  levels:NSMakeRange(*ioLevel, 1)
++		                                                  slices:NSMakeRange(0, 1)];
++		*ioLevel = 0;
++		*ioSlice = 0;
++		return view;
++	}
++	if (src.textureType == MTLTextureType2DMultisampleArray) {
++		const NSUInteger slices = std::max<NSUInteger>(1, src.arrayLength);
++		id<MTLTexture> view = [src newTextureViewWithPixelFormat:viewFmt
++		                                             textureType:MTLTextureType2DMultisampleArray
++		                                                  levels:NSMakeRange(*ioLevel, 1)
++		                                                  slices:NSMakeRange(0, slices)];
++		*ioLevel = 0;
++		return view;
++	}
++	return nil;
++}
++
++struct DepthResolveArgs {
++	uint32_t mode;
++	uint32_t slice;
++};
++
++bool drawDepthPass(id<RgfxTurnBuffer> buffer, id<MTLTexture> src, NSUInteger srcLevel,
++                   NSUInteger srcSlice, id<MTLTexture> dst, NSUInteger dstLevel,
++                   NSUInteger dstSlice, NSUInteger width, NSUInteger height, NSString *fragName,
++                   NSUInteger dstSamples, const void *fragBytes, NSUInteger fragBytesLen)
++{
++	if (!canShaderRead(src))
++		return false;
++	const NSUInteger dstW = std::max<NSUInteger>(1, dst.width >> dstLevel);
++	const NSUInteger dstH = std::max<NSUInteger>(1, dst.height >> dstLevel);
++	const NSUInteger drawW = std::min(width, dstW);
++	const NSUInteger drawH = std::min(height, dstH);
++	if (drawW == 0 || drawH == 0)
++		return true;
++	const bool srcMs = src.sampleCount > 1;
++	const bool srcMsArray = src.textureType == MTLTextureType2DMultisampleArray;
++	id<MTLTexture> srcView = (srcMs && srcMsArray && srcLevel == 0 && src.mipmapLevelCount == 1)
++	                             ? src
++	                             : (srcMs && srcMsArray
++	                                    ? [src newTextureViewWithPixelFormat:src.pixelFormat
++	                                                             textureType:MTLTextureType2DMultisampleArray
++	                                                                  levels:NSMakeRange(srcLevel, 1)
++	                                                                  slices:NSMakeRange(0, std::max<NSUInteger>(1, src.arrayLength))]
++	                                    : singleSlice2DView(src, srcLevel, srcSlice, srcMs));
++	if (srcView == nil)
++		return false;
++	id<MTLRenderPipelineState> pso =
++	    depthRenderPipeline(buffer.device, fragName, dst.pixelFormat, dstSamples);
++	id<MTLDepthStencilState> dss = depthAlwaysWriteState(buffer.device);
++	if (pso == nil || dss == nil)
++		return false;
++	MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
++	rp.depthAttachment.texture = dst;
++	rp.depthAttachment.level = dstLevel;
++	rp.depthAttachment.slice = dstSlice;
++	// Preserve untouched texels outside the pass's constrained render area.
++	rp.depthAttachment.loadAction =
++	    (drawW < dstW || drawH < dstH) ? MTLLoadActionLoad : MTLLoadActionDontCare;
++	rp.depthAttachment.storeAction = MTLStoreActionStore;
++	id<MTLRenderCommandEncoder> enc = [buffer rgfxRenderEncoder:rp rotateTargets:NO];
++	if (enc == nil)
++		return false;
++	enc.label = @"RGFX transfer separate depth";
++	[enc setRenderPipelineState:pso];
++	[enc setDepthStencilState:dss];
++	[enc setViewport:(MTLViewport){0.0, 0.0, static_cast<double>(drawW), static_cast<double>(drawH),
++	                               0.0, 1.0}];
++	[enc setScissorRect:(MTLScissorRect){0, 0, drawW, drawH}];
++	[enc setFragmentTexture:srcView atIndex:0];
++	if (fragBytes != nullptr && fragBytesLen > 0)
++		[enc setFragmentBytes:fragBytes length:fragBytesLen atIndex:0];
++	[enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
++	[enc endEncoding];
++	return true;
++}
++
++bool copyDepthPlane(id<RgfxTurnBuffer> buffer, id<MTLTexture> src, NSUInteger srcLevel,
++                    NSUInteger srcSlice, id<MTLTexture> dst, NSUInteger dstLevel,
++                    NSUInteger dstSlice, NSUInteger width, NSUInteger height, NSUInteger samples)
++{
++	if (width == 0 || height == 0)
++		return true;
++	if (samples > 1) {
++		if (src.textureType == MTLTextureType2DMultisampleArray) {
++			const uint32_t slice = static_cast<uint32_t>(srcSlice);
++			return drawDepthPass(buffer, src, srcLevel, srcSlice, dst, dstLevel, dstSlice, width,
++			                     height, @"rgfx_ds_copy_ms_array", samples, &slice, sizeof(slice));
++		}
++		return drawDepthPass(buffer, src, srcLevel, srcSlice, dst, dstLevel, dstSlice, width,
++		                     height, @"rgfx_ds_copy_ms", samples, nullptr, 0);
++	}
++	const MTLPixelFormat sf = src.pixelFormat, df = dst.pixelFormat;
++	const bool srcF32 =
++	    sf == MTLPixelFormatDepth32Float || sf == MTLPixelFormatDepth32Float_Stencil8;
++	const bool dstF32 =
++	    df == MTLPixelFormatDepth32Float || df == MTLPixelFormatDepth32Float_Stencil8;
++	const NSUInteger pixels = width * height;
++	if (srcF32 && dstF32) {
++		const NSUInteger row = 4 * width, bytes = 4 * pixels;
++		id<MTLBuffer> tmp = acquireScratchBuffer(buffer, bytes);
++		if (tmp == nil)
++			return false;
++		id<MTLBlitCommandEncoder> blit = [buffer blitCommandEncoder];
++		if (blit == nil) {
++			recycleScratchBuffer(buffer, tmp);
++			return false;
++		}
++		[blit copyFromTexture:src
++		               sourceSlice:srcSlice
++		               sourceLevel:srcLevel
++		              sourceOrigin:MTLOriginMake(0, 0, 0)
++		                sourceSize:MTLSizeMake(width, height, 1)
++		                  toBuffer:tmp
++		         destinationOffset:0
++		    destinationBytesPerRow:row
++		  destinationBytesPerImage:bytes
++		                   options:MTLBlitOptionDepthFromDepthStencil];
++		[blit copyFromBuffer:tmp
++		         sourceOffset:0
++		    sourceBytesPerRow:row
++		  sourceBytesPerImage:bytes
++		           sourceSize:MTLSizeMake(width, height, 1)
++		            toTexture:dst
++		     destinationSlice:dstSlice
++		     destinationLevel:dstLevel
++		    destinationOrigin:MTLOriginMake(0, 0, 0)
++		              options:MTLBlitOptionDepthFromDepthStencil];
++		[blit endEncoding];
++		recycleScratchBuffer(buffer, tmp);
++		return true;
++	}
++	return drawDepthPass(buffer, src, srcLevel, srcSlice, dst, dstLevel, dstSlice, width, height,
++	                     @"rgfx_ds_copy_2d", 1, nullptr, 0);
++}
++
++void resolveDepthPlane(id<RgfxTurnBuffer> buffer, id<MTLTexture> combined, NSUInteger layer,
++                       id<MTLTexture> resolveTex, NSUInteger resolveLevel, NSUInteger resolveSlice,
++                       NSUInteger width, NSUInteger height,
++                       MTLMultisampleDepthResolveFilter filter)
++{
++	if (![resolveTex isKindOfClass:[RgfxTexture class]] || resolveTex.sampleCount != 1 ||
++	    resolveLevel >= resolveTex.mipmapLevelCount || resolveSlice >= sliceCountOf(resolveTex))
++		return;
++	DepthResolveArgs args = {0, static_cast<uint32_t>(layer)};
++	if (filter == MTLMultisampleDepthResolveFilterMin)
++		args.mode = 1;
++	else if (filter == MTLMultisampleDepthResolveFilterMax)
++		args.mode = 2;
++	NSString *frag = combined.textureType == MTLTextureType2DMultisampleArray
++	                     ? @"rgfx_ds_resolve_ms_array"
++	                     : @"rgfx_ds_resolve_ms";
++	(void)drawDepthPass(buffer, combined, 0, layer, resolveTex, resolveLevel, resolveSlice, width,
++	                    height, frag, 1, &args, sizeof(args));
++}
++
++bool copyStencilPlane(id<RgfxTurnBuffer> buffer, id<MTLTexture> src, NSUInteger srcLevel,
++                      NSUInteger srcSlice, id<MTLTexture> dst, NSUInteger dstLevel,
++                      NSUInteger dstSlice, NSUInteger width, NSUInteger height, NSUInteger samples)
++{
++	if (width == 0 || height == 0)
++		return true;
++	if (samples > 1 && !canShaderRead(src))
++		return false;
++	NSUInteger readLevel = srcLevel, readSlice = srcSlice;
++	id<MTLTexture> readTex = stencilReadSource(src, &readLevel, &readSlice, samples);
++	if (readTex == nil)
++		return false;
++	const NSUInteger row = width * samples;
++	const NSUInteger bytes = row * height;
++	id<MTLBuffer> tmp = acquireScratchBuffer(buffer, bytes);
++	if (tmp == nil)
++		return false;
++	id<MTLBlitCommandEncoder> blit = [buffer blitCommandEncoder];
++	if (blit == nil) {
++		recycleScratchBuffer(buffer, tmp);
++		return false;
++	}
++	[blit copyFromTexture:readTex
++	               sourceSlice:readSlice
++	               sourceLevel:readLevel
++	              sourceOrigin:MTLOriginMake(0, 0, 0)
++	                sourceSize:MTLSizeMake(width, height, 1)
++	                  toBuffer:tmp
++	         destinationOffset:0
++	    destinationBytesPerRow:row
++	  destinationBytesPerImage:bytes
++	                   options:MTLBlitOptionStencilFromDepthStencil];
++	[blit copyFromBuffer:tmp
++	         sourceOffset:0
++	    sourceBytesPerRow:row
++	  sourceBytesPerImage:bytes
++	           sourceSize:MTLSizeMake(width, height, 1)
++	            toTexture:dst
++	     destinationSlice:dstSlice
++	     destinationLevel:dstLevel
++	    destinationOrigin:MTLOriginMake(0, 0, 0)
++	              options:MTLBlitOptionStencilFromDepthStencil];
++	[blit endEncoding];
++	recycleScratchBuffer(buffer, tmp);
++	return true;
++}
++
++struct StencilResolveParams {
++	uint32_t width;
++	uint32_t height;
++	uint32_t samples;
++	uint32_t mode;
++	uint32_t slice;
++};
++
++void resolveStencilPlane(id<RgfxTurnBuffer> buffer, id<MTLTexture> combined, NSUInteger layer,
++                         id<MTLTexture> resolveTex, NSUInteger resolveLevel,
++                         NSUInteger resolveSlice, NSUInteger width, NSUInteger height,
++                         NSUInteger samples, MTLMultisampleStencilResolveFilter stencilFilter,
++                         MTLMultisampleDepthResolveFilter depthFilter)
++{
++	if (width == 0 || height == 0)
++		return;
++	if (![resolveTex isKindOfClass:[RgfxTexture class]] || resolveTex.sampleCount != 1 ||
++	    resolveLevel >= resolveTex.mipmapLevelCount || resolveSlice >= sliceCountOf(resolveTex))
++		return;
++	const NSUInteger rw = std::min(width, std::max<NSUInteger>(1, resolveTex.width >> resolveLevel));
++	const NSUInteger rh = std::min(height, std::max<NSUInteger>(1, resolveTex.height >> resolveLevel));
++	uint32_t mode = 0;
++	if (stencilFilter == MTLMultisampleStencilResolveFilterDepthResolvedSample) {
++		if (depthFilter == MTLMultisampleDepthResolveFilterMin)
++			mode = 1;
++		else if (depthFilter == MTLMultisampleDepthResolveFilterMax)
++			mode = 2;
++	}
++	const bool msArray = combined.textureType == MTLTextureType2DMultisampleArray;
++	id<MTLTexture> depthView = nil;
++	if (mode != 0) {
++		depthView = msArray ? combined : singleSlice2DView(combined, 0, layer, true);
++		if (depthView == nil)
++			mode = 0;
++	}
++	NSString *kernelName =
++	    mode == 0 ? @"rgfx_resolve_s8_s0"
++	              : (msArray ? @"rgfx_resolve_s8_depth_array" : @"rgfx_resolve_s8_depth");
++	id<MTLComputePipelineState> cpso = computePipeline(buffer.device, kernelName);
++	if (cpso == nil)
++		return;
++	NSUInteger readLevel = 0, readSlice = layer;
++	id<MTLTexture> stencilView = stencilReadSource(combined, &readLevel, &readSlice, samples);
++	if (stencilView == nil)
++		return;
++	const NSUInteger msRow = width * samples, msBytes = msRow * height;
++	const NSUInteger sRow = width, sBytes = sRow * height;
++	id<MTLBuffer> msBuf = acquireScratchBuffer(buffer, msBytes);
++	id<MTLBuffer> sBuf = acquireScratchBuffer(buffer, sBytes);
++	if (msBuf == nil || sBuf == nil) {
++		recycleScratchBuffer(buffer, msBuf);
++		recycleScratchBuffer(buffer, sBuf);
++		return;
++	}
++	id<MTLBlitCommandEncoder> blitIn = [buffer blitCommandEncoder];
++	if (blitIn == nil) {
++		recycleScratchBuffer(buffer, msBuf);
++		recycleScratchBuffer(buffer, sBuf);
++		return;
++	}
++	[blitIn copyFromTexture:stencilView
++	               sourceSlice:readSlice
++	               sourceLevel:readLevel
++	              sourceOrigin:MTLOriginMake(0, 0, 0)
++	                sourceSize:MTLSizeMake(width, height, 1)
++	                  toBuffer:msBuf
++	         destinationOffset:0
++	    destinationBytesPerRow:msRow
++	  destinationBytesPerImage:msBytes
++	                   options:MTLBlitOptionStencilFromDepthStencil];
++	[blitIn endEncoding];
++
++	id<MTLComputeCommandEncoder> comp = [buffer computeCommandEncoder];
++	if (comp == nil) {
++		recycleScratchBuffer(buffer, msBuf);
++		recycleScratchBuffer(buffer, sBuf);
++		return;
++	}
++	[comp setComputePipelineState:cpso];
++	[comp setBuffer:msBuf offset:0 atIndex:0];
++	[comp setBuffer:sBuf offset:0 atIndex:1];
++	const StencilResolveParams params = {
++	    static_cast<uint32_t>(width),
++	    static_cast<uint32_t>(height),
++	    static_cast<uint32_t>(samples),
++	    mode,
++	    static_cast<uint32_t>(layer),
++	};
++	[comp setBytes:&params length:sizeof(params) atIndex:2];
++	if (mode != 0 && depthView != nil)
++		[comp setTexture:depthView atIndex:0];
++	const NSUInteger tw = std::min<NSUInteger>(16, std::max<NSUInteger>(1, cpso.threadExecutionWidth));
++	const NSUInteger th = std::max<NSUInteger>(1, std::min<NSUInteger>(16, cpso.maxTotalThreadsPerThreadgroup / tw));
++	[comp dispatchThreadgroups:MTLSizeMake((width + tw - 1) / tw, (height + th - 1) / th, 1)
++	     threadsPerThreadgroup:MTLSizeMake(tw, th, 1)];
++	[comp endEncoding];
++
++	id<MTLBlitCommandEncoder> blitOut = [buffer blitCommandEncoder];
++	if (blitOut != nil) {
++		[blitOut copyFromBuffer:sBuf
++		         sourceOffset:0
++		    sourceBytesPerRow:sRow
++		  sourceBytesPerImage:sBytes
++		           sourceSize:MTLSizeMake(rw, rh, 1)
++		            toTexture:resolveTex
++		     destinationSlice:resolveSlice
++		     destinationLevel:resolveLevel
++		    destinationOrigin:MTLOriginMake(0, 0, 0)
++		              options:MTLBlitOptionStencilFromDepthStencil];
++		[blitOut endEncoding];
++	}
++	recycleScratchBuffer(buffer, msBuf);
++	recycleScratchBuffer(buffer, sBuf);
++}
++
++} // namespace
++
++NSString *rgfxSeparateDepthStencilShaderSource(void)
++{
++	return kRgfxDepthStencilSource;
++}
++
++MTLRenderPassDescriptor *rgfxSeparateDepthStencilPrepare(
++    id<RgfxTurnBuffer> buffer, MTLRenderPassDescriptor *pass,
++    RgfxSeparateDepthStencil *__strong *stores)
++{
++	if (pass == nil || buffer.device == nil)
++		return pass;
++	MTLRenderPassDepthAttachmentDescriptor *dep = pass.depthAttachment;
++	MTLRenderPassStencilAttachmentDescriptor *st = pass.stencilAttachment;
++	id<MTLTexture> depTex = dep.texture, stTex = st.texture;
++	if (depTex == nil || stTex == nil)
++		return pass;
++	if (depTex == stTex && dep.level == st.level && dep.slice == st.slice &&
++	    dep.depthPlane == st.depthPlane)
++		return pass;
++	if (![depTex isKindOfClass:[RgfxTexture class]] || ![stTex isKindOfClass:[RgfxTexture class]])
++		return pass;
++	if (!isDepthFormat(depTex.pixelFormat) || !isStencilFormat(stTex.pixelFormat))
++		return pass;
++	if (depTex.textureType == MTLTextureType3D || stTex.textureType == MTLTextureType3D ||
++	    dep.depthPlane != 0 || st.depthPlane != 0)
++		return pass;
++	const NSUInteger samples = std::max<NSUInteger>(1, depTex.sampleCount);
++	if (std::max<NSUInteger>(1, stTex.sampleCount) != samples)
++		return pass;
++	if (dep.level >= depTex.mipmapLevelCount || st.level >= stTex.mipmapLevelCount)
++		return pass;
++	const NSUInteger layers = std::max<NSUInteger>(1, pass.renderTargetArrayLength);
++	if (dep.slice + layers > sliceCountOf(depTex) || st.slice + layers > sliceCountOf(stTex))
++		return pass;
++
++	const NSUInteger dw = std::max<NSUInteger>(1, depTex.width >> dep.level);
++	const NSUInteger dh = std::max<NSUInteger>(1, depTex.height >> dep.level);
++	const NSUInteger sw = std::max<NSUInteger>(1, stTex.width >> st.level);
++	const NSUInteger sh = std::max<NSUInteger>(1, stTex.height >> st.level);
++	NSUInteger width = std::min(dw, sw);
++	NSUInteger height = std::min(dh, sh);
++	for (NSUInteger i = 0; i < 8; i++) {
++		MTLRenderPassColorAttachmentDescriptor *ca = pass.colorAttachments[i];
++		id<MTLTexture> ct = ca.texture;
++		if (ct == nil)
++			continue;
++		if (ca.level >= ct.mipmapLevelCount)
++			return pass;
++		if (ct.textureType == MTLTextureType3D) {
++			if (ca.slice != 0 ||
++			    ca.depthPlane + layers > std::max<NSUInteger>(1, ct.depth >> ca.level))
++				return pass;
++		} else if (ca.depthPlane != 0 || ca.slice + layers > sliceCountOf(ct)) {
++			return pass;
++		}
++		if (std::max<NSUInteger>(1, ct.sampleCount) != samples)
++			return pass;
++		width = std::min(width, std::max<NSUInteger>(1, ct.width >> ca.level));
++		height = std::min(height, std::max<NSUInteger>(1, ct.height >> ca.level));
++	}
++	if (pass.renderTargetWidth > 0)
++		width = std::min(width, pass.renderTargetWidth);
++	if (pass.renderTargetHeight > 0)
++		height = std::min(height, pass.renderTargetHeight);
++
++	if (dep.loadAction == MTLLoadActionLoad && samples > 1 && !canShaderRead(depTex)) {
++		rgfxLogLine(@"RGFX: cannot Load multisample depth attachment without ShaderRead capability");
++		return pass;
++	}
++	if (st.loadAction == MTLLoadActionLoad && samples > 1 && !canShaderRead(stTex)) {
++		rgfxLogLine(@"RGFX: cannot Load multisample stencil attachment without ShaderRead capability");
++		return pass;
++	}
++
++	id<MTLTexture> combined = acquireCombinedTexture(buffer, width, height, samples, layers);
++	if (combined == nil) {
++		rgfxLogLine(@"RGFX: could not allocate combined Depth32Float_Stencil8 attachment (%lux%lu)",
++		            (unsigned long)width, (unsigned long)height);
++		return pass;
++	}
++
++	if (!gLoggedOnce.exchange(true, std::memory_order_release))
++		rgfxLogLine(@"RGFX: unifying separate depth (%lu) and stencil (%lu) attachments (%lux%lu, "
++		            @"%lux)",
++		            (unsigned long)depTex.pixelFormat, (unsigned long)stTex.pixelFormat,
++		            (unsigned long)width, (unsigned long)height, (unsigned long)samples);
++
++	if (dep.loadAction == MTLLoadActionLoad) {
++		for (NSUInteger l = 0; l < layers; l++) {
++			if (!copyDepthPlane(buffer, depTex, dep.level, dep.slice + l, combined, 0, l, width,
++			                    height, samples)) {
++				recycleCombinedTexture(buffer, combined);
++				rgfxLogLine(@"RGFX: separate depth Load transfer failed (%lux%lu, %lux)",
++				            (unsigned long)width, (unsigned long)height, (unsigned long)samples);
++				return pass;
++			}
++		}
++	}
++	if (st.loadAction == MTLLoadActionLoad) {
++		for (NSUInteger l = 0; l < layers; l++) {
++			if (!copyStencilPlane(buffer, stTex, st.level, st.slice + l, combined, 0, l, width,
++			                      height, samples)) {
++				recycleCombinedTexture(buffer, combined);
++				rgfxLogLine(@"RGFX: separate stencil Load transfer failed (%lux%lu, %lux)",
++				            (unsigned long)width, (unsigned long)height, (unsigned long)samples);
++				return pass;
++			}
++		}
++	}
++
++	RgfxSeparateDepthStencil *record = [RgfxSeparateDepthStencil new];
++	record.combined = combined;
++	record.width = width;
++	record.height = height;
++	record.samples = samples;
++	record.layers = layers;
++	record.depthTexture = depTex;
++	record.depthLevel = dep.level;
++	record.depthSlice = dep.slice;
++	record.depthResolveTexture = dep.resolveTexture;
++	record.depthResolveLevel = dep.resolveLevel;
++	record.depthResolveSlice = dep.resolveSlice;
++	record.depthResolveFilter = dep.depthResolveFilter;
++	record.depthStoreAction = dep.storeAction;
++	record.stencilTexture = stTex;
++	record.stencilLevel = st.level;
++	record.stencilSlice = st.slice;
++	record.stencilResolveTexture = st.resolveTexture;
++	record.stencilResolveLevel = st.resolveLevel;
++	record.stencilResolveSlice = st.resolveSlice;
++	record.stencilResolveFilter = st.stencilResolveFilter;
++	record.stencilStoreAction = st.storeAction;
++	*stores = record;
++
++	MTLRenderPassDescriptor *draw = [pass copy];
++	draw.depthAttachment.texture = combined;
++	draw.depthAttachment.level = 0;
++	draw.depthAttachment.slice = 0;
++	draw.depthAttachment.depthPlane = 0;
++	draw.depthAttachment.resolveTexture = nil;
++	draw.depthAttachment.resolveLevel = 0;
++	draw.depthAttachment.resolveSlice = 0;
++	draw.depthAttachment.resolveDepthPlane = 0;
++	draw.depthAttachment.storeAction = combinedStoreFor(dep.storeAction);
++
++	draw.stencilAttachment.texture = combined;
++	draw.stencilAttachment.level = 0;
++	draw.stencilAttachment.slice = 0;
++	draw.stencilAttachment.depthPlane = 0;
++	draw.stencilAttachment.resolveTexture = nil;
++	draw.stencilAttachment.resolveLevel = 0;
++	draw.stencilAttachment.resolveSlice = 0;
++	draw.stencilAttachment.resolveDepthPlane = 0;
++	draw.stencilAttachment.storeAction = combinedStoreFor(st.storeAction);
++	return draw;
++}
++
++MTLStoreAction rgfxSeparateDepthStencilSetDepthStore(RgfxSeparateDepthStencil *stores,
++                                                     MTLStoreAction action)
++{
++	if (stores != nil)
++		stores.depthStoreAction = action;
++	return combinedStoreFor(action);
++}
++
++MTLStoreAction rgfxSeparateDepthStencilSetStencilStore(RgfxSeparateDepthStencil *stores,
++                                                       MTLStoreAction action)
++{
++	if (stores != nil)
++		stores.stencilStoreAction = action;
++	return combinedStoreFor(action);
++}
++
++void rgfxSeparateDepthStencilStore(id<RgfxTurnBuffer> buffer, RgfxSeparateDepthStencil *stores)
++{
++	if (stores == nil || stores.combined == nil)
++		return;
++	id<MTLTexture> combined = stores.combined;
++	const NSUInteger width = stores.width, height = stores.height;
++	const NSUInteger samples = stores.samples, layers = stores.layers;
++
++	const MTLStoreAction da = stores.depthStoreAction;
++	const bool dBoth = da == MTLStoreActionStoreAndMultisampleResolve;
++	if (stores.depthTexture != nil && (da == MTLStoreActionStore || dBoth)) {
++		for (NSUInteger l = 0; l < layers; l++)
++			(void)copyDepthPlane(buffer, combined, 0, l, stores.depthTexture, stores.depthLevel,
++			                     stores.depthSlice + l, width, height, samples);
++	}
++	if (samples > 1 && stores.depthResolveTexture != nil &&
++	    (da == MTLStoreActionMultisampleResolve || dBoth)) {
++		for (NSUInteger l = 0; l < layers; l++)
++			resolveDepthPlane(buffer, combined, l, stores.depthResolveTexture,
++			                  stores.depthResolveLevel, stores.depthResolveSlice + l, width, height,
++			                  stores.depthResolveFilter);
++	}
++
++	const MTLStoreAction sa = stores.stencilStoreAction;
++	const bool sBoth = sa == MTLStoreActionStoreAndMultisampleResolve;
++	if (stores.stencilTexture != nil && (sa == MTLStoreActionStore || sBoth)) {
++		for (NSUInteger l = 0; l < layers; l++)
++			(void)copyStencilPlane(buffer, combined, 0, l, stores.stencilTexture,
++			                       stores.stencilLevel, stores.stencilSlice + l, width, height,
++			                       samples);
++	}
++	if (samples > 1 && stores.stencilResolveTexture != nil &&
++	    (sa == MTLStoreActionMultisampleResolve || sBoth)) {
++		for (NSUInteger l = 0; l < layers; l++)
++			resolveStencilPlane(buffer, combined, l, stores.stencilResolveTexture,
++			                    stores.stencilResolveLevel, stores.stencilResolveSlice + l, width,
++			                    height, samples, stores.stencilResolveFilter,
++			                    stores.depthResolveFilter);
++	}
++
++	recycleCombinedTexture(buffer, combined);
++	stores.combined = nil;
++}
+diff --git a/guest/bundle/src/RgfxTexture.h b/guest/bundle/src/RgfxTexture.h
+index c9bcb89d0720ef1e52a243ece1fb4c912f132d8a..55254d80b43070dd00b12c77d874259ba44fa829 100644
+--- a/guest/bundle/src/RgfxTexture.h
++++ b/guest/bundle/src/RgfxTexture.h
+@@ -248,6 +248,10 @@ const RgfxTextureShareLink *_Nullable rgfxOfferedTextureShare(uint64_t kextFeatu
+ /// A turned framebuffer and its views name the physical plane on the host. Only as render
+ /// attachments do they name this other texture of the client's shape (RgfxRotatedSurface.h).
+ @property(nonatomic, strong, readonly, nullable) RgfxTexture *rgfxRotatedTarget;
++/// Whether a Private multisample depth or stencil render-target texture carries ShaderRead on the
++/// wire so separate depth-stencil Load transfers can sample it while `usage` answers the client's
++/// descriptor unchanged.
++@property(nonatomic, assign, readonly) BOOL rgfxHostShaderReadable;
+ - (NSUInteger)rotation;
+ - (void)rgfxSetRotatedTarget:(RgfxTexture *)target
+                     rotation:(NSUInteger)rotation
+diff --git a/guest/bundle/src/RgfxTexture.mm b/guest/bundle/src/RgfxTexture.mm
+index 6c8a932dc36e61b2f03763d0e30f1f1061ba5d43..c0e57575c55cbda203ddfe4190b753f8dc825914 100644
+--- a/guest/bundle/src/RgfxTexture.mm
++++ b/guest/bundle/src/RgfxTexture.mm
+@@ -1500,6 +1500,24 @@ namespace {
+ // The last uniqueIdentifier a texture took: every texture, a view among them, takes the next as
+ // it is made.
+ std::atomic<uint64_t> g_lastTextureNumber{0};
++
++bool rgfxIsDepthOrStencilWireFormat(uint32_t f)
++{
++	return f == static_cast<uint32_t>(MTLPixelFormatDepth16Unorm) ||
++	       f == static_cast<uint32_t>(MTLPixelFormatDepth32Float) ||
++	       f == static_cast<uint32_t>(MTLPixelFormatStencil8) ||
++	       f == static_cast<uint32_t>(MTLPixelFormatDepth24Unorm_Stencil8) ||
++	       f == static_cast<uint32_t>(MTLPixelFormatDepth32Float_Stencil8);
++}
++
++bool rgfxPromoteMsaaDepthStencilRead(MTLTextureDescriptor *descriptor,
++                                     const RgfxTextureDescriptor &d)
++{
++	return d.sample_count > 1 && descriptor.storageMode == MTLStorageModePrivate && d.usage != 0 &&
++	       (d.usage & MTLTextureUsageRenderTarget) != 0 &&
++	       (d.usage & MTLTextureUsageShaderRead) == 0 &&
++	       rgfxIsDepthOrStencilWireFormat(d.pixel_format);
++}
+ } // namespace
+ 
+ + (instancetype)managedTextureWithDescriptor:(MTLTextureDescriptor *)descriptor
+@@ -1796,6 +1814,8 @@ std::atomic<uint64_t> g_lastTextureNumber{0};
+ 	RgfxTextureDescriptor wire = desc;
+ 	id<MTLBuffer> blocks = nil;
+ 	const uint64_t bytes = rgfxTextureBytes(desc);
++	BOOL promotedRead = NO;
++	RgfxCreated created = {};
+ 	if (rgfxPvrtc(descriptor.pixelFormat)) {
+ 		if (heap != RGFX_OBJ_NONE || descriptor.depth != 1 || descriptor.sampleCount != 1 ||
+ 		    (descriptor.textureType != MTLTextureType2D && descriptor.textureType != MTLTextureType2DArray &&
+@@ -1815,13 +1835,31 @@ std::atomic<uint64_t> g_lastTextureNumber{0};
+ 		wire.swizzle = kRgfxDefaultSwizzle;
+ 		wire.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite | MTLTextureUsagePixelFormatView;
+ 	}
+-	RgfxCreated created = serializer->createTexture(wire, heap, heapOffset,
+-	                                                RgfxSerializer::kDefaultAddressAlign, bytes);
+-	if (created.resource_id == 0) {
+-		return nil; // no resource id left: no texture, as Metal answers one it cannot make
++	if (rgfxPromoteMsaaDepthStencilRead(descriptor, desc)) {
++		wire.usage |= static_cast<uint32_t>(MTLTextureUsageShaderRead);
++		created = serializer->createTexture(wire, heap, heapOffset,
++		                                    RgfxSerializer::kDefaultAddressAlign, bytes);
++		if (created.resource_id == 0)
++			return nil;
++		if (!serializer->refused(created)) {
++			promotedRead = YES;
++		} else if (heap != RGFX_OBJ_NONE) {
++			created = serializer->createTexture(desc, heap, heapOffset,
++			                                    RgfxSerializer::kDefaultAddressAlign, bytes);
++			if (created.resource_id == 0 || serializer->refused(created))
++				return nil;
++		} else {
++			return nil;
++		}
++	} else {
++		created = serializer->createTexture(wire, heap, heapOffset,
++		                                    RgfxSerializer::kDefaultAddressAlign, bytes);
++		if (created.resource_id == 0) {
++			return nil; // no resource id left: no texture, as Metal answers one it cannot make
++		}
++		if (serializer->refused(created))
++			return nil; // the device never got it
+ 	}
+-	if (serializer->refused(created))
+-		return nil; // the device never got it
+ 	// The writable image must have identity channels. Only the sampled view gets
+ 	// the descriptor's mapping, so subsequent writes through any view stay raw.
+ 	const bool swizzled = wire.swizzle != desc.swizzle;
+@@ -1835,6 +1873,7 @@ std::atomic<uint64_t> g_lastTextureNumber{0};
+ 	if (!t)
+ 		return nil;
+ 	t->_rgfxPvrtcBlocks = blocks;
++	t->_rgfxHostShaderReadable = promotedRead;
+ 	if (swizzled) {
+ 		const NSUInteger slices = rgfxSlicesOf(descriptor.textureType, descriptor.arrayLength);
+ 		t = (RgfxTexture *)[t newTextureViewWithPixelFormat:descriptor.pixelFormat
+@@ -1860,7 +1899,11 @@ std::atomic<uint64_t> g_lastTextureNumber{0};
+ 	    descriptor.storageMode != MTLStorageModePrivate)
+ 		return nil;
+ 	RgfxTextureDescriptor desc = rgfxTextureDescriptorFromMTL(descriptor);
+-	RgfxCreated created = serializer->createSharedTexture(desc);
++	RgfxTextureDescriptor wireDesc = desc;
++	const BOOL promotedRead = rgfxPromoteMsaaDepthStencilRead(descriptor, desc) ? YES : NO;
++	if (promotedRead)
++		wireDesc.usage |= static_cast<uint32_t>(MTLTextureUsageShaderRead);
++	RgfxCreated created = serializer->createSharedTexture(wireDesc);
+ 	if (created.resource_id == 0)
+ 		return nil; // no resource id left
+ 	if (serializer->refused(created))
+@@ -1872,8 +1915,10 @@ std::atomic<uint64_t> g_lastTextureNumber{0};
+ 	                                            device:device
+ 	                                        serializer:serializer];
+ 	[t rgfxTakeDescriptor:descriptor];
+-	if (t != nil)
++	if (t != nil) {
+ 		t->_share = share;
++		t->_rgfxHostShaderReadable = promotedRead;
++	}
+ 	return t;
+ }
+ 
+@@ -2309,6 +2354,7 @@ IOSurfaceRef rgfxNewShareToken(id<MTLDevice> device)
+ 		view->_allowGPUOptimizedContents = _allowGPUOptimizedContents;
+ 		view->_compressionType = _compressionType;
+ 		view->_framebufferOnly = _framebufferOnly;
++		view->_rgfxHostShaderReadable = _rgfxHostShaderReadable;
+ 		// A view of a drawable's texture is a drawable's, as Metal's are (isDrawable).
+ 		view->_isDrawable = _isDrawable;
+ 		// A view keeps the turn too (measured on the M4). Mirror its format and range on
+diff --git a/guest/bundle/tests/shell_tests.mm b/guest/bundle/tests/shell_tests.mm
+index 4ad4d711f47d71ff9ebc2a6cfbc07a5bfa06760b..a56fe4f7a1b252fceaed45c7e6115b927ab334a6 100644
+--- a/guest/bundle/tests/shell_tests.mm
++++ b/guest/bundle/tests/shell_tests.mm
+@@ -57,6 +57,7 @@
+ #import "RgfxUnverifiedQueries.h"
+ #import "RgfxRasterizationRateMap.h"
+ #import "RgfxRenderPipelineState.h"
++#import "RgfxSeparateDepthStencil.h"
+ #include <set>
+ #include <vector>
+ #import "RgfxCommandObjects.h"
+@@ -483,6 +484,103 @@ void syncAsCommitted(std::initializer_list<id> textures);
+ // The copy reserve's death (tests/pool_less_tests.mm), which dies_case runs.
+ int rgfxPoolLessDies(const char *name);
+ 
++// Stand-in device for RgfxSeparateDepthStencil command-buffer transfer tests: routes texture,
++// buffer, library, pipeline and depth-stencil state creations onto the test serializer, and
++// compiles MSL helper source against the Mac's system Metal device when available.
++@interface RgfxSepDsTestDevice : NSObject
++@property(nonatomic, assign) RgfxSerializer *ser;
++@property(nonatomic, assign) NSUInteger compiledLibraries;
++- (BOOL)supportsFamily:(MTLGPUFamily)family;
++- (BOOL)supportsTextureSampleCount:(NSUInteger)sampleCount;
++- (nullable id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)descriptor;
++- (nullable id<MTLBuffer>)newBufferWithLength:(NSUInteger)length
++                                      options:(MTLResourceOptions)options;
++- (nullable id<MTLLibrary>)newLibraryWithSource:(NSString *)source
++                                        options:(nullable MTLCompileOptions *)options
++                                          error:(NSError **)error;
++- (nullable id<MTLComputePipelineState>)newComputePipelineStateWithFunction:(id<MTLFunction>)fn
++                                                                      error:(NSError **)error;
++- (nullable id<MTLRenderPipelineState>)newRenderPipelineStateWithDescriptor:
++                                           (MTLRenderPipelineDescriptor *)descriptor
++                                                                      error:(NSError **)error;
++- (nullable id<MTLDepthStencilState>)newDepthStencilStateWithDescriptor:
++    (MTLDepthStencilDescriptor *)descriptor;
++@end
++
++@implementation RgfxSepDsTestDevice
++- (BOOL)supportsFamily:(MTLGPUFamily)family
++{
++	return family >= MTLGPUFamilyApple1 && family <= MTLGPUFamilyApple9;
++}
++- (BOOL)supportsTextureSampleCount:(NSUInteger)sampleCount
++{
++	return sampleCount == 1 || sampleCount == 2 || sampleCount == 4;
++}
++- (nullable id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)descriptor
++{
++	return [RgfxTexture textureWithDescriptor:descriptor
++	                                     heap:RGFX_OBJ_NONE
++	                               heapOffset:0
++	                                   device:(id<MTLDevice>)self
++	                               serializer:_ser];
++}
++- (nullable id<MTLBuffer>)newBufferWithLength:(NSUInteger)length
++                                      options:(MTLResourceOptions)options
++{
++	return [RgfxBuffer bufferForDeviceWithLength:length
++	                                     options:options
++	                                       bytes:nullptr
++	                                   maxLength:0
++	                                       slabs:nullptr
++	                                      device:(id<MTLDevice>)self
++	                                  serializer:_ser];
++}
++- (nullable id<MTLLibrary>)newLibraryWithSource:(NSString *)source
++                                        options:(nullable MTLCompileOptions *)options
++                                          error:(NSError **)error
++{
++	if (id<MTLDevice> sys = MTLCreateSystemDefaultDevice()) {
++		id<MTLLibrary> real = [sys newLibraryWithSource:source options:options error:error];
++		if (real == nil)
++			return nil;
++	}
++	_compiledLibraries++;
++	const uint8_t tag[] = {7, 7, 7};
++	uint32_t st = 0;
++	return [RgfxLibrary libraryWithData:tag
++	                             length:sizeof(tag)
++	                                key:nullptr
++	                             device:(id<MTLDevice>)self
++	                         serializer:_ser
++	                             status:&st];
++}
++- (nullable id<MTLComputePipelineState>)newComputePipelineStateWithFunction:(id<MTLFunction>)fn
++                                                                      error:(NSError **)error
++{
++	return [RgfxComputePipelineState computePipelineStateWithFunction:fn
++	                                                           device:(id<MTLDevice>)self
++	                                                       serializer:_ser
++	                                                            error:error];
++}
++- (nullable id<MTLRenderPipelineState>)newRenderPipelineStateWithDescriptor:
++                                           (MTLRenderPipelineDescriptor *)descriptor
++                                                                      error:(NSError **)error
++{
++	return [RgfxRenderPipelineState renderPipelineStateWithDescriptor:descriptor
++	                                                           device:(id<MTLDevice>)self
++	                                                       serializer:_ser
++	                                                            error:error];
++}
++- (nullable id<MTLDepthStencilState>)newDepthStencilStateWithDescriptor:
++    (MTLDepthStencilDescriptor *)descriptor
++{
++	return [RgfxDepthStencilState depthStencilStateWithDescriptor:descriptor
++	                                                       device:(id<MTLDevice>)self
++	                                                   serializer:_ser];
++}
++@end
++
++
+ namespace {
+ 
+ // A ring + id space + serialiser over a plain-buffer region, the fixture every
+@@ -5733,6 +5831,36 @@ void test_render_pipeline_routing()
+ 	CHECK(va.format == static_cast<uint32_t>(MTLVertexFormatFloat3));
+ 	CHECK(va.buffer_index == 0);
+ 
++	// Separate valid depth + stencil formats unify to Depth32Float_Stencil8 on the wire;
++	// single-aspect and invalid pairs stay untouched.
++	{
++		uint32_t ud = 0, us = 0;
++		rgfxUnifyDepthStencilFormats(MTLPixelFormatDepth32Float, MTLPixelFormatStencil8, &ud, &us);
++		CHECK(ud == static_cast<uint32_t>(MTLPixelFormatDepth32Float_Stencil8) &&
++		      us == static_cast<uint32_t>(MTLPixelFormatDepth32Float_Stencil8));
++		rgfxUnifyDepthStencilFormats(MTLPixelFormatDepth16Unorm, MTLPixelFormatStencil8, &ud, &us);
++		CHECK(ud == static_cast<uint32_t>(MTLPixelFormatDepth16Unorm) &&
++		      us == static_cast<uint32_t>(MTLPixelFormatStencil8));
++		rgfxUnifyDepthStencilFormats(MTLPixelFormatBGRA8Unorm, MTLPixelFormatStencil8, &ud, &us);
++		CHECK(ud == static_cast<uint32_t>(MTLPixelFormatBGRA8Unorm) &&
++		      us == static_cast<uint32_t>(MTLPixelFormatStencil8));
++		MTLRenderPipelineDescriptor *sep = [desc copy];
++		sep.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
++		sep.stencilAttachmentPixelFormat = MTLPixelFormatStencil8;
++		NSError *sepErr = nil;
++		RgfxRenderPipelineState *sepPs =
++		    [RgfxRenderPipelineState renderPipelineStateWithDescriptor:sep
++		                                                       device:nil
++		                                                   serializer:&fx.ser
++		                                                        error:&sepErr];
++		CHECK(sepPs != nil && sepErr == nil);
++		auto sepBytes = nextMessage(fx.ring, RGFX_CMD_RENDER_PIPELINE_CREATE);
++		RgfxRenderPipelineCreate sepHead;
++		std::memcpy(&sepHead, sepBytes.data(), sizeof(sepHead));
++		CHECK(sepHead.depth_pixel_format == static_cast<uint32_t>(MTLPixelFormatDepth32Float_Stencil8));
++		CHECK(sepHead.stencil_pixel_format == static_cast<uint32_t>(MTLPixelFormatDepth32Float_Stencil8));
++	}
++
+ 	// Reflection getters are documented placeholders until the reply reader lands.
+ 	CHECK([ps maxTotalThreadsPerThreadgroup] == 1024);
+ 	CHECK(ps.gpuResourceID._impl == 0);
+@@ -25352,6 +25480,359 @@ static const char *testArch()
+ #endif
+ }
+ 
++void test_separate_depth_stencil_transfers()
++{
++	// Verify every MSL helper function compiles cleanly when a host Metal device is present.
++	if (id<MTLDevice> sys = MTLCreateSystemDefaultDevice()) {
++		NSError *err = nil;
++		id<MTLLibrary> lib = [sys newLibraryWithSource:rgfxSeparateDepthStencilShaderSource()
++		                                       options:nil
++		                                         error:&err];
++		CHECK(lib != nil && err == nil);
++		for (NSString *fn in @[
++		         @"rgfx_ds_vertex", @"rgfx_ds_copy_2d", @"rgfx_ds_copy_ms",
++		         @"rgfx_ds_copy_ms_array", @"rgfx_ds_resolve_ms", @"rgfx_ds_resolve_ms_array",
++		         @"rgfx_resolve_s8_s0",
++		         @"rgfx_resolve_s8_depth", @"rgfx_resolve_s8_depth_array"
++		     ]) {
++			CHECK([lib newFunctionWithName:fn] != nil);
++		}
++	}
++
++	TestRing &control = *new TestRing(0x40000);
++	control.setConsumerIdle(1);
++	RgfxRingWriter &controlWriter = *new RgfxRingWriter(
++	    control.base(), control.dataSize, RGFX_CONTROL_RING_ID, TestRing::doorbell, nullptr);
++	RgfxIdSpace &ids = *new RgfxIdSpace();
++	RgfxSerializer &ser = *new RgfxSerializer(controlWriter, ids);
++
++	TestRing &submit = *new TestRing(0x40000);
++	submit.setConsumerIdle(1);
++	RgfxRingWriter &submitWriter = *new RgfxRingWriter(
++	    submit.base(), submit.dataSize, /*ring_id*/ 1, TestRing::doorbell, nullptr);
++
++	RgfxSepDsTestDevice *dev = [RgfxSepDsTestDevice new];
++	dev.ser = &ser;
++
++	RgfxCommandQueue *queue = [RgfxCommandQueue queueWithSubmitRing:&submitWriter
++	                                                   submitOffset:0
++	                                                 completeOffset:0
++	                                               completeDataSize:0
++	                                                            ids:&ids
++	                                                       maxCount:0
++	                                                         device:(id<MTLDevice>)dev
++	                                                     serializer:&ser];
++	CHECK(queue != nil);
++	(void)expectQueueCreate(control);
++
++	// 1. Render-target-only 4x MSAA Depth32Float + Stencil8: client `usage` getter stays
++	// RenderTarget while the wire carries RenderTarget | ShaderRead (Memoryless stays untouched);
++	// deferred setDepthStoreAction: / setStencilStoreAction: executes both MSAA Store and
++	// MultisampleResolve, and stencil readback reads through an X32_Stencil8 view rather than the
++	// combined Depth32Float_Stencil8 attachment directly.
++	{
++		MTLTextureDescriptor *msDepthDesc = [MTLTextureDescriptor new];
++		msDepthDesc.textureType = MTLTextureType2DMultisample;
++		msDepthDesc.pixelFormat = MTLPixelFormatDepth32Float;
++		msDepthDesc.width = 64;
++		msDepthDesc.height = 64;
++		msDepthDesc.sampleCount = 4;
++		msDepthDesc.storageMode = MTLStorageModePrivate;
++		msDepthDesc.usage = MTLTextureUsageRenderTarget;
++		RgfxTexture *msDepth = (RgfxTexture *)[dev newTextureWithDescriptor:msDepthDesc];
++		CHECK(msDepth != nil);
++		CHECK(msDepth.usage == MTLTextureUsageRenderTarget);
++		CHECK(msDepth.rgfxHostShaderReadable == YES);
++		auto msDepthWire = nextMessage(control, RGFX_CMD_TEXTURE_CREATE);
++		RgfxTextureCreate tc = {};
++		std::memcpy(&tc, msDepthWire.data(), sizeof(tc));
++		CHECK(tc.desc.usage == (MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead));
++
++		MTLTextureDescriptor *memlessDesc = [msDepthDesc copy];
++		memlessDesc.storageMode = MTLStorageModeMemoryless;
++		RgfxTexture *memless = (RgfxTexture *)[dev newTextureWithDescriptor:memlessDesc];
++		CHECK(memless != nil);
++		CHECK(memless.rgfxHostShaderReadable == NO);
++		auto memlessWire = nextMessage(control, RGFX_CMD_TEXTURE_CREATE);
++		std::memcpy(&tc, memlessWire.data(), sizeof(tc));
++		CHECK(tc.desc.usage == MTLTextureUsageRenderTarget);
++
++		MTLTextureDescriptor *msStencilDesc = [msDepthDesc copy];
++		msStencilDesc.pixelFormat = MTLPixelFormatStencil8;
++		RgfxTexture *msStencil = (RgfxTexture *)[dev newTextureWithDescriptor:msStencilDesc];
++		CHECK(msStencil != nil && msStencil.usage == MTLTextureUsageRenderTarget &&
++		      msStencil.rgfxHostShaderReadable == YES);
++		(void)nextMessage(control, RGFX_CMD_TEXTURE_CREATE);
++
++		MTLTextureDescriptor *resDepthDesc =
++		    [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float
++		                                                       width:128
++		                                                      height:128
++		                                                   mipmapped:NO];
++		resDepthDesc.storageMode = MTLStorageModePrivate;
++		resDepthDesc.usage = MTLTextureUsageRenderTarget;
++		RgfxTexture *resDepth = (RgfxTexture *)[dev newTextureWithDescriptor:resDepthDesc];
++		(void)nextMessage(control, RGFX_CMD_TEXTURE_CREATE);
++
++		MTLTextureDescriptor *resStencilDesc =
++		    [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatStencil8
++		                                                       width:128
++		                                                      height:128
++		                                                   mipmapped:NO];
++		resStencilDesc.storageMode = MTLStorageModePrivate;
++		resStencilDesc.usage = MTLTextureUsageRenderTarget;
++		RgfxTexture *resStencil = (RgfxTexture *)[dev newTextureWithDescriptor:resStencilDesc];
++		(void)nextMessage(control, RGFX_CMD_TEXTURE_CREATE);
++
++		id<MTLCommandBuffer> cb = [queue commandBuffer];
++		MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
++		rp.depthAttachment.texture = msDepth;
++		rp.depthAttachment.loadAction = MTLLoadActionLoad;
++		rp.depthAttachment.storeAction = MTLStoreActionUnknown;
++		rp.depthAttachment.resolveTexture = resDepth;
++		rp.depthAttachment.depthResolveFilter = MTLMultisampleDepthResolveFilterMin;
++		rp.stencilAttachment.texture = msStencil;
++		rp.stencilAttachment.loadAction = MTLLoadActionLoad;
++		rp.stencilAttachment.storeAction = MTLStoreActionUnknown;
++		rp.stencilAttachment.resolveTexture = resStencil;
++		rp.stencilAttachment.stencilResolveFilter =
++		    MTLMultisampleStencilResolveFilterDepthResolvedSample;
++
++		id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
++		CHECK(enc != nil);
++		[enc setDepthStoreAction:MTLStoreActionStoreAndMultisampleResolve];
++		[enc setStencilStoreAction:MTLStoreActionStoreAndMultisampleResolve];
++		[enc endEncoding];
++		[cb commit];
++
++		// Drain control ring to collect combined Depth32Float_Stencil8 texture id and X32_Stencil8
++		// view ids created for stencil Store + Resolve readback.
++		uint64_t combinedId = 0;
++		std::set<uint64_t> x32ViewIds;
++		RgfxMsgHeader ch = {};
++		std::vector<uint8_t> cbytes;
++		while (control.next(&ch, &cbytes)) {
++			if (ch.type == RGFX_CMD_TEXTURE_CREATE) {
++				RgfxTextureCreate ctc = {};
++				std::memcpy(&ctc, cbytes.data(), sizeof(ctc));
++				if (ctc.desc.pixel_format ==
++				    static_cast<uint32_t>(MTLPixelFormatDepth32Float_Stencil8)) {
++					combinedId = ctc.obj_id;
++					CHECK(ctc.desc.width == 64 && ctc.desc.height == 64 &&
++					      ctc.desc.sample_count == 4);
++				}
++			} else if (ch.type == RGFX_CMD_TEXTURE_VIEW) {
++				RgfxTextureView tv = {};
++				std::memcpy(&tv, cbytes.data(), sizeof(tv));
++				if (tv.pixel_format == static_cast<uint32_t>(MTLPixelFormatX32_Stencil8)) {
++					CHECK(tv.parent_obj_id == combinedId);
++					x32ViewIds.insert(tv.obj_id);
++				}
++			}
++		}
++		CHECK(combinedId != 0);
++		CHECK(x32ViewIds.size() == 2); // one for MSAA stencil Store, one for MSAA stencil Resolve
++
++		// Walk submitted command buffer ops: verify depth Load draw ran on msDepth, stencil Load
++		// blit ran on msStencil, unified pass targeted combinedId, no blit ever read stencil from
++		// combinedId directly, and the partial 64x64 resolve into 128x128 resDepth preserved outer
++		// pixels via MTLLoadActionLoad + 64x64 scissor.
++		RgfxMsgHeader sh = {};
++		std::vector<uint8_t> sbytes;
++		CHECK(submit.next(&sh, &sbytes) && sh.type == RGFX_CMD_COMMAND_BUFFER);
++		RgfxCommandBuffer cbh = {};
++		std::memcpy(&cbh, sbytes.data(), sizeof(cbh));
++		OpWalk walk(sbytes.data() + RGFX_COMMAND_BUFFER_OPS_OFFSET, cbh.op_bytes);
++
++		bool sawDepthLoadFromMs = false;
++		bool sawStencilLoadFromMs = false;
++		bool sawUnifiedPass = false;
++		int x32StencilReads = 0;
++		bool sawPartialResolveLoad = false;
++		bool sawResolveScissor64 = false;
++		uint64_t currentRenderDepthTarget = 0;
++		while (!walk.done()) {
++			uint16_t tag = 0;
++			uint32_t len = 0;
++			const uint8_t *body = nullptr;
++			size_t bodyLen = 0;
++			CHECK(walk.next(&tag, &len, &body, &bodyLen));
++			if (tag == RGFX_OP_ENCODER_BEGIN_RENDER) {
++				RgfxRenderPassDesc p = {};
++				std::memcpy(&p, body, sizeof(p));
++				currentRenderDepthTarget = p.depth.texture_obj_id;
++				if (p.depth.texture_obj_id == combinedId &&
++				    p.stencil.texture_obj_id == combinedId) {
++					sawUnifiedPass = true;
++				} else if (p.depth.texture_obj_id == resDepth.rgfxObjId) {
++					CHECK(p.depth.load_action == MTLLoadActionLoad);
++					sawPartialResolveLoad = true;
++				}
++			} else if (tag == RGFX_OP_RENDER_SET_FRAGMENT_TEXTURE) {
++				RgfxOpSetFragmentTexture ft = {};
++				std::memcpy(&ft, body, sizeof(ft));
++				if (currentRenderDepthTarget == combinedId && ft.texture_obj_id == msDepth.rgfxObjId)
++					sawDepthLoadFromMs = true;
++			} else if (tag == RGFX_OP_RENDER_SET_SCISSOR_RECT) {
++				RgfxOpSetScissorRect sc = {};
++				std::memcpy(&sc, body, sizeof(sc));
++				if (currentRenderDepthTarget == resDepth.rgfxObjId && sc.width == 64 &&
++				    sc.height == 64)
++					sawResolveScissor64 = true;
++			} else if (tag == RGFX_OP_BLIT_COPY_TEXTURE_TO_BUFFER_OPTIONS) {
++				RgfxBlitOpCopyTextureToBufferOptions b = {};
++				std::memcpy(&b, body, sizeof(b));
++				if (b.options == MTLBlitOptionStencilFromDepthStencil) {
++					// Must NEVER read stencil directly from combined Depth32Float_Stencil8 MSAA.
++					CHECK(b.source_texture_obj_id != combinedId);
++					if (b.source_texture_obj_id == msStencil.rgfxObjId)
++						sawStencilLoadFromMs = true;
++					if (x32ViewIds.count(b.source_texture_obj_id) != 0)
++						x32StencilReads++;
++				}
++			}
++		}
++		CHECK(sawDepthLoadFromMs);
++		CHECK(sawStencilLoadFromMs);
++		CHECK(sawUnifiedPass);
++		CHECK(x32StencilReads == 2);
++		CHECK(sawPartialResolveLoad);
++		CHECK(sawResolveScissor64);
++	}
++
++	// 2. Partial render area on 1x pass: 256x256 Depth32Float + 256x256 Stencil8 paired with a
++	// 128x96 color attachment and explicit renderTargetWidth=80, renderTargetHeight=48. The
++	// combined scratch texture and every Load/Store transfer must clamp to 80x48 so texels outside
++	// the render area survive untouched.
++	{
++		MTLTextureDescriptor *cDesc =
++		    [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
++		                                                       width:128
++		                                                      height:96
++		                                                   mipmapped:NO];
++		cDesc.storageMode = MTLStorageModePrivate;
++		cDesc.usage = MTLTextureUsageRenderTarget;
++		RgfxTexture *color = (RgfxTexture *)[dev newTextureWithDescriptor:cDesc];
++
++		MTLTextureDescriptor *dDesc =
++		    [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float
++		                                                       width:256
++		                                                      height:256
++		                                                   mipmapped:NO];
++		dDesc.storageMode = MTLStorageModePrivate;
++		dDesc.usage = MTLTextureUsageRenderTarget;
++		RgfxTexture *depth32 = (RgfxTexture *)[dev newTextureWithDescriptor:dDesc];
++
++		MTLTextureDescriptor *sDesc =
++		    [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatStencil8
++		                                                       width:256
++		                                                      height:256
++		                                                   mipmapped:NO];
++		sDesc.storageMode = MTLStorageModePrivate;
++		sDesc.usage = MTLTextureUsageRenderTarget;
++		RgfxTexture *stencil8 = (RgfxTexture *)[dev newTextureWithDescriptor:sDesc];
++
++		id<MTLCommandBuffer> cb = [queue commandBuffer];
++		MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
++		rp.colorAttachments[0].texture = color;
++		rp.colorAttachments[0].loadAction = MTLLoadActionClear;
++		rp.colorAttachments[0].storeAction = MTLStoreActionStore;
++		rp.depthAttachment.texture = depth32;
++		rp.depthAttachment.loadAction = MTLLoadActionClear;
++		rp.depthAttachment.storeAction = MTLStoreActionStore;
++		rp.stencilAttachment.texture = stencil8;
++		rp.stencilAttachment.loadAction = MTLLoadActionClear;
++		rp.stencilAttachment.storeAction = MTLStoreActionStore;
++		rp.renderTargetWidth = 80;
++		rp.renderTargetHeight = 48;
++
++		id<MTLParallelRenderCommandEncoder> par =
++		    [cb parallelRenderCommandEncoderWithDescriptor:rp];
++		CHECK(par != nil);
++		[par setDepthStoreAction:MTLStoreActionStore];
++		[par setStencilStoreAction:MTLStoreActionStore];
++		[[par renderCommandEncoder] endEncoding];
++		[par endEncoding];
++		[cb commit];
++
++		uint64_t combined80Id = 0;
++		RgfxMsgHeader ch = {};
++		std::vector<uint8_t> cbytes;
++		while (control.next(&ch, &cbytes)) {
++			if (ch.type == RGFX_CMD_TEXTURE_CREATE) {
++				RgfxTextureCreate ctc = {};
++				std::memcpy(&ctc, cbytes.data(), sizeof(ctc));
++				if (ctc.desc.pixel_format ==
++				    static_cast<uint32_t>(MTLPixelFormatDepth32Float_Stencil8)) {
++					combined80Id = ctc.obj_id;
++					CHECK(ctc.desc.width == 80 && ctc.desc.height == 48);
++				}
++			}
++		}
++		CHECK(combined80Id != 0);
++
++		RgfxMsgHeader sh = {};
++		std::vector<uint8_t> sbytes;
++		CHECK(submit.next(&sh, &sbytes) && sh.type == RGFX_CMD_COMMAND_BUFFER);
++		RgfxCommandBuffer cbh = {};
++		std::memcpy(&cbh, sbytes.data(), sizeof(cbh));
++		OpWalk walk(sbytes.data() + RGFX_COMMAND_BUFFER_OPS_OFFSET, cbh.op_bytes);
++		int storeToClientBlits = 0;
++		while (!walk.done()) {
++			uint16_t tag = 0;
++			uint32_t len = 0;
++			const uint8_t *body = nullptr;
++			size_t bodyLen = 0;
++			CHECK(walk.next(&tag, &len, &body, &bodyLen));
++			if (tag == RGFX_OP_BLIT_COPY_BUFFER_TO_TEXTURE_OPTIONS) {
++				RgfxBlitOpCopyBufferToTextureOptions b = {};
++				std::memcpy(&b, body, sizeof(b));
++				CHECK(b.source_size_width == 80 && b.source_size_height == 48);
++				if (b.destination_texture_obj_id == depth32.rgfxObjId ||
++				    b.destination_texture_obj_id == stencil8.rgfxObjId)
++					storeToClientBlits++;
++			}
++		}
++		CHECK(storeToClientBlits == 2);
++	}
++
++	// 3. Fixed-point Depth16Unorm + Stencil8 must be left untouched by preparation so depth
++	// comparisons across passes never lose 16-bit fixed-point precision to float32 promotion.
++	{
++		MTLTextureDescriptor *d16Desc =
++		    [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth16Unorm
++		                                                       width:64
++		                                                      height:64
++		                                                   mipmapped:NO];
++		d16Desc.storageMode = MTLStorageModePrivate;
++		d16Desc.usage = MTLTextureUsageRenderTarget;
++		RgfxTexture *depth16 = (RgfxTexture *)[dev newTextureWithDescriptor:d16Desc];
++
++		MTLTextureDescriptor *s8Desc =
++		    [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatStencil8
++		                                                       width:64
++		                                                      height:64
++		                                                   mipmapped:NO];
++		s8Desc.storageMode = MTLStorageModePrivate;
++		s8Desc.usage = MTLTextureUsageRenderTarget;
++		RgfxTexture *stencil8 = (RgfxTexture *)[dev newTextureWithDescriptor:s8Desc];
++
++		id<MTLCommandBuffer> cb = [queue commandBuffer];
++		MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
++		rp.depthAttachment.texture = depth16;
++		rp.depthAttachment.loadAction = MTLLoadActionLoad;
++		rp.depthAttachment.storeAction = MTLStoreActionStore;
++		rp.stencilAttachment.texture = stencil8;
++		rp.stencilAttachment.loadAction = MTLLoadActionLoad;
++		rp.stencilAttachment.storeAction = MTLStoreActionStore;
++
++		RgfxSeparateDepthStencil *dsStores = nil;
++		MTLRenderPassDescriptor *prepared =
++		    rgfxSeparateDepthStencilPrepare((id<RgfxTurnBuffer>)cb, rp, &dsStores);
++		CHECK(prepared == rp && dsStores == nil);
++	}
++}
++
+ int main(int argc, char **argv)
+ {
+ 	g_self = argv[0];
+@@ -25616,6 +26097,7 @@ int main(int argc, char **argv)
+ 		test_no_copy_shadows_lie_in_slabs();
+ 		test_binds_note_shadow_writes();
+ 		test_block_call();
++		test_separate_depth_stencil_transfers();
+ 		test_log_lines_stay_off_stderr();
+ 		rgfxProtocolTests(argv[0]); // tests/protocol_tests.mm
+ 		rgfxArchiveTests();  // tests/archive_tests.mm

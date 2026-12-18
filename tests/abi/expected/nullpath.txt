@@ -1,0 +1,8 @@
+statfs null path: r=-1 errno=14
+stat null path: r=-1 errno=14
+lstat null path: r=-1 errno=14
+access null path: r=-1 errno=14
+open null path: r=-1 errno=14
+mkdir null path: r=-1 errno=14
+unlink null path: r=-1 errno=14
+end: reached

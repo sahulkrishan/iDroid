@@ -1,0 +1,13 @@
+hw.ncpu: type 2 readable 1 format I, name the same
+hw.memsize: type 4 readable 1 format Q, name the same
+hw.pagesize: type 4 readable 1 format Q, name the same
+kern.ostype: type 3 readable 1 format A, name the same
+kern.osrelease: type 3 readable 1 format A, name the same
+kern.boottime: type 5 readable 1 format S,timeval, name the same
+name, buffer of 2: -1 errno 12 length 2
+name, size asked: 0 errno 0 length 8
+name, buffer without a length: -1 errno 12
+format, buffer of 2: -1 errno 12 length 0
+format, size asked: 0 errno 0 length 6
+format, buffer without a length: -1 errno 12
+end: reached

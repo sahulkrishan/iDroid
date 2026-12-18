@@ -2,9 +2,12 @@
 <resources>
     <string name="clip_send">发送文字到 iOS</string>
     <string name="clip_get">从 iOS 复制文字</string>
+    <string name="clip_send_mac">将 Android 剪贴板文字复制到 Mac</string>
+    <string name="clip_get_mac">将 Mac 剪贴板文字复制到 Android</string>
     <string name="clip_ok">文字已复制</string>
     <string name="clip_failed">没有文字或剪贴板不可用</string>
     <string name="clip_long">文字超过 4087 个 UTF-8 字节</string>
+    <string name="clip_long_mac">文字超过 65,534 个 UTF-8 字节</string>
     <string name="clip_title">剪贴板</string>
     <string name="clip_detail">通过 iDroid 助手传递纯文本</string>
 </resources>

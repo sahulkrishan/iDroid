@@ -66,6 +66,28 @@
     <string name="mac_desktop_mode_external">外部ディスプレイ / DeX</string>
     <string name="mac_desktop_mode_external_desc">scrcpy を使わず USB-C HDMI/DP・DeX・開発者デスクトップ出力を直接使用</string>
 
+    <string name="mac_desktop_video_codec">映像コーデック</string>
+    <string name="mac_desktop_video_codec_h265">H.265 (HEVC)</string>
+    <string name="mac_desktop_video_codec_h265_desc">圧縮効率が高く、文字やグラデーションを鮮明に保てます（対応端末で推奨）</string>
+    <string name="mac_desktop_video_codec_h264">H.264 (AVC)</string>
+    <string name="mac_desktop_video_codec_h264_desc">古い端末向けの幅広いエンコーダ互換性</string>
+    <string name="mac_desktop_video_codec_av1">AV1</string>
+    <string name="mac_desktop_video_codec_av1_desc">ハードウェア AV1 エンコーダ対応端末で最高の圧縮効率</string>
+
+    <string name="mac_desktop_video_bitrate">映像ビットレート</string>
+    <string name="mac_desktop_video_bitrate_24">24 Mbps</string>
+    <string name="mac_desktop_video_bitrate_24_desc">低帯域 — ワイヤレス ADB 向け</string>
+    <string name="mac_desktop_video_bitrate_40">40 Mbps</string>
+    <string name="mac_desktop_video_bitrate_40_desc">精細さと色再現のバランスが良い（推奨）</string>
+    <string name="mac_desktop_video_bitrate_60">60 Mbps</string>
+    <string name="mac_desktop_video_bitrate_60_desc">USB 接続での QHD / WQXGA 向け高画質</string>
+    <string name="mac_desktop_video_bitrate_80">80 Mbps</string>
+    <string name="mac_desktop_video_bitrate_80_desc">USB 接続での最高画質</string>
+
+    <string name="mac_desktop_full_range_color">フルレンジ BT.709 カラー</string>
+    <string name="mac_desktop_full_range_color_on">色あせや白浮きを抑えるため 0–255 のフルレンジ BT.709 出力を要求します（color-range=1, color-standard=1）</string>
+    <string name="mac_desktop_full_range_color_off">エンコーダ既定の色レンジと色空間を使用します</string>
+
     <string name="mac_desktop_swap_alt_cmd">Alt ↔ Cmd を入れ替え</string>
     <string name="mac_desktop_swap_alt_cmd_on">Alt を Command（⌘）、Meta/Win を Option（⌥）として扱います — Windows/Linux キーボード向け</string>
     <string name="mac_desktop_swap_alt_cmd_off">標準配列：Alt → Option（⌥）、Meta/Win/Cmd → Command（⌘）</string>

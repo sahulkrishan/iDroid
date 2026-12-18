@@ -1,0 +1,16 @@
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<resources>
+    <string name="files_root_files">En mi iPhone</string>
+    <string name="files_root_files_summary">Almacenamiento de la app Archivos de iOS</string>
+    <string name="files_root_mobile">Carpeta de usuario de iOS</string>
+    <string name="files_root_mobile_summary">Todos los datos de usuario de iOS: modifícalos con cuidado</string>
+    <string name="send_target">Enviar a iOS</string>
+    <string name="send_no_files_app">Abre una vez la app Archivos en iOS y vuelve a enviarlo.</string>
+    <string name="send_folder">Desde Android</string>
+    <plurals name="send_files_done">
+        <item quantity="one">%1$d de %2$d archivos en «En mi iPhone › Desde Android»</item>
+        <item quantity="other">%1$d de %2$d archivos en «En mi iPhone › Desde Android»</item>
+    </plurals>
+    <string name="send_to_android_channel">Archivos de iOS</string>
+    <string name="send_to_android_received">Recibido de iOS (Download/iOS)</string>
+</resources>

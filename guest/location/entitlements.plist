@@ -2,7 +2,8 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <!-- What idroid-location asks of locationd: to simulate the device's location (as Xcode's
      developer tools do) and to switch Location Services on; and of ikernel, to read the
-     host's fix (net.idroid.location, kernel/sensors.h). ikernel reads entitlements from the
+     host's fix (net.idroid.location, kernel/sensors.h). Like locationd, it needs to see
+     receivers with no app-facing ExternalAccessory protocol. ikernel reads entitlements from the
      signature and verifies nothing, so an ad hoc signature carries them. -->
 <plist version="1.0">
 <dict>
@@ -11,6 +12,7 @@
   <key>com.apple.locationd.simulation</key><true/>
   <key>com.apple.locationd.authorizeapplications</key><true/>
   <key>com.apple.locationd.preauthorized</key><true/>
+  <key>com.apple.private.externalaccessory.showallaccessories</key><true/>
   <key>dev.idroid.location.read</key><true/>
 </dict>
 </plist>

@@ -5,7 +5,10 @@
     <string name="phone_zoom">画面サイズ</string>
     <string name="phone_quality">描画品質</string>
     <string name="phone_quality_no_clock">ステータスバーに時計を表示しない</string>
+    <string name="phone_pixel_perfect">ピクセル等倍表示</string>
+    <string name="phone_pixel_perfect_detail">ウィンドウに収まる場合は iPhone の画面を等倍で中央に表示し、余白を黒くします。収まらない場合はウィンドウに合わせて縮小します。</string>
     <string name="phone_points">幅 %1$d pt · 値が小さいほど表示が大きくなります</string>
+    <string name="phone_points_native">幅 %1$d pt · 3× でこの画面の解像度と一致</string>
     <string name="phone_next_boot">保存しました。適用するには Android のアプリ設定から iDroid を強制停止して開き直してください。デフォルトは 390 pt・3× です。</string>
     <string name="phone_quality_auto">自動 · 起動時に Android のバッテリーセーバーがオンなら 2×、それ以外は 3×</string>
 </resources>

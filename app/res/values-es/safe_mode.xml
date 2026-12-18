@@ -1,0 +1,7 @@
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<resources>
+    <string name="safe_start">Iniciar en modo seguro</string>
+    <string name="safe_detail">Guarda antes tu trabajo. Este arranque usa el renderizado por CPU, omite la configuración de la cámara e ignora los argumentos del kernel y los comandos de inicio personalizados. El próximo reinicio usará tus ajustes normales.</string>
+    <string name="safe_failed">No se pudo iniciar el modo seguro.</string>
+    <string name="safe_setup">Termina de configurar iDroid antes de iniciar en modo seguro.</string>
+</resources>

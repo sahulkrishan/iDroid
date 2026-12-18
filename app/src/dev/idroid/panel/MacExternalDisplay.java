@@ -91,6 +91,11 @@ final class MacExternalDisplay implements DisplayManager.DisplayListener {
         return presentation != null && presentation.isShowing() && presentation.windowFocused;
     }
 
+    /** The external display currently presenting the panel, or null when using the phone screen. */
+    Display activeDisplay() {
+        return presentation != null && presentation.isShowing() ? presentation.getDisplay() : null;
+    }
+
     /** Returns the first usable non-default presentation display, or null if none. */
     static Display pickDisplay(Context c) {
         return pickDisplay(c, Display.DEFAULT_DISPLAY);

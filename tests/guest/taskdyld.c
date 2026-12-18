@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 // TASK_DYLD_INFO: count validation (legacy 4-word and full 5-word ABI), task-name privilege
-// rejection, readable dyld_all_image_infos header, fork inheritance, and task-read access.
+// rejection, readable dyld_all_image_infos header, fork inheritance, and suspended spawn success/failure.
+#include <errno.h>
 #include <mach-o/dyld_images.h>
 #include <mach/mach.h>
 #include <mach/mig_errors.h>
@@ -9,7 +10,9 @@
 #include <signal.h>
 #include <spawn.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -39,6 +42,33 @@ static int malformed_task_info(mach_port_t self, int payload_words, int complex)
     memcpy(&result, msg.bytes + sizeof msg.h + sizeof NDR_record, sizeof result);
   mach_port_destruct(self, reply, 0, 0);
   return kr != KERN_SUCCESS || result != MIG_BAD_ARGUMENTS;
+}
+
+// Pass the executable check but fail in the child's Mach-O loader. The
+// caller must get the loader error and see no child to wait for.
+static int suspended_load_failure(const posix_spawnattr_t* attr) {
+  char path[] = "/tmp/taskdyld.XXXXXX";
+  int fd = mkstemp(path);
+  if (fd < 0) return 1;
+  int bad = write(fd, "invalid", 7) != 7 || fchmod(fd, 0700) != 0;
+  bad |= close(fd) != 0;
+  if (!bad) {
+    char* args[] = {path, NULL};
+    pid_t pid = 0;
+    int err = posix_spawn(&pid, path, NULL, attr, args, environ);
+    if (err == 0 && pid > 0) {
+      kill(pid, SIGKILL);
+      waitpid(pid, NULL, 0);
+    }
+    int status;
+    pid_t child = wait4(-1, &status, WNOHANG, NULL);
+    int wait_err = errno;
+    if (err != ENOEXEC || child != -1 || wait_err != ECHILD) {
+      printf("invalid suspended image: spawn=%d wait4=%d errno=%d\n", err, child, wait_err);
+      bad = 1;
+    }
+  }
+  return unlink(path) != 0 || bad;
 }
 
 int main(int argc, char** argv) {
@@ -133,8 +163,7 @@ int main(int argc, char** argv) {
     if (waitpid(child, &st, 0) != child || !WIFEXITED(st) || WEXITSTATUS(st) != 0) bad = 1;
   }
 
-  // Spawn is asynchronous. Give dyld time to map while the child is suspended,
-  // then compare the control and read ports before any guest code runs.
+  // START_SUSPENDED child has non-zero TASK_DYLD_INFO immediately before resume.
   if (argc > 0 && argv[0]) {
     posix_spawnattr_t attr;
     if (posix_spawnattr_init(&attr) == 0) {
@@ -146,13 +175,7 @@ int main(int argc, char** argv) {
         if (task_for_pid(self, spid, &ctask) == KERN_SUCCESS) {
           task_dyld_info_data_t sinfo = {0};
           mach_msg_type_number_t scnt = TASK_DYLD_INFO_COUNT;
-          for (int i = 0; i < 500; ++i) {
-            scnt = TASK_DYLD_INFO_COUNT;
-            kr = task_info(ctask, TASK_DYLD_INFO, (task_info_t)&sinfo, &scnt);
-            if (kr != KERN_SUCCESS || sinfo.all_image_info_addr) break;
-            usleep(10000);
-          }
-          bad |= kr != KERN_SUCCESS;
+          bad |= task_info(ctask, TASK_DYLD_INFO, (task_info_t)&sinfo, &scnt) != KERN_SUCCESS;
           bad |= scnt != TASK_DYLD_INFO_COUNT || sinfo.all_image_info_addr == 0 ||
                  sinfo.all_image_info_size == 0 ||
                  sinfo.all_image_info_format != TASK_DYLD_ALL_IMAGE_INFO_64;
@@ -189,6 +212,7 @@ int main(int argc, char** argv) {
       } else {
         bad = 1;
       }
+      bad |= suspended_load_failure(&attr);
       posix_spawnattr_destroy(&attr);
     } else {
       bad = 1;

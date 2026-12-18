@@ -7,6 +7,7 @@
 // wifid, configd, and SpringBoard observe the same state.
 #pragma once
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 
@@ -79,8 +80,6 @@ struct Command {
 };
 static_assert(sizeof(Command) == 16);
 
-inline constexpr uint8_t kEn0Mac[6] = {0x02, 0xd2, 0x7a, 0x00, 0x00, 0x01};
-
 // Allocates shared arena state; call once before the first fork.
 void init();
 
@@ -93,6 +92,7 @@ void set_client_connected(bool connected);
 
 // Waits briefly for the host's first Wi-Fi report after the listener starts.
 bool wait_for_report();
+bool wait_for_report_until(std::chrono::steady_clock::time_point deadline);
 
 // Updates the shared Wi-Fi state and emits Darwin kernel events on transitions.
 void report(const Report& r);

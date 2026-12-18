@@ -1,0 +1,8 @@
+invalid fd and type: rc -1 errno 9
+unknown type: rc -1 errno 22
+writer survives invalid request: exit 0
+reader does not conflict: exit 0
+query unlock: rc 0 errno 0
+invalid OFD type: rc -1 errno 22
+OFD query unlock: rc 0 errno 0
+end: reached

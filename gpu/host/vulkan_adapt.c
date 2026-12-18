@@ -218,6 +218,7 @@ static void arena_free(Block* a) {
 typedef struct Instance {
     VkInstance handle;
     PFN_vkGetInstanceProcAddr gipa;
+    int has_adapted;  // -1: unprobed, 0: no adapted physical device, 1: has adapted device
     PFN_vkDestroyInstance DestroyInstance;
     PFN_vkEnumeratePhysicalDevices EnumeratePhysicalDevices;
     PFN_vkGetPhysicalDeviceProperties GetPhysicalDeviceProperties;
@@ -1951,6 +1952,7 @@ static Physical* learn_physical(Instance* in, VkPhysicalDevice pd) {
     p->exts = calloc(p->next + 1, sizeof *p->exts);
     in->EnumerateDeviceExtensionProperties(pd, NULL, &p->next, p->exts);
     p->adapted = enabled() && adaptable_api(p->api);
+    if (p->adapted) __atomic_store_n(&in->has_adapted, 1, __ATOMIC_RELEASE);
     if (p->adapted && verified_arm_int64_driver(&props)) {
         VkPhysicalDeviceFeatures f;
         PFN_vkGetPhysicalDeviceFeatures get =
@@ -2646,6 +2648,7 @@ static VkResult VKAPI_CALL CreateDevice(VkPhysicalDevice pd, const VkDeviceCreat
 static VkResult VKAPI_CALL CreateInstance(const VkInstanceCreateInfo* info,
                                           const VkAllocationCallbacks* a, VkInstance* out);
 
+static int instance_has_adapted(Instance* in);
 static PFN_vkVoidFunction VKAPI_CALL GetInstanceProcAddr(VkInstance inst, const char* name);
 
 static void VKAPI_CALL DestroyInstance(VkInstance inst, const VkAllocationCallbacks* a) {
@@ -2664,6 +2667,7 @@ static VkResult VKAPI_CALL CreateInstance(const VkInstanceCreateInfo* info,
     Instance* in = calloc(1, sizeof *in);
     in->handle = *out;
     in->gipa = next_gipa;
+    in->has_adapted = -1;
 #define I(n) in->n = (PFN_vk##n)next_gipa(*out, "vk" #n)
     I(DestroyInstance);
     I(EnumeratePhysicalDevices);
@@ -2675,6 +2679,12 @@ static VkResult VKAPI_CALL CreateInstance(const VkInstanceCreateInfo* info,
     I(CreateDevice);
     I(GetDeviceProcAddr);
 #undef I
+    if (instance_has_adapted(in) < 0) {
+        if (in->DestroyInstance) in->DestroyInstance(*out, a);
+        free(in);
+        *out = VK_NULL_HANDLE;
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     map_put(&instances, H(*out), in);
     return r;
 }
@@ -2699,13 +2709,71 @@ static const Entry instance_entries[] = {
 };
 #undef E
 
+static int instance_has_adapted(Instance* in) {
+    int v = __atomic_load_n(&in->has_adapted, __ATOMIC_ACQUIRE);
+    if (v >= 0) return v;
+    if (!enabled()) {
+        int expected = -1;
+        __atomic_compare_exchange_n(&in->has_adapted, &expected, 0, 0, __ATOMIC_ACQ_REL,
+                                    __ATOMIC_ACQUIRE);
+        return __atomic_load_n(&in->has_adapted, __ATOMIC_ACQUIRE) > 0;
+    }
+    if (!in->EnumeratePhysicalDevices || !in->GetPhysicalDeviceProperties) return -1;
+    int probed = 0;
+    int found = 0;
+    for (int attempt = 0; attempt < 3; attempt++) {
+        uint32_t count = 0;
+        VkResult r = in->EnumeratePhysicalDevices(in->handle, &count, NULL);
+        if (r != VK_SUCCESS) break;
+        if (count == 0) {
+            probed = 1;
+            break;
+        }
+        VkPhysicalDevice* pds = calloc(count, sizeof *pds);
+        if (!pds) break;
+        r = in->EnumeratePhysicalDevices(in->handle, &count, pds);
+        if (r == VK_SUCCESS) {
+            for (uint32_t i = 0; i < count; i++) {
+                VkPhysicalDeviceProperties props;
+                in->GetPhysicalDeviceProperties(pds[i], &props);
+                if (adaptable_api(props.apiVersion)) {
+                    found = 1;
+                    break;
+                }
+            }
+            free(pds);
+            probed = 1;
+            break;
+        }
+        free(pds);
+        if (r != VK_INCOMPLETE) break;
+    }
+    if (!probed) return -1;
+    int expected = -1;
+    if (!__atomic_compare_exchange_n(&in->has_adapted, &expected, found, 0, __ATOMIC_ACQ_REL,
+                                     __ATOMIC_ACQUIRE))
+        return expected;
+    return found;
+}
+
 static PFN_vkVoidFunction VKAPI_CALL GetInstanceProcAddr(VkInstance inst, const char* name) {
     for (size_t i = 0; i < sizeof instance_entries / sizeof *instance_entries; i++)
         if (!strcmp(name, instance_entries[i].name)) return instance_entries[i].fn;
-    // A device-level function asked of the instance: ours where we have one.
-    if (inst)
-        for (size_t i = 0; i < sizeof device_entries / sizeof *device_entries; i++)
-            if (!strcmp(name, device_entries[i].name)) return device_entries[i].fn;
+    // A device-level function asked of the instance: ours where an instance has an adapted
+    // physical device, so entirely unadapted Vulkan 1.3 instances receive the driver's own.
+    if (inst) {
+        for (size_t i = 0; i < sizeof device_entries / sizeof *device_entries; i++) {
+            if (!strcmp(name, device_entries[i].name)) {
+                Instance* in = map_get(&instances, H(inst));
+                if (in) {
+                    int adapted = instance_has_adapted(in);
+                    if (adapted > 0) return device_entries[i].fn;
+                    if (adapted < 0) return NULL;
+                }
+                break;
+            }
+        }
+    }
     PFN_vkVoidFunction f = next_gipa(inst, name);
     if (!f && inst && !strcmp(name, "vkGetPhysicalDeviceToolProperties"))
         f = next_gipa(inst, "vkGetPhysicalDeviceToolPropertiesEXT");

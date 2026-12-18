@@ -23,4 +23,21 @@
     <!-- Dialog text and filled input fields. -->
     <color name="dialog_message">#FFD1D1D6</color>
     <color name="dialog_input_fill">#FF2C2C2E</color>
+
+    <!-- Inline settings segmented control. -->
+    <color name="segment_track">#FF2C2C2E</color>
+    <color name="segment_selected">#FF48484A</color>
+
+    <!-- Guest quick-action tiles and their floating handle. -->
+    <color name="quick_ripple">#33FFFFFF</color>
+    <color name="quick_tile_top">#558F99A8</color>
+    <color name="quick_tile_bottom">#50293442</color>
+    <color name="quick_tile_stroke">#33FFFFFF</color>
+    <color name="quick_power_top">#666F4248</color>
+    <color name="quick_power_bottom">#60382026</color>
+    <color name="quick_power_icon">#FFFF827C</color>
+    <color name="quick_power_ring">#75FFA9A4</color>
+    <color name="quick_power_progress">#FFFF766E</color>
+    <color name="quick_handle_top">#BC586273</color>
+    <color name="quick_handle_bottom">#CC19212D</color>
 </resources>

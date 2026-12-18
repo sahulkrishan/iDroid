@@ -1,0 +1,1698 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Everett <everettjf@live.com>
+Date: Thu, 17 Dec 2026 10:39:30 -0800
+Subject: [PATCH] graphics: show a present once its writers are submitted to
+ the GPU
+
+A present waited for each command buffer that writes its surface to post
+its CB_COMPLETE. Once every command of a writer has passed
+vkQueueSubmit2, each later submission to the device's one VkQueue, the
+window's draws among them, runs after it, each segment ended by a global
+memory barrier, so a window draw submitted later reads what the writer
+drew. Waiting for the completion held every frame for the render, the
+completion handler's thread and the window's thread in turn before the
+copy was even queued.
+
+Neither a commit nor a scheduling tells that point: rt holds a queue's
+command buffers back, scheduled, while the queue has no room on the
+VkQueue or at an event wait, and another queue's command buffer
+committed after them may be submitted first. The platform's command
+buffers gain a submitted handler (rt's add_submitted_handler; at commit
+on the fake platform), and a writer counts as finished for the presents
+once it runs, by its exact seqno, kept until its queue's completions pass
+it. A buffer that holds a video op counts only once finished: the work
+its walk hands off to the host's video runs off rt's queue.
+
+A writer names itself in the surface's writers only once its buffer is
+scheduled, and the guest's CB_SUBMITTED, posted from the same handler,
+can let the compositor swap first, so a present could come before its
+writer was named and show the surface's last frame. A present may now
+carry the shared event value its frame signals (RgfxPresentSurfaceWait,
+after the CPU generation): it waits too for a command buffer that
+signals that event to the value or past it to be submitted (the walk
+notes each signal of a shared event another id holds, by its share), or
+for the event to reach the value, or for the wait's timeout, which a
+thread of the presents' own wakes them at, so a compositor that died
+with its frame unsignalled does not hold the display.
+
+work_committed_after_a_writer_is_submitted_reads_it_on_vulkan holds a
+fill behind two command buffers of copies on its queue and copies it out
+on an unshared queue once its submitted handler ran; with the handler
+run at its scheduling instead, the copy reads the buffer as it was
+before the fill (KosmicKrisp on an Apple GPU).
+a_present_waits_for_its_frame_s_signal_to_be_submitted presents a
+surface no writer has named yet with its frame's signal: it is not
+shown until the signalling buffer is submitted, and is shown then,
+before the buffer finishes.
+
+A wait's present of a surface with no device cache says it carries no
+generation (RGFX_PRESENT_WAIT_NO_GEN): the generation's place before the
+wait would read as generation 0, which fills a cache that holds none
+yet. The presents' lock reads no event: the highest value submitted is
+kept in the share itself, so it goes with the share and the presents
+that wait on it, and the event's listener sets the wait's flag.
+
+The present tests that held a writer until its completion hold the
+fake's submissions instead (World::hold_submissions), since the fake
+runs a buffer's submitted handler at its commit.
+
+On a Pixel 10 Pro (PowerVR DXT-48-1536) the median from the guest
+compositor's swap to the window's copy goes from 11.6 ms to 4.7 ms, and
+Home Screen drags from 108.6 to 111.7 frames a second, 15.9% to 11.8% of
+frames past 16 ms. The frame's signal measured the same as without it.
+
+iDroid: gpu-host posts a swap's present with the render's event instead
+of waiting for it; needs metal2vulkan's submitted handler.
+
+Upstream-Status: Pending
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+Signed-off-by: Everett <everettjf@live.com>
+Signed-off-by: weishu <twsxtd@gmail.com>
+---
+ crates/reims-vgpu-graphics/cbindgen.toml      |   1 +
+ .../include/reims_graphics_wire.h             |  28 ++
+ .../include/reims_graphics_wire_sizes.h       |   1 +
+ crates/reims-vgpu-graphics/src/control.rs     |   7 +-
+ crates/reims-vgpu-graphics/src/device.rs      |   7 +-
+ .../reims-vgpu-graphics/src/device/tests.rs   |  24 +-
+ .../src/device/tests/connect.rs               |   1 +
+ .../src/device/tests/lanes_fuzz.rs            |   1 +
+ .../src/device/tests/posting.rs               |   1 +
+ crates/reims-vgpu-graphics/src/wire.rs        |  37 +++
+ .../src/core/platform/command.rs              |  10 +
+ .../src/core/testkit/impls/command.rs         |  15 +
+ .../src/rt_platform/command.rs                | 133 +++++++-
+ crates/reims-vgpu/src/graphics.rs             |  80 ++++-
+ .../reims-vgpu/src/graphics/decode/cmdbuf.rs  |  11 +
+ crates/reims-vgpu/src/graphics/decode/mod.rs  |  51 ++++
+ .../reims-vgpu/src/graphics/decode/shares.rs  |  42 ++-
+ crates/reims-vgpu/src/graphics/present.rs     | 288 +++++++++++++++++-
+ crates/reims-vgpu/src/graphics/tests.rs       | 172 +++++++++--
+ 19 files changed, 869 insertions(+), 41 deletions(-)
+
+diff --git a/crates/reims-vgpu-graphics/cbindgen.toml b/crates/reims-vgpu-graphics/cbindgen.toml
+index 74dfbf8e2027dccc69a5b50305ec385f14704fb6..2b0d5e078aef6fd5857430c9bab0e51c0bd029fa 100644
+--- a/crates/reims-vgpu-graphics/cbindgen.toml
++++ b/crates/reims-vgpu-graphics/cbindgen.toml
+@@ -299,6 +299,7 @@ include = [
+     "RgfxPrivateTake",
+     "RgfxPresentSurface",
+     "RgfxPresentSurfaceGen",
++    "RgfxPresentSurfaceWait",
+     "RgfxQueueCreate",
+     "RgfxQueueCreateFlags",
+     "RgfxRateMapAnswer",
+diff --git a/crates/reims-vgpu-graphics/include/reims_graphics_wire.h b/crates/reims-vgpu-graphics/include/reims_graphics_wire.h
+index fe1bd9110d07f19ef4884d7b0da054512242e96b..3b645f6723a01dfb8615acba345c2fe6a2a5907c 100644
+--- a/crates/reims-vgpu-graphics/include/reims_graphics_wire.h
++++ b/crates/reims-vgpu-graphics/include/reims_graphics_wire.h
+@@ -3240,6 +3240,16 @@
+ // `RGFX_PRESENT_SURFACE_GEN_OFFSET + size_of::<RgfxPresentSurfaceGen>()` carries it.
+ #define RGFX_PRESENT_SURFACE_GEN_OFFSET 32
+ 
++// Where a `PRESENT_SURFACE` message's [`RgfxPresentSurfaceWait`] starts: right after its
++// [`RgfxPresentSurfaceGen`]. A message whose `size` is at least
++// `RGFX_PRESENT_SURFACE_WAIT_OFFSET + size_of::<RgfxPresentSurfaceWait>()` carries it.
++#define RGFX_PRESENT_SURFACE_WAIT_OFFSET 40
++
++// [`RgfxPresentSurfaceWait::flags`]: the message carries no generation. Its
++// [`RgfxPresentSurfaceGen`] only holds the place before the wait, and the present shows the
++// cache as it is, as one without a generation does.
++#define RGFX_PRESENT_WAIT_NO_GEN (1 << 0)
++
+ // [`RgfxDisplayColor::stage`]: plane 0's gamma table, the display pipe's
+ // `IOAccelDisplayPlaneGammaTable`, the first stage.
+ #define RGFX_COLOR_PLANE_GAMMA 0
+@@ -7855,6 +7865,24 @@ typedef struct {
+   uint64_t cpu_gen;
+ } RgfxPresentSurfaceGen;
+ 
++// The shared event value the presented surface's frame signals, after the
++// [`RgfxPresentSurfaceGen`] at [`RGFX_PRESENT_SURFACE_WAIT_OFFSET`]: the present is shown once a
++// command buffer that signals the event to `value` or past it has passed to the GPU (the
++// window's copy, submitted after it, then runs after it), or once the event reaches `value`,
++// or `timeout_ms` after its take. It stands for the frame's writers where they have not named
++// themselves yet. An event the host does not hold (`event_obj_id` 0, or no shared event of the
++// sender's that another id holds) waits for nothing.
++typedef struct {
++  // The sender's own id of the shared event.
++  uint64_t event_obj_id;
++  // The value its frame signals.
++  uint64_t value;
++  // How long the present waits for it at most.
++  uint32_t timeout_ms;
++  // [`RGFX_PRESENT_WAIT_NO_GEN`] or 0.
++  uint32_t flags;
++} RgfxPresentSurfaceWait;
++
+ // `QUEUE_CREATE`: a command queue and its submission+completion ring pair, each
+ // a [`RgfxRingHeader`] followed by a byte ring of the given data size (a power
+ // of two) at the given region offset. The completion ring raises `vector`.
+diff --git a/crates/reims-vgpu-graphics/include/reims_graphics_wire_sizes.h b/crates/reims-vgpu-graphics/include/reims_graphics_wire_sizes.h
+index ef330d4d3ff2d464241e6bc81d62c149c2ba5fcd..ea57b52242e08f0e5fb7294afd9b7488fd31f28d 100644
+--- a/crates/reims-vgpu-graphics/include/reims_graphics_wire_sizes.h
++++ b/crates/reims-vgpu-graphics/include/reims_graphics_wire_sizes.h
+@@ -287,6 +287,7 @@ RGFX_WIRE_SIZE(RgfxPoolGive, 40)
+ RGFX_WIRE_SIZE(RgfxPoolTake, 32)
+ RGFX_WIRE_SIZE(RgfxPresentSurface, 32)
+ RGFX_WIRE_SIZE(RgfxPresentSurfaceGen, 8)
++RGFX_WIRE_SIZE(RgfxPresentSurfaceWait, 24)
+ RGFX_WIRE_SIZE(RgfxPrivateBlock, 40)
+ RGFX_WIRE_SIZE(RgfxPrivateGive, 40)
+ RGFX_WIRE_SIZE(RgfxPrivateTake, 32)
+diff --git a/crates/reims-vgpu-graphics/src/control.rs b/crates/reims-vgpu-graphics/src/control.rs
+index 121cd2abdeafd7a7ba59756d0c1abe65c2695710..3ae79bb235d4492e330d37824cdc2829e50c78e2 100644
+--- a/crates/reims-vgpu-graphics/src/control.rs
++++ b/crates/reims-vgpu-graphics/src/control.rs
+@@ -644,10 +644,13 @@ fn present(shared: &Shared, message: &Message, epoch: u64) -> Option<Vec<u8>> {
+                 shared.host.present_keep(command.display, answer);
+                 return None;
+             }
++            let wait = read_at::<RgfxPresentSurfaceWait>(message, RGFX_PRESENT_SURFACE_WAIT_OFFSET);
+             let generation =
+                 read_at::<RgfxPresentSurfaceGen>(message, RGFX_PRESENT_SURFACE_GEN_OFFSET)
++                    .filter(|_| wait.is_none_or(|w| w.flags & RGFX_PRESENT_WAIT_NO_GEN == 0))
+                     .map(|g| g.cpu_gen);
+-            present_surface(shared, &command, generation, seqno, epoch);
++            let wait = wait.filter(|w| w.event_obj_id != 0);
++            present_surface(shared, &command, generation, wait, seqno, epoch);
+             return None;
+         }
+         Some(_) => RGFX_STATUS_NO_DISPLAY,
+@@ -707,6 +710,7 @@ fn present_surface(
+     shared: &Shared,
+     command: &RgfxPresentSurface,
+     generation: Option<u64>,
++    wait: Option<RgfxPresentSurfaceWait>,
+     seqno: u64,
+     epoch: u64,
+ ) {
+@@ -721,6 +725,7 @@ fn present_surface(
+         command.display,
+         command.iosurface_id,
+         generation,
++        wait,
+         shared.present_answer(command.display, seqno, epoch),
+     );
+ }
+diff --git a/crates/reims-vgpu-graphics/src/device.rs b/crates/reims-vgpu-graphics/src/device.rs
+index 52daf6c13178851f968fb30e6c65709813558eb9..e0cc595c94783d690489740fb90e2d8c3027aac3 100644
+--- a/crates/reims-vgpu-graphics/src/device.rs
++++ b/crates/reims-vgpu-graphics/src/device.rs
+@@ -1014,16 +1014,19 @@ pub trait Host: Send + Sync + 'static {
+     /// pipe completes its transaction on that answer, so it is given when the surface is shown,
+     /// not before. `generation`, where the present carries one, is the CPU's generation of the
+     /// surface ([`RgfxPresentSurfaceGen`]): a surface with a device cache shows its pages as of
+-    /// it. The default shows nothing and answers at once, refusing every surface but 0, for a
++    /// it. `wait`, where the present carries one, is the shared event value its frame signals
++    /// ([`RgfxPresentSurfaceWait`]): the surface is shown no sooner than its signaller has
++    /// passed to the GPU, or the event has reached it. The default shows nothing and answers at once, refusing every surface but 0, for a
+     /// host with no stage-3 decoder.
+     fn present_surface(
+         &self,
+         display: u32,
+         iosurface_id: u32,
+         generation: Option<u64>,
++        wait: Option<RgfxPresentSurfaceWait>,
+         answer: PresentAnswer,
+     ) {
+-        let _ = (display, generation);
++        let _ = (display, generation, wait);
+         answer.answer(if iosurface_id == 0 {
+             RGFX_STATUS_OK
+         } else {
+diff --git a/crates/reims-vgpu-graphics/src/device/tests.rs b/crates/reims-vgpu-graphics/src/device/tests.rs
+index 3ddd54ca0dbba2531c7d666519f4b05be3f49fbf..d2cfc24f0bc5c6ec2be485e8ddb8859ed305b0d1 100644
+--- a/crates/reims-vgpu-graphics/src/device/tests.rs
++++ b/crates/reims-vgpu-graphics/src/device/tests.rs
+@@ -188,8 +188,10 @@ impl Host for TestHost {
+         display: u32,
+         iosurface_id: u32,
+         generation: Option<u64>,
++        wait: Option<RgfxPresentSurfaceWait>,
+         answer: PresentAnswer,
+     ) {
++        let _ = wait;
+         self.presented.lock().push((iosurface_id, generation));
+         self.seen.lock().push(Seen::Present(iosurface_id));
+         (self.by_display.lock()).push((display, Some(Seen::Present(iosurface_id))));
+@@ -813,7 +815,8 @@ fn malformed_colors_and_kept_presents_are_refused() {
+ /// `PRESENT_SURFACE` hands display 0's surface to the host and answers whether it shows it: a
+ /// surface it holds, and 0 (the scanout again), succeed; one it holds no texture over is an
+ /// invalid argument; another display is refused before the host is asked. A present that carries
+-/// the surface's CPU generation hands it to the host
++/// the surface's CPU generation hands it to the host, and one whose wait says it carries none
++/// ([`RGFX_PRESENT_WAIT_NO_GEN`]) hands none, whatever lies in the generation's place.
+ #[test]
+ fn present_surface_asks_the_host_and_answers_its_word() {
+     let mut rig = Rig::new();
+@@ -830,13 +833,28 @@ fn present_surface_asks_the_host_and_answers_its_word() {
+     with_generation.extend_from_slice(RgfxPresentSurfaceGen { cpu_gen: 12 }.as_bytes());
+     let seqno = rig.send(with_generation);
+     assert_eq!(rig.complete(), (seqno, RGFX_STATUS_OK));
++    for (flags, cpu_gen) in [(0, 13), (RGFX_PRESENT_WAIT_NO_GEN, 14)] {
++        let mut with_wait = present_surface(0, HELD_SURFACE);
++        with_wait.extend_from_slice(RgfxPresentSurfaceGen { cpu_gen }.as_bytes());
++        let wait = RgfxPresentSurfaceWait {
++            event_obj_id: 7,
++            value: 1,
++            timeout_ms: 5,
++            flags,
++        };
++        with_wait.extend_from_slice(wait.as_bytes());
++        let seqno = rig.send(with_wait);
++        assert_eq!(rig.complete(), (seqno, RGFX_STATUS_OK));
++    }
+     assert_eq!(
+         *rig.presented.lock(),
+         [
+             (HELD_SURFACE, None),
+             (5, None),
+             (0, None),
+-            (HELD_SURFACE, Some(12))
++            (HELD_SURFACE, Some(12)),
++            (HELD_SURFACE, Some(13)),
++            (HELD_SURFACE, None)
+         ]
+     );
+ }
+@@ -865,6 +883,7 @@ impl Host for ResettingHost {
+         _display: u32,
+         _iosurface_id: u32,
+         _generation: Option<u64>,
++        _wait: Option<RgfxPresentSurfaceWait>,
+         answer: PresentAnswer,
+     ) {
+         answer.answer(RGFX_STATUS_OK);
+@@ -5756,6 +5775,7 @@ impl Host for OrderHost {
+         _display: u32,
+         _iosurface_id: u32,
+         _generation: Option<u64>,
++        _wait: Option<RgfxPresentSurfaceWait>,
+         answer: PresentAnswer,
+     ) {
+         self.record(RGFX_CMD_PRESENT_SURFACE);
+diff --git a/crates/reims-vgpu-graphics/src/device/tests/connect.rs b/crates/reims-vgpu-graphics/src/device/tests/connect.rs
+index 4444473847ab2e33c611f3998634680ff81a4e34..9d9025182709d64d4ae01ec25f5f28e4585d5c61 100644
+--- a/crates/reims-vgpu-graphics/src/device/tests/connect.rs
++++ b/crates/reims-vgpu-graphics/src/device/tests/connect.rs
+@@ -471,6 +471,7 @@ impl Host for AnswersAtRefresh {
+         display: u32,
+         _iosurface_id: u32,
+         _generation: Option<u64>,
++        _wait: Option<RgfxPresentSurfaceWait>,
+         answer: PresentAnswer,
+     ) {
+         self.held.lock().push((display, answer));
+diff --git a/crates/reims-vgpu-graphics/src/device/tests/lanes_fuzz.rs b/crates/reims-vgpu-graphics/src/device/tests/lanes_fuzz.rs
+index f6f91189ed5109c7a874f5bb700cf59a3c563cc4..351a1767a70dd2839d48a2af6fa06bfceacc8301 100644
+--- a/crates/reims-vgpu-graphics/src/device/tests/lanes_fuzz.rs
++++ b/crates/reims-vgpu-graphics/src/device/tests/lanes_fuzz.rs
+@@ -121,6 +121,7 @@ impl Host for FuzzHost {
+         _display: u32,
+         iosurface_id: u32,
+         _generation: Option<u64>,
++        _wait: Option<RgfxPresentSurfaceWait>,
+         answer: PresentAnswer,
+     ) {
+         let mut shown = iosurface_id == 0;
+diff --git a/crates/reims-vgpu-graphics/src/device/tests/posting.rs b/crates/reims-vgpu-graphics/src/device/tests/posting.rs
+index 71ac555637ef7d0dfe07a2a8cdd73688c5533606..998727a60e0ac09d202c078dabd239a5e213f69a 100644
+--- a/crates/reims-vgpu-graphics/src/device/tests/posting.rs
++++ b/crates/reims-vgpu-graphics/src/device/tests/posting.rs
+@@ -819,6 +819,7 @@ impl Host for AnsweringHost {
+         _display: u32,
+         _iosurface_id: u32,
+         _generation: Option<u64>,
++        _wait: Option<RgfxPresentSurfaceWait>,
+         answer: PresentAnswer,
+     ) {
+         self.answers.lock().push(answer);
+diff --git a/crates/reims-vgpu-graphics/src/wire.rs b/crates/reims-vgpu-graphics/src/wire.rs
+index 0229a7794334dd786f206256a4218eaed27bfe15..31ad82b296d0ed02e87125f704b0773ce1163c29 100644
+--- a/crates/reims-vgpu-graphics/src/wire.rs
++++ b/crates/reims-vgpu-graphics/src/wire.rs
+@@ -2225,6 +2225,38 @@ pub struct RgfxPresentSurfaceGen {
+     pub cpu_gen: u64,
+ }
+ 
++/// Where a `PRESENT_SURFACE` message's [`RgfxPresentSurfaceWait`] starts: right after its
++/// [`RgfxPresentSurfaceGen`]. A message whose `size` is at least
++/// `RGFX_PRESENT_SURFACE_WAIT_OFFSET + size_of::<RgfxPresentSurfaceWait>()` carries it.
++pub const RGFX_PRESENT_SURFACE_WAIT_OFFSET: u32 = 40;
++
++/// The shared event value the presented surface's frame signals, after the
++/// [`RgfxPresentSurfaceGen`] at [`RGFX_PRESENT_SURFACE_WAIT_OFFSET`]: the present is shown once a
++/// command buffer that signals the event to `value` or past it has passed to the GPU (the
++/// window's copy, submitted after it, then runs after it), or once the event reaches `value`,
++/// or `timeout_ms` after its take. It stands for the frame's writers where they have not named
++/// themselves yet. An event the host does not hold (`event_obj_id` 0, or no shared event of the
++/// sender's that another id holds) waits for nothing.
++#[repr(C)]
++#[derive(
++    Clone, Copy, Debug, Default, PartialEq, Eq, FromBytes, IntoBytes, Immutable, KnownLayout,
++)]
++pub struct RgfxPresentSurfaceWait {
++    /// The sender's own id of the shared event.
++    pub event_obj_id: u64,
++    /// The value its frame signals.
++    pub value: u64,
++    /// How long the present waits for it at most.
++    pub timeout_ms: u32,
++    /// [`RGFX_PRESENT_WAIT_NO_GEN`] or 0.
++    pub flags: u32,
++}
++
++/// [`RgfxPresentSurfaceWait::flags`]: the message carries no generation. Its
++/// [`RgfxPresentSurfaceGen`] only holds the place before the wait, and the present shows the
++/// cache as it is, as one without a generation does.
++pub const RGFX_PRESENT_WAIT_NO_GEN: u32 = 1 << 0;
++
+ /// [`RgfxDisplayColor::stage`]: plane 0's gamma table, the display pipe's
+ /// `IOAccelDisplayPlaneGammaTable`, the first stage.
+ pub const RGFX_COLOR_PLANE_GAMMA: u32 = 0;
+@@ -2694,6 +2726,11 @@ const _: () = {
+     assert!(size_of::<RgfxSurfaceDownload>() == 24);
+     assert!(size_of::<RgfxPresentSurface>() == RGFX_PRESENT_SURFACE_GEN_OFFSET as usize);
+     assert!(size_of::<RgfxPresentSurfaceGen>() == 8);
++    assert!(
++        RGFX_PRESENT_SURFACE_GEN_OFFSET as usize + size_of::<RgfxPresentSurfaceGen>()
++            == RGFX_PRESENT_SURFACE_WAIT_OFFSET as usize
++    );
++    assert!(size_of::<RgfxPresentSurfaceWait>() == 24);
+     assert!(size_of::<RgfxBufferOverSurfacePages>() == 56);
+     assert!(size_of::<RgfxBufferOverPages>() == 72);
+     assert!(offset_of!(RgfxBufferOverPages, options) == 64);
+diff --git a/crates/reims-vgpu-vulkan/src/core/platform/command.rs b/crates/reims-vgpu-vulkan/src/core/platform/command.rs
+index 8f6d9a13c36e82663eb292642820d3d14cded188..605c519afebe323986fb4d8680f783da5cfe9cbb 100644
+--- a/crates/reims-vgpu-vulkan/src/core/platform/command.rs
++++ b/crates/reims-vgpu-vulkan/src/core/platform/command.rs
+@@ -359,6 +359,16 @@ pub trait CommandBuffer<P: Platform>: Handle {
+     /// no point before scheduling, so its scheduled handler stands for it there. Reached both
+     /// under a handler and with none: `on` says which this call is.
+     fn add_submission_handler(&self, on: OnFault, block: ScheduledHandler) -> RaiseResult<()>;
++    /// The platform's submission to the GPU, no Metal call: the handler runs once every command
++    /// of the buffer is on the device's queue, so work the platform submits after the handler
++    /// begins, from any of its queues, runs after it there; a buffer that fails before then
++    /// runs none. A buffer may be scheduled, and its submission handlers run, while the platform
++    /// still holds its work back (rt holds a queue's work for room on the device's queue), and
++    /// another queue's work taken after it passes it; this handler tells the point past that. It
++    /// must be short, and wait for no GPU work. Metal tells of no such point, so its scheduled
++    /// handler stands for it there. Reached both under a handler and with none: `on` says which
++    /// this call is.
++    fn add_submitted_handler(&self, on: OnFault, block: ScheduledHandler) -> RaiseResult<()>;
+     /// The platform's completion as seen, no Metal call: the handler runs once the buffer
+     /// completed or failed, with what a completed handler is given, on the platform's thread
+     /// that saw it, before the buffer's completed handlers, in its queue's commit order; a buffer
+diff --git a/crates/reims-vgpu-vulkan/src/core/testkit/impls/command.rs b/crates/reims-vgpu-vulkan/src/core/testkit/impls/command.rs
+index 6c4f378ed379e8e0db489a35df3b8353f1d73005..b44c927ed1816dd3119e98596ecdfbd8c37dcf4d 100644
+--- a/crates/reims-vgpu-vulkan/src/core/testkit/impls/command.rs
++++ b/crates/reims-vgpu-vulkan/src/core/testkit/impls/command.rs
+@@ -137,6 +137,21 @@ impl CommandBuffer<FakePlatform> for Fk<kind::CommandBuffer> {
+         Ok(())
+     }
+ 
++    /// Run with its scheduled handlers, where the fake takes the buffer's work: at its commit, on
++    /// the committing thread, or where submissions are held (`World::hold_submissions`) at their
++    /// release; never for a buffer completed while held.
++    fn add_submitted_handler(&self, on: OnFault, block: ScheduledHandler) -> RaiseResult<()> {
++        self.act(
++            Policy::On(on),
++            "addSubmittedHandler",
++            vec![Arg::Block(true)],
++        )?;
++        if let Model::CommandBuffer(m) = &mut self.state().model {
++            m.scheduled.push(block);
++        }
++        Ok(())
++    }
++
+     /// Run where the buffer completes, before its completed handlers, the read and `block` in
+     /// the refusal scope it was added in, as a completed handler's are
+     /// ([`complete_obj`](super::super::objects::complete_obj)).
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/command.rs b/crates/reims-vgpu-vulkan/src/rt_platform/command.rs
+index 37bfab434ecee67fb3a30901102ea4e0a955cf84..7b8993caa6cd23fc666902a1108ffa27fc7d5c79 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/command.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/command.rs
+@@ -881,6 +881,8 @@ struct Held {
+     submission: Vec<Handler>,
+     /// Core's scheduled handlers, and the scheduled signals.
+     scheduled: Vec<Handler>,
++    /// Core's submitted handlers: rt's own (`add_submitted_handler`).
++    submitted: Vec<Handler>,
+     /// Core's completion-seen handlers.
+     seen: Vec<Handler>,
+     /// Core's completed handlers.
+@@ -1359,6 +1361,16 @@ impl CommandBuffer<RtPlatform> for RtObj<RtCommandBuffer> {
+         Ok(())
+     }
+ 
++    /// Run on rt's submit thread once the command buffer's last commands have passed
++    /// `vkQueueSubmit2` (rt's submitted handler), after its scheduled handlers: rt holds a queue's
++    /// scheduled command buffers back while the queue has no room on the device's `VkQueue`.
++    fn add_submitted_handler(&self, on: OnFault, block: ScheduledHandler) -> RaiseResult<()> {
++        let _ = on;
++        let handler = scheduled(block);
++        self.hold("addSubmittedHandler", |h| &mut h.submitted, handler);
++        Ok(())
++    }
++
+     /// Run first of the completed handlers, on rt's completion thread.
+     fn add_completion_seen_handler(&self, on: OnFault, block: CompletedHandler) -> RaiseResult<()> {
+         let _ = on;
+@@ -1418,7 +1430,7 @@ impl CommandBuffer<RtPlatform> for RtObj<RtCommandBuffer> {
+             }
+             // Before the handlers are taken: the recorder's hook joins them (`rec_on_seen`).
+             crate::recorder::before_commit(&recorded_call, self);
+-            let (mut submission, scheduled, mut seen, completed, recorder) = {
++            let (mut submission, scheduled, submitted, mut seen, completed, recorder) = {
+                 let mut held = self.held.lock();
+                 if held.committed {
+                     drop(held);
+@@ -1430,6 +1442,7 @@ impl CommandBuffer<RtPlatform> for RtObj<RtCommandBuffer> {
+                 (
+                     take(&mut held.submission),
+                     take(&mut held.scheduled),
++                    take(&mut held.submitted),
+                     take(&mut held.seen),
+                     take(&mut held.completed),
+                     held.recorder.take(),
+@@ -1499,6 +1512,9 @@ impl CommandBuffer<RtPlatform> for RtObj<RtCommandBuffer> {
+                     };
+                     self.rt.add_scheduled_handler(asking)?;
+                 }
++                if !submitted.is_empty() {
++                    self.rt.add_submitted_handler(run(submitted))?;
++                }
+                 let handed = Arc::clone(&self.handed);
+                 let card = crate::core::trip::card();
+                 let settle = SettleMark::new(&self.failure.loss.flights);
+@@ -3185,4 +3201,119 @@ mod tests {
+         let unfilled = vec![0x11; READ.to_usize()];
+         assert_eq!(bytes(&out), unfilled, "the copy read before the fills");
+     }
++
++    /// On the GPU the test holds, a writer its queue holds back for room on the device's
++    /// `VkQueue` is scheduled before it is submitted, and work another queue commits then may
++    /// pass it (rt's README, "Queues, command buffers and events"); its submitted handler runs
++    /// only once it is submitted, and work committed after that, on any queue, reads what it
++    /// wrote, which is what reims-vgpu's present path rests on when it shows a surface once its
++    /// writers are submitted (`PresentQueue::submitted`). The writer's queue, new, keeps two
++    /// submissions in flight: two command buffers of 8 GiB of copies within a Private buffer go
++    /// first, and the writer, a fill of a Shared buffer, waits behind them. Once its submitted
++    /// handler has run, an unshared queue, the window sink's kind, copies the buffer out, and
++    /// reads the fill.
++    #[test]
++    fn work_committed_after_a_writer_is_submitted_reads_it_on_vulkan() {
++        use crate::core::num::ToUsize as _;
++        const HALF: u64 = 64 << 20;
++        const READ: u64 = 4096;
++        fn copy<'a>(
++            (from, from_at): (&'a RtObj<RtBuffer>, u64),
++            (to, to_at): (&'a RtObj<RtBuffer>, u64),
++            size: u64,
++        ) -> BlitCmd<'a, RtPlatform> {
++            BlitCmd::CopyBufferToBuffer {
++                source_buffer: Some(from),
++                source_offset: from_at,
++                destination_buffer: Some(to),
++                destination_offset: to_at,
++                size,
++            }
++        }
++        let platform = RtPlatform::new();
++        let device = (platform.system_default_device()).expect("an rt device on the GPU it holds");
++        let on = OnFault::Return;
++        let made = |queue: &RtObj<RtQueue>| {
++            let made = queue.command_buffer(on).expect("never a raise");
++            made.expect("a command buffer")
++        };
++        let buffer = |length: u64, options: u64| {
++            let made = device.new_buffer_of_length(on, length, options);
++            made.expect("never a raise").expect("a buffer")
++        };
++        let encode = |made: &RtObj<RtCommandBuffer>, cmds: Vec<BlitCmd<'_, RtPlatform>>| {
++            let encoder = made.blit_encoder(on).expect("never a raise");
++            let encoder = encoder.expect("a blit encoder");
++            for cmd in cmds {
++                assert_eq!(
++                    encoder.encode(on, cmd),
++                    Ok(crate::core::platform::Encoded::RECORDED)
++                );
++            }
++            assert_eq!(
++                encoder.encode(on, BlitCmd::EndEncoding),
++                Ok(crate::core::platform::Encoded::RECORDED)
++            );
++        };
++        let (slow, written, out) = (buffer(2 * HALF, 0x20), buffer(READ, 0), buffer(READ, 0));
++        // SAFETY: a Shared buffer's contents are mapped, `READ` bytes long.
++        let bytes = |buffer: &RtObj<RtBuffer>| unsafe {
++            std::slice::from_raw_parts(buffer.contents().as_ptr::<u8>(), READ.to_usize()).to_vec()
++        };
++        // SAFETY: as `bytes`'s; no command buffer uses `written` yet.
++        unsafe { std::ptr::write_bytes(written.contents().as_ptr::<u8>(), 0x11, READ.to_usize()) };
++
++        let producer = device.new_command_queue().expect("a queue");
++        let busy = [0, 1].map(|_| {
++            let busy = made(&producer);
++            let cmds = (0..128u64)
++                .map(|n| copy((&slow, n % 2 * HALF), (&slow, (n + 1) % 2 * HALF), HALF))
++                .collect();
++            encode(&busy, cmds);
++            assert_eq!(busy.commit(on), Ok(()));
++            busy
++        });
++        let writer = made(&producer);
++        let range = NsRange::new(0, READ);
++        encode(
++            &writer,
++            vec![BlitCmd::FillBuffer {
++                buffer: &written,
++                range,
++                value: 0xab,
++            }],
++        );
++        let (scheduled, was_scheduled) = std::sync::mpsc::channel();
++        let note = Box::new(move || scheduled.send(()).expect("the test waits"));
++        assert_eq!(writer.add_scheduled_handler(on, note), Ok(()));
++        let (submitted, was_submitted) = std::sync::mpsc::channel();
++        let note = Box::new(move || submitted.send(()).expect("the test waits"));
++        assert_eq!(writer.add_submitted_handler(on, note), Ok(()));
++        assert_eq!(writer.commit(on), Ok(()));
++        let patience = std::time::Duration::from_secs(60);
++        was_scheduled
++            .recv_timeout(patience)
++            .expect("the writer scheduled");
++        was_submitted
++            .recv_timeout(patience)
++            .expect("the writer submitted");
++
++        let sink = device
++            .new_command_queue_unshared()
++            .expect("an unshared queue");
++        let reader = made(&sink);
++        encode(&reader, vec![copy((&written, 0), (&out, 0), READ)]);
++        assert_eq!(reader.commit(on), Ok(()));
++        for each in busy.iter().chain([&writer, &reader]) {
++            assert_eq!(each.wait_until_completed(on), Ok(()));
++            assert_eq!(each.status(), CommandBufferStatus::COMPLETED);
++        }
++        let read = bytes(&out);
++        let filled = read.iter().filter(|&&byte| byte == 0xab).count();
++        assert_eq!(
++            filled,
++            read.len(),
++            "the copy read the fill: {filled} of its bytes"
++        );
++    }
+ }
+diff --git a/crates/reims-vgpu/src/graphics.rs b/crates/reims-vgpu/src/graphics.rs
+index 634acac3ea8d7fa0804bb2ddbb2ba536d7070ed7..56cda1d1360742cad94f1854b7f517c72789569d 100644
+--- a/crates/reims-vgpu/src/graphics.rs
++++ b/crates/reims-vgpu/src/graphics.rs
+@@ -63,12 +63,15 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+ use std::sync::{Arc, OnceLock, Weak};
+ use std::time::{Duration, Instant};
+ 
++use reims_vgpu_vulkan::core::platform::event::SharedEvent as _;
++
+ use metal2vulkan_runtime::host_time;
+ use parking_lot::lock_api::ArcRwLockReadGuard;
+ use parking_lot::{RawRwLock, RwLock};
+ use reims_vgpu_graphics::clock::runtime;
+ use reims_vgpu_graphics::ops::RgfxCommandBuffer;
+ use reims_vgpu_graphics::region::Region;
++use reims_vgpu_graphics::wire::RgfxPresentSurfaceWait;
+ use reims_vgpu_graphics::wire::{
+     RGFX_CMD_ARGUMENT_LAYOUT, RGFX_CMD_BUFFER_OVER_PAGES, RGFX_CMD_COMMAND_BUFFER,
+     RGFX_CMD_COMPUTE_PIPELINE_CREATE, RGFX_CMD_DYNAMIC_LIBRARY_CREATE,
+@@ -4996,6 +4999,19 @@ impl<P: ApiPlatform> GraphicsControl<P> {
+                 };
+                 // Its walk makes, at its first dispatch, the shapes no compile thread took.
+                 decoder.make_at_first_dispatch(prepass.as_ref().map(Prepass::untaken));
++                // Submitted to the GPU, holding no video op: the window's draws submitted from
++                // then run after it, so the presents it writes for may be shown ([`present`]'s
++                // doc). Only where it is committed with no error.
++                if let (Some(queue), Ok(Ok(_))) = (poster.queue_obj_id(), &begun)
++                    && !decoder.walks_video()
++                {
++                    let (presents, seqno) =
++                        (Arc::clone(&control.presents), message_identity(&message).1);
++                    let poster = poster.clone();
++                    decoder.when_submitted(Box::new(move |signals| {
++                        presents.submitted(queue, seqno, &poster, signals)
++                    }));
++                }
+                 let outcome = match begun {
+                     Ok(Ok(begun)) => {
+                         refusing(|| decoder.finish_command_buffer(&control.device, &message, begun))
+@@ -6164,12 +6180,15 @@ impl<P: ApiPlatform> GraphicsControl<P> {
+     /// ([`ColorStaging::take`]), answering once its window shows it; answered invalid at once,
+     /// with nothing changed and the colour still staged, where the decoder holds no texture over
+     /// it, counted ([`PRESENT_SURFACE_NO_TEXTURE`]), or the device has no such display (which the
+-    /// device never hands on).
++    /// device never hands on). `wait`, the frame's signal, holds it too until a command buffer
++    /// that signals it is submitted, the event reaches it, or its timeout passes
++    /// ([`present::SignalWait`]).
+     fn present_surface(
+         &self,
+         display: usize,
+         iosurface_id: u32,
+         generation: Option<u64>,
++        wait: Option<RgfxPresentSurfaceWait>,
+         answer: PresentAnswer,
+     ) {
+         let (Some(presented), Some(staging)) =
+@@ -6181,7 +6200,7 @@ impl<P: ApiPlatform> GraphicsControl<P> {
+         if iosurface_id == 0 {
+             let color = staging.lock().take();
+             self.presents
+-                .present(display, 0, None, color, answer, Vec::new(), None);
++                .present(display, 0, None, color, answer, Vec::new(), None, None);
+             return;
+         }
+         let decoder = self.decoder();
+@@ -6200,6 +6219,7 @@ impl<P: ApiPlatform> GraphicsControl<P> {
+             })
+         });
+         let found = decoder.surface_present(iosurface_id);
++        let signal = wait.and_then(|wait| self.signal_wait(&decoder, presented, wait));
+         drop(decoder);
+         match found {
+             Some(SurfacePresent {
+@@ -6224,6 +6244,7 @@ impl<P: ApiPlatform> GraphicsControl<P> {
+                     shown.hold.answers.lock().copied = Some(answer.android_copy_notice());
+                 }
+                 let color = staging.lock().take();
++                let until = signal.as_ref().map(|signal| signal.until);
+                 self.presents.present(
+                     display,
+                     iosurface_id,
+@@ -6232,7 +6253,13 @@ impl<P: ApiPlatform> GraphicsControl<P> {
+                     answer,
+                     writers,
+                     fill,
++                    signal,
+                 );
++                // After the present is queued: its deadline is dropped once no present waits
++                // for its frame's signal.
++                if let Some(until) = until {
++                    self.presents.signal_deadline(until);
++                }
+             }
+             None => {
+                 present_without_texture(display, iosurface_id);
+@@ -6241,6 +6268,52 @@ impl<P: ApiPlatform> GraphicsControl<P> {
+         }
+     }
+ 
++    /// A present's wait for its frame's signal `wait`, where its event is a live shared event of
++    /// the display's another id holds too and has not reached the value: the presents are looked
++    /// at again as the event reaches it, and at its deadline, `wait`'s timeout from now on
++    /// `presented`'s clock, once the caller has queued the present
++    /// ([`PresentQueue::signal_deadline`]).
++    fn signal_wait(
++        &self,
++        decoder: &GraphicsDecoder<P>,
++        presented: &Presented<P>,
++        wait: RgfxPresentSurfaceWait,
++    ) -> Option<present::SignalWait> {
++        let (submitted, event) = decoder.present_signal(wait.event_obj_id)?;
++        if event.signaled_value() >= wait.value {
++            return None;
++        }
++        let until = presented
++            .answers
++            .now()
++            .saturating_add(Duration::from_millis(u64::from(wait.timeout_ms)));
++        let presents = Arc::downgrade(&self.presents);
++        let reached = Arc::new(AtomicBool::new(false));
++        let seen = Arc::clone(&reached);
++        let watched = decoder.when_reached(
++            &event,
++            wait.value,
++            Box::new(move || {
++                seen.store(true, Ordering::Release);
++                if let Some(presents) = presents.upgrade() {
++                    presents.signal_moved();
++                }
++            }),
++        );
++        if let Err(raise) = watched {
++            log::warn!(
++                target: "reims_vgpu::graphics", kind:% = raise;
++                "a present's frame signal was not watched ({raise:?}): it waits for its deadline"
++            );
++        }
++        Some(present::SignalWait {
++            submitted,
++            value: wait.value,
++            reached,
++            until,
++        })
++    }
++
+     /// A present that keeps what display `display` shows (`RGFX_PRESENT_KEEP`), with the colour
+     /// stages staged for it since its last present, after its presents before it, answered once
+     /// its window shows it; at once where the device has no such display (which the device never
+@@ -6430,11 +6503,12 @@ impl<P: ApiPlatform> Host for CallbackHost<P> {
+         display: u32,
+         iosurface_id: u32,
+         generation: Option<u64>,
++        wait: Option<RgfxPresentSurfaceWait>,
+         answer: PresentAnswer,
+     ) {
+         stepped(|| {
+             self.control
+-                .present_surface(display as usize, iosurface_id, generation, answer);
++                .present_surface(display as usize, iosurface_id, generation, wait, answer);
+         });
+     }
+ 
+diff --git a/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs b/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs
+index 54d9324e3b5992dfb76ca6ea9ad8c66a63754c99..063597ca7c84a39e2ed2d80158a2cc572f66db26 100644
+--- a/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs
++++ b/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs
+@@ -166,6 +166,7 @@ use reims_vgpu_vulkan::core::sync::Mutex;
+ use zerocopy::{FromBytes, IntoBytes};
+ 
+ use super::super::completion::{cb_complete, cb_failed, cb_refused_named, cb_unlanded};
++use super::super::present::SharedSignal;
+ use super::super::{present, rt_now};
+ use super::commit_order::Until;
+ use super::completions::{CompletionTurn, Completions, Post};
+@@ -2671,6 +2672,10 @@ impl<P: Platform> GraphicsDecoder<P> {
+                 cb.add_submission_handler(ON, submission)?;
+             }
+             cb.add_completion_seen_handler(ON, leaving(handler, in_flight.commits()))?;
++            if let Some(then) = self.when_submitted.take() {
++                let signals = self.shared_signals.take();
++                cb.add_submitted_handler(ON, Box::new(move || then(signals)))?;
++            }
+             if let Some(order_hold) = &order_hold {
+                 order_hold.queue.fetch_add(1, Ordering::AcqRel);
+             }
+@@ -3307,6 +3312,12 @@ impl<P: Platform> GraphicsDecoder<P> {
+         op: RgfxOpEvent,
+         mid: bool,
+     ) -> RaiseResult<()> {
++        if let Some(submitted) = self.shared.shares.submitted_of(op.event_obj_id) {
++            self.shared_signals.borrow_mut().push(SharedSignal {
++                submitted,
++                value: op.value,
++            });
++        }
+         let fan_out: Arc<dyn FanOut> = self.shared.shares.clone();
+         let signals = events.signals.signals(self.sinks.signal.as_ref(), &fan_out);
+         let at = signals.push(op.event_obj_id, op.value);
+diff --git a/crates/reims-vgpu/src/graphics/decode/mod.rs b/crates/reims-vgpu/src/graphics/decode/mod.rs
+index 358c530ddb0d013ede214bd67e4c08e8c2bf49ec..8dfb6b082954efd2918ae4f3bac1c302230fe6e1 100644
+--- a/crates/reims-vgpu/src/graphics/decode/mod.rs
++++ b/crates/reims-vgpu/src/graphics/decode/mod.rs
+@@ -105,6 +105,7 @@ use std::ptr::NonNull;
+ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+ use std::sync::{Arc, OnceLock, Weak};
+ 
++use super::present::SharedSignal;
+ use crate::pool::{BlockId, PoolLedger, PrivateBlocks};
+ use reims_vgpu_graphics::region::Region;
+ use reims_vgpu_graphics::wire::{
+@@ -1664,6 +1665,13 @@ pub struct GraphicsDecoder<P: Platform> {
+     /// Whether the command buffer being begun or walked holds a video op, from its begin's parse;
+     /// false between messages: what its queue's prepared mark takes ([`Self::note_prepared`]).
+     walks_video: Cell<bool>,
++    /// Run once the command buffer being walked is submitted to the GPU, where it is committed
++    /// (the platform's submitted handler, [`Self::when_submitted`]), given its signals of shared
++    /// events that other processes hold too (`shared_signals`); none between messages.
++    when_submitted: Cell<Option<Box<dyn FnOnce(Vec<SharedSignal>) + Send>>>,
++    /// The command buffer being walked's signals of shared events other ids hold too, in stream
++    /// order, for [`Self::when_submitted`]; none between messages.
++    shared_signals: RefCell<Vec<SharedSignal>>,
+     /// The uses of device caches counted when the command buffer being walked was begun
+     /// ([`surface_cache::Begin::counted`]), from its walk's start; `u64::MAX` between messages:
+     /// the host's video's waits on the CPU wait for no copy of a cache asked after it
+@@ -2019,6 +2027,8 @@ impl<P: Platform> GraphicsDecoder<P> {
+             posted_at_doorbell: Cell::new(false),
+             walk_queue: Cell::new(0),
+             walks_video: Cell::new(false),
++            when_submitted: Cell::new(None),
++            shared_signals: RefCell::new(Vec::new()),
+             walk_counted: Cell::new(u64::MAX),
+             scheduled_at_doorbell: Cell::new(false),
+             drain: RefCell::new(None),
+@@ -2069,6 +2079,45 @@ impl<P: Platform> GraphicsDecoder<P> {
+         Decoders(Arc::clone(&self.shared))
+     }
+ 
++    /// Whether the command buffer being walked holds a video op, from its begin's parse: the work
++    /// its walk hands off to the host's video runs off rt's queue.
++    pub(crate) fn walks_video(&self) -> bool {
++        self.walks_video.get()
++    }
++
++    /// `then` runs once the command buffer being walked is submitted to the GPU, every command of
++    /// it ahead of what the platform submits after (the platform's submitted handler): where its
++    /// commit is made, and never where it is not.
++    pub(crate) fn when_submitted(&self, then: Box<dyn FnOnce(Vec<SharedSignal>) + Send>) {
++        self.when_submitted.set(Some(then));
++    }
++
++    /// `block` runs once shared event `event` reaches `value`, on the device's listener, or at
++    /// once where it has.
++    pub(crate) fn when_reached(
++        &self,
++        event: &P::SharedEvent,
++        value: u64,
++        block: Box<dyn FnOnce() + Send>,
++    ) -> RaiseResult<()> {
++        event.notify_listener(self.shared.listener(), value, block)
++    }
++
++    /// Shared event `obj_id` of the host's display, as a present's frame's signal waits on it
++    /// ([`super::present::SignalWait`]): its share's submitted value and the event, where it is a
++    /// live shared event another id holds too.
++    pub(crate) fn present_signal(&self, obj_id: u64) -> Option<(Arc<AtomicU64>, P::SharedEvent)> {
++        let share = self.shared.shares.submitted_of(obj_id)?;
++        let event = self
++            .context_state(context_of(obj_id))?
++            .with_live(obj_id, |entry| match &entry.handle {
++                ObjHandle::SharedEvent(event) => Some(event.clone_ref()),
++                _ => None,
++            })
++            .flatten()?;
++        Some((share, event))
++    }
++
+     /// Ends the message carried out on this handle: what it named is let go of, and its place in
+     /// the commit order given back.
+     pub(crate) fn end_message(&mut self) {
+@@ -2086,6 +2135,8 @@ impl<P: Platform> GraphicsDecoder<P> {
+         self.posted_at_doorbell.set(false);
+         self.walk_queue.set(0);
+         self.walks_video.set(false);
++        self.when_submitted.set(None);
++        self.shared_signals.get_mut().clear();
+         self.walk_counted.set(u64::MAX);
+         self.scheduled_at_doorbell.set(false);
+         self.drain.get_mut().take();
+diff --git a/crates/reims-vgpu/src/graphics/decode/shares.rs b/crates/reims-vgpu/src/graphics/decode/shares.rs
+index d7333be6534d0ba739e4104940ceb79d625fa235..78a330848de03046e5c013b1e68325562cd77cd2 100644
+--- a/crates/reims-vgpu/src/graphics/decode/shares.rs
++++ b/crates/reims-vgpu/src/graphics/decode/shares.rs
+@@ -36,7 +36,7 @@
+ use std::collections::{HashMap, HashSet};
+ use std::mem::size_of;
+ use std::sync::Arc;
+-use std::sync::atomic::{AtomicUsize, Ordering};
++use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+ use std::time::Duration;
+ 
+ use reims_vgpu_graphics::wire::{
+@@ -98,6 +98,10 @@ struct Share<P: Platform> {
+     /// A context closed while it held the event and another hold was left: its value was not set
+     /// past every value then, so the last hold's going sets it.
+     released_late: bool,
++    /// The highest value a command buffer submitted to the GPU signals the event to
++    /// (`present`'s frame signal): the share's own, so it goes with the share and the presents
++    /// that wait on it.
++    submitted: Arc<AtomicU64>,
+ }
+ 
+ impl<P: Platform> Share<P> {
+@@ -188,6 +192,7 @@ impl<P: Platform> Shares<P> {
+                         holders: Vec::new(),
+                         names: Vec::new(),
+                         released_late: false,
++                        submitted: Arc::default(),
+                     },
+                 );
+                 state.by_obj.insert(obj_id, number);
+@@ -314,6 +319,18 @@ impl<P: Platform> Shares<P> {
+         self.reached(obj_id, value);
+     }
+ 
++    /// The submitted value of the share `obj_id` holds, where it holds one: the one word every
++    /// holder's id of one host event reaches (`present`'s frame signal). Read with no lock where
++    /// no event is shared.
++    pub(crate) fn submitted_of(&self, obj_id: u64) -> Option<Arc<AtomicU64>> {
++        if self.held.load(Ordering::Acquire) == 0 {
++            return None;
++        }
++        let state = self.state.lock();
++        let share = state.shares.get(state.by_obj.get(&obj_id)?)?;
++        Some(Arc::clone(&share.submitted))
++    }
++
+     /// Whether `obj_id` holds a named event (the tests' look).
+     #[cfg(test)]
+     pub(crate) fn holds(&self, obj_id: u64) -> bool {
+@@ -631,6 +648,29 @@ mod tests {
+         );
+     }
+ 
++    /// Every holder's id of an event reaches one submitted value, another event's another, and
++    /// the value goes with its share: nothing of a share forgotten is kept.
++    #[test]
++    fn a_share_s_submitted_value_is_its_holders_and_goes_with_it() {
++        let shares = Shares::<FakePlatform>::default();
++        assert!(shares.submitted_of(A).is_none(), "no event is shared");
++        shares.name(A, &event(), 5, sink().0);
++        assert!(shares.import(B, 5, sink().0, |_| 0).is_some());
++        shares.name(C, &event(), 6, sink().0);
++        let of_a = shares.submitted_of(A).unwrap();
++        of_a.fetch_max(3, Ordering::AcqRel);
++        assert_eq!(shares.submitted_of(B).unwrap().load(Ordering::Acquire), 3);
++        assert_eq!(shares.submitted_of(C).unwrap().load(Ordering::Acquire), 0);
++        let kept = Arc::downgrade(&of_a);
++        drop(of_a);
++        drop(shares.forget(A));
++        drop(shares.forget(B));
++        assert!(kept.upgrade().is_some(), "the name holds the share");
++        drop(shares.unname(5));
++        assert!(kept.upgrade().is_none(), "the value went with its share");
++        assert!(shares.submitted_of(A).is_none());
++    }
++
+     /// A name holds its event as a holder does: with every holder gone the name still makes an
+     /// event of it, as a Mac's port does, and its unname, the last hold's going, forgets it, so a
+     /// later import finds none. An event of one holder posts nothing.
+diff --git a/crates/reims-vgpu/src/graphics/present.rs b/crates/reims-vgpu/src/graphics/present.rs
+index 714a6ed37ca341a4c9824c03d88552f1a7a53c45..addc9efbc0d6ba22697d3aff316cc0f6c2b65a17 100644
+--- a/crates/reims-vgpu/src/graphics/present.rs
++++ b/crates/reims-vgpu/src/graphics/present.rs
+@@ -16,9 +16,43 @@
+ //! decoder make its handle. A writer naming a queue the host does not hold (never made, destroyed,
+ //! closed, or ended by the device's reset) holds nothing.
+ //!
++//! A writer rt has submitted to the GPU counts as finished too ([`PresentQueue::submitted`]): once
++//! every command of it has passed `vkQueueSubmit2` (rt's submitted handler), each submission after
++//! it on the device's one `VkQueue`, the window's draws among them, runs after it, each segment
++//! ended by a global memory barrier, so a window draw submitted later reads what the writer drew.
++//! A commit does not tell that point, nor does a scheduling: rt holds a queue's command buffers
++//! back while the queue has no room on the `VkQueue` (or at an event wait), scheduled, and
++//! another queue's command buffer committed after them, the window's draw among them, may be
++//! submitted first (rt's README, "Queues, command buffers and events"). The present is then shown
++//! while its frame still renders, and its copy waits on the GPU rather than on the host's
++//! completion handler: waiting for the `CB_COMPLETE` held each frame for the render, the
++//! handler's thread and the window's thread in turn, which a Pixel 10 Pro (a PowerVR whose clock
++//! its governor keeps low on light work) paid as an 11.6 ms median from the compositor's swap to
++//! the window's copy where 4.7 ms are left, and as 15.9% of a Home Screen drag's frames past
++//! 16 ms where 11.8% are left, 108.6 frames a second against 111.7 (**measured** 2026-12-17, the
++//! present at its writers' submission against waiting for their completion). A buffer that
++//! holds a video op does not count at its submission: the work its walk hands off to the host's
++//! video runs off rt's queue, so it counts once finished.
++//!
++//! **The frame's signal.** A writer names itself in the copy's writers only once its buffer is
++//! scheduled: a buffer rt holds back at an event wait, or behind one it holds, is named later,
++//! and the guest's `CB_SUBMITTED` may come before (the host posts both from one handler, which
++//! the guest's commit-and-wait-until-submitted may pass first). The compositor's swap, which
++//! follows, then reaches the present before its writer is named, and the present showed the
++//! surface's last frame. So a present may carry the shared event value the compositor's frame
++//! signals ([`SignalWait`], `RgfxPresentSurfaceWait`): it waits too for a command buffer that
++//! signals that event to the value or past it to be submitted to the GPU
++//! ([`PresentQueue::submitted`]'s `signals`; the window's draw submitted after it runs after
++//! it, as for a writer), or for the event to reach the value, whichever comes first. The event is
++//! one shared across processes, the compositor's and the host's display's ids of one host event
++//! ([`super::decode`]'s shares): the signal is known by its share. A compositor that died with
++//! its frame unsignalled would hold the display for good, so the wait has a deadline, the
++//! swap's own wait's, past which the present waits only for its writers
++//! ([`PresentQueue::signal_deadline`]).
++//!
+ //! A present whose writers have all finished, with none before it waiting, is shown at once; the
+-//! others wait in order, and each `CB_COMPLETE` shows those at the front that are ready, so a
+-//! present never overtakes one made before it. Each display's presents keep their own order: on
++//! others wait in order, and each submission or `CB_COMPLETE` shows those at the front that are ready,
++//! so a present never overtakes one made before it. Each display's presents keep their own order: on
+ //! a device of several displays a present of one display never waits for another's. A process publishes a buffer on its queue's ring
+ //! before it names it a writer, so a writer whose seqno is past every seqno its queue's ring has
+ //! published when the present comes names no buffer, and holds nothing: a seqno the guest wrote
+@@ -117,7 +151,8 @@
+ 
+ use std::collections::{BTreeSet, HashMap, VecDeque};
+ use std::fmt::Write as _;
+-use std::sync::Arc;
++use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
++use std::sync::{Arc, Weak};
+ use std::time::Duration;
+ 
+ use reims_vgpu_graphics::wire::{RGFX_CONTEXT_OBJ_ID_SHIFT, RGFX_STATUS_OK, RgfxSurfaceWriter};
+@@ -125,7 +160,7 @@ use reims_vgpu_graphics::{CompletionPoster, PresentAnswer};
+ use reims_vgpu_vulkan::core::num::{ToU64 as _, ToUsize as _};
+ use reims_vgpu_vulkan::core::platform::Platform;
+ use reims_vgpu_vulkan::core::platform::os::clock::MonoTime;
+-use reims_vgpu_vulkan::core::sync::Mutex;
++use reims_vgpu_vulkan::core::sync::{Condvar, Mutex, MutexGuard};
+ 
+ use super::color::ColorChange;
+ use super::compile::Now;
+@@ -140,6 +175,8 @@ pub(crate) struct PresentQueue<P: Platform> {
+     /// The queues' progress and the presents waiting, under one lock, so a completion and a
+     /// present never miss each other.
+     state: Mutex<State<P>>,
++    /// The signal waits' deadlines.
++    deadlines: Arc<Deadlines>,
+ }
+ 
+ /// [`PresentQueue`]'s state.
+@@ -148,6 +185,11 @@ struct State<P: Platform> {
+     /// queue's order, each after those of the buffers before it ([`PresentQueue::finished`]),
+     /// so every buffer at or below it has finished.
+     finished: HashMap<u64, u64>,
++    /// By queue id: the seqnos past `finished`'s whose buffer, holding no video op, rt has
++    /// submitted to the GPU ([`PresentQueue::submitted`]): the window's draws submitted after it
++    /// run after it, so each counts as finished for the presents. They go as `finished` passes
++    /// them, or with their queue.
++    submitted: HashMap<u64, BTreeSet<u64>>,
+     /// By queue id: the seqnos past `finished`'s whose failure the host posted at once, ahead of
+     /// buffers before them that may still run ([`PresentQueue::failed_at_once`]): each is
+     /// finished, and says nothing of the buffers before it. They go as `finished` passes them, or
+@@ -175,6 +217,8 @@ struct Waiting<P: Platform> {
+     writers: Vec<RgfxSurfaceWriter>,
+     /// The fill of its surface's device cache it waits for, where it asked one.
+     fill: Option<FillWait>,
++    /// The frame's signal it waits for, where it carries one.
++    signal: Option<SignalWait>,
+     /// When it was taken.
+     taken: Taken,
+     /// Its writer that finished last after its take, for its late-show line, where that line is
+@@ -184,6 +228,65 @@ struct Waiting<P: Platform> {
+     fill_done: Option<MonoTime>,
+ }
+ 
++/// A present's wait for its frame's signal (the module doc, "The frame's signal").
++pub(crate) struct SignalWait {
++    /// The highest value a command buffer submitted to the GPU signals the event to, holding no
++    /// video op ([`PresentQueue::submitted`]): its share's own word, which goes with the share.
++    pub(crate) submitted: Arc<AtomicU64>,
++    /// The value the frame signals.
++    pub(crate) value: u64,
++    /// Set once the event has reached the value, by its listener: the presents' lock reads no
++    /// event, which on rt may wait and sync memory.
++    pub(crate) reached: Arc<AtomicBool>,
++    /// Past it the present waits for its writers only.
++    pub(crate) until: MonoTime,
++}
++
++/// A shared event signal of a command buffer, for [`PresentQueue::submitted`]: its share's
++/// submitted value, and the value it signals.
++pub(crate) struct SharedSignal {
++    pub(crate) submitted: Arc<AtomicU64>,
++    pub(crate) value: u64,
++}
++
++/// Whether the present's signal wait `s` holds it no more: a buffer submitted signals its event
++/// to the value or past, the event has reached it, or its deadline passed by `now`.
++fn signal_done(s: &SignalWait, now: Option<MonoTime>) -> bool {
++    s.submitted.load(Ordering::Acquire) >= s.value
++        || s.reached.load(Ordering::Acquire)
++        || now.is_some_and(|now| now >= s.until)
++}
++
++/// The deadlines of the presents' signal waits, which a thread of their own wakes the queue at
++/// ([`PresentQueue::signal_deadline`]): cleared once no present waits for its frame's signal, so
++/// a frame shown before its deadline wakes nothing. Taken with the presents' state held, never
++/// the reverse.
++#[derive(Default)]
++struct Deadlines {
++    /// The deadlines not yet passed, and whether the thread is running.
++    at: Mutex<(Vec<MonoTime>, bool)>,
++    changed: Condvar,
++}
++
++/// The name of the thread that wakes the presents at their signal waits' deadlines.
++const DEADLINE_THREAD: &str = "reims-vgpu.present-deadlines";
++
++/// Whether the writer `w` holds its present no more: its queue has finished through it, rt
++/// submitted it to the GPU holding no video op (`submitted`), or its failure was posted at once
++/// (`apart`).
++fn written(
++    finished: &HashMap<u64, u64>,
++    submitted: &HashMap<u64, BTreeSet<u64>>,
++    apart: &HashMap<u64, BTreeSet<u64>>,
++    w: &RgfxSurfaceWriter,
++) -> bool {
++    let queue = &w.queue_obj_id;
++    (finished.get(queue)).is_some_and(|&done| done >= w.seqno)
++        || [submitted, apart]
++            .iter()
++            .any(|seqnos| seqnos.get(queue).is_some_and(|s| s.contains(&w.seqno)))
++}
++
+ impl<P: Platform> PresentQueue<P> {
+     /// The presents of the displays `presented` shows, display `i` by `presented[i]`.
+     pub(crate) fn new(presented: Vec<Arc<Presented<P>>>) -> Self {
+@@ -192,11 +295,13 @@ impl<P: Platform> PresentQueue<P> {
+             presented,
+             state: Mutex::new(State {
+                 finished: HashMap::new(),
++                submitted: HashMap::new(),
+                 apart: HashMap::new(),
+                 waiting,
+                 queues: HashMap::new(),
+                 late: Late::default(),
+             }),
++            deadlines: Arc::default(),
+         }
+     }
+ 
+@@ -235,6 +340,41 @@ impl<P: Platform> PresentQueue<P> {
+         seen.push_back((seqno, now));
+     }
+ 
++    /// The command buffer at `seqno` of queue `queue`, which holds no video op and signals the
++    /// shared events `signals`, is submitted to the GPU now, posted through `poster`: a present it
++    /// writes for, or whose frame's signal it is, may be shown, its window draw submitted after it
++    /// and so running after it (the module doc). On rt's submit thread, from its submitted
++    /// handler: it waits for nothing but the presents' lock. A buffer of a queue the device's
++    /// reset ended counts for nothing, as in [`Self::finished`].
++    pub(crate) fn submitted(
++        &self,
++        queue: u64,
++        seqno: u64,
++        poster: &CompletionPoster,
++        signals: Vec<SharedSignal>,
++    ) {
++        let mut state = self.state.lock();
++        if poster.stale() {
++            return;
++        }
++        // The most each share was signalled to, in the share's own word, under the presents'
++        // lock so a present taken meanwhile sees it: no event is read on this thread.
++        for SharedSignal { submitted, value } in signals {
++            submitted.fetch_max(value, Ordering::AcqRel);
++        }
++        if !(state.finished)
++            .get(&queue)
++            .is_some_and(|&done| done >= seqno)
++        {
++            state.submitted.entry(queue).or_default().insert(seqno);
++        }
++        if state.waits() {
++            let gone = self.show_ready(&mut state);
++            drop(state);
++            drop(gone);
++        }
++    }
++
+     /// The command buffer at `seqno` of queue `queue`, whose walk began at `walked`, is committed
+     /// to rt now: where the late-show lines are on, both are kept until it finishes, for the line
+     /// of a present it is the last writer of (the module doc).
+@@ -302,6 +442,7 @@ impl<P: Platform> PresentQueue<P> {
+         answer: PresentAnswer,
+         writers: Vec<RgfxSurfaceWriter>,
+         fill: Option<FillWait>,
++        signal: Option<SignalWait>,
+     ) {
+         let Some(presented) = self.presented.get(display) else {
+             return;
+@@ -316,6 +457,7 @@ impl<P: Platform> PresentQueue<P> {
+                 answer,
+                 writers,
+                 fill,
++                signal,
+                 taken,
+                 last: None,
+                 fill_done: None,
+@@ -344,6 +486,7 @@ impl<P: Platform> PresentQueue<P> {
+                 answer,
+                 writers: Vec::new(),
+                 fill: None,
++                signal: None,
+                 taken,
+                 last: None,
+                 fill_done: None,
+@@ -367,6 +510,41 @@ impl<P: Platform> PresentQueue<P> {
+         drop(gone);
+     }
+ 
++    /// A present's signal wait passes its deadline at `until`: the queue looks at its presents
++    /// again then, on a thread of the deadlines' own, started at the first and gone once none
++    /// was asked for a while.
++    pub(crate) fn signal_deadline(self: &Arc<Self>, until: MonoTime) {
++        let mut at = self.deadlines.at.lock();
++        at.0.push(until);
++        self.deadlines.changed.notify_one();
++        if at.1 {
++            return;
++        }
++        let (queue, deadlines) = (Arc::downgrade(self), Arc::clone(&self.deadlines));
++        let spawned = std::thread::Builder::new()
++            .name(DEADLINE_THREAD.into())
++            .spawn(move || run_deadlines(&queue, &deadlines));
++        match spawned {
++            Ok(_) => at.1 = true,
++            Err(error) => log::warn!(
++                target: "reims_vgpu::graphics", kind:% = "thread";
++                "the presents' deadline thread was not started ({error}): a present whose frame's \
++                 signal never comes waits for it"
++            ),
++        }
++    }
++
++    /// A frame's signal may have come (its event reached the value, or a deadline passed): the
++    /// presents at the front waiting for nothing more are shown.
++    pub(crate) fn signal_moved(&self) {
++        let mut state = self.state.lock();
++        if state.waits() {
++            let gone = self.show_ready(&mut state);
++            drop(state);
++            drop(gone);
++        }
++    }
++
+     /// A fill of a device cache finished: the presents at the front waiting for nothing more are
+     /// shown. Where the late-show lines are on, each present whose fill is done is seen so now,
+     /// where it was not before.
+@@ -432,10 +610,13 @@ impl<P: Platform> PresentQueue<P> {
+                 }
+             }
+         }
+-        if let Some(apart) = state.apart.get_mut(&queue) {
+-            apart.retain(|&s| s > done);
+-            if apart.is_empty() {
+-                state.apart.remove(&queue);
++        let held = &mut *state;
++        for seqnos in [&mut held.apart, &mut held.submitted] {
++            if let Some(past) = seqnos.get_mut(&queue) {
++                past.retain(|&s| s > done);
++                if past.is_empty() {
++                    seqnos.remove(&queue);
++                }
+             }
+         }
+         if state.waits() {
+@@ -550,6 +731,7 @@ impl<P: Platform> PresentQueue<P> {
+         let waiting = {
+             let mut state = self.state.lock();
+             state.finished.clear();
++            state.submitted.clear();
+             state.apart.clear();
+             state.queues.clear();
+             state.late = Late::default();
+@@ -573,6 +755,7 @@ impl<P: Platform> PresentQueue<P> {
+     fn forget(&self, gone: impl Fn(u64) -> bool) {
+         let mut state = self.state.lock();
+         state.finished.retain(|&q, _| !gone(q));
++        state.submitted.retain(|&q, _| !gone(q));
+         state.apart.retain(|&q, _| !gone(q));
+         state.late.seen.retain(|&q, _| !gone(q));
+         state.late.walks.retain(|&q, _| !gone(q));
+@@ -591,8 +774,10 @@ impl<P: Platform> PresentQueue<P> {
+     fn show_ready(&self, state: &mut State<P>) -> Vec<Arc<DisplayHold>> {
+         let mut gone = Vec::new();
+         let now = late_lines().then(|| self.now()).flatten();
++        let clock = (waiting_signal(state)).then(|| self.now()).flatten();
+         let State {
+             finished,
++            submitted,
+             apart,
+             waiting,
+             late,
+@@ -603,11 +788,8 @@ impl<P: Platform> PresentQueue<P> {
+             loop {
+                 let ready = presents.front().is_some_and(|front| {
+                     front.fill.as_ref().is_none_or(FillWait::done)
+-                        && front.writers.iter().all(|w| {
+-                            let queue = &w.queue_obj_id;
+-                            (finished.get(queue)).is_some_and(|&done| done >= w.seqno)
+-                                || (apart.get(queue)).is_some_and(|a| a.contains(&w.seqno))
+-                        })
++                        && (front.signal.as_ref()).is_none_or(|s| signal_done(s, clock))
++                        && (front.writers.iter()).all(|w| written(finished, submitted, apart, w))
+                 });
+                 if !ready {
+                     break;
+@@ -637,6 +819,11 @@ impl<P: Platform> PresentQueue<P> {
+                 gone.extend(presented.show(shown.shows, shown.color, shown.answer, shown.taken));
+             }
+         }
++        // No present waits for its frame's signal: the deadlines left wake nothing, and go, so
++        // their thread sleeps until one is asked again. The state is held, never the reverse.
++        if clock.is_some() && !waiting_signal(state) {
++            self.deadlines.at.lock().0.clear();
++        }
+         gone
+     }
+ 
+@@ -647,6 +834,46 @@ impl<P: Platform> PresentQueue<P> {
+     }
+ }
+ 
++/// How long the deadlines' thread stays with none asked before it ends.
++const DEADLINE_IDLE: Duration = Duration::from_secs(10);
++
++/// The deadlines' thread ([`PresentQueue::signal_deadline`]): wakes `queue` as each deadline
++/// passes, until the queue is gone or none was asked for [`DEADLINE_IDLE`].
++fn run_deadlines<P: Platform>(queue: &Weak<PresentQueue<P>>, deadlines: &Deadlines) {
++    let mut at = deadlines.at.lock();
++    loop {
++        let Some(present) = queue.upgrade() else {
++            at.1 = false;
++            return;
++        };
++        let Some(now) = present.now() else {
++            at.0.clear();
++            at.1 = false;
++            return;
++        };
++        let before = at.0.len();
++        at.0.retain(|&until| until > now);
++        if at.0.len() < before {
++            MutexGuard::unlocked(&mut at, || present.signal_moved());
++            continue;
++        }
++        let idle = at.0.is_empty();
++        let wait = (at.0.iter().min())
++            .map_or(DEADLINE_IDLE, |&until| until.saturating_duration_since(now));
++        drop(present);
++        // A list cleared as its presents were shown leaves the thread to idle, not to end.
++        if deadlines.changed.wait_for(&mut at, wait).timed_out() && idle && at.0.is_empty() {
++            at.1 = false;
++            return;
++        }
++    }
++}
++
++/// Whether a present of any display waits for its frame's signal.
++fn waiting_signal<P: Platform>(state: &State<P>) -> bool {
++    (state.waiting.iter().flatten()).any(|present| present.signal.is_some())
++}
++
+ impl<P: Platform> State<P> {
+     /// Whether a present of any display waits.
+     fn waits(&self) -> bool {
+@@ -1430,7 +1657,7 @@ mod tests {
+ 
+     use super::{
+         Answer, Cut, Drawing, FillSeen, Handled, LATE_LEAST, LastWriter, Late, LetGo,
+-        PresentAnswers, PresentQueue, Ran, TIMING, Taken, handled, with_handled,
++        PresentAnswers, PresentQueue, Ran, TIMING, Taken, handled, with_handled, written,
+     };
+ 
+     /// The device's grid's period, a refresh's length.
+@@ -1485,6 +1712,39 @@ mod tests {
+         Hidden,
+     }
+ 
++    /// A writer holds its present no more once its queue finished through it, once rt submitted
++    /// it to the GPU (its window draw, submitted after it, then runs after it), or once its
++    /// failure was posted at once; a submission or failure of another buffer of its queue, or of
++    /// its seqno on another queue, frees nothing.
++    #[test]
++    fn a_writer_submitted_to_the_gpu_holds_its_present_no_more() {
++        use std::collections::{BTreeSet, HashMap};
++        let w = RgfxSurfaceWriter {
++            queue_obj_id: 5,
++            seqno: 7,
++        };
++        let mut finished = HashMap::from([(5, 6)]);
++        let mut submitted: HashMap<u64, BTreeSet<u64>> =
++            HashMap::from([(5, BTreeSet::from([8])), (6, BTreeSet::from([7]))]);
++        let apart: HashMap<u64, BTreeSet<u64>> = HashMap::from([(5, BTreeSet::from([9]))]);
++        assert!(
++            !written(&finished, &submitted, &apart, &w),
++            "a later submission"
++        );
++        submitted.get_mut(&5).unwrap().insert(7);
++        assert!(
++            written(&finished, &submitted, &apart, &w),
++            "its own submission"
++        );
++        submitted.clear();
++        assert!(!written(&finished, &submitted, &apart, &w));
++        let apart = HashMap::from([(5, BTreeSet::from([7]))]);
++        assert!(written(&finished, &submitted, &apart, &w), "its failure");
++        let apart = HashMap::new();
++        finished.insert(5, 7);
++        assert!(written(&finished, &submitted, &apart, &w), "finished");
++    }
++
+     #[test]
+     fn a_single_absent_writer_is_dropped_like_multiple_absent_writers() {
+         let queue = PresentQueue::<crate::DefaultPlatform>::new(Vec::new());
+diff --git a/crates/reims-vgpu/src/graphics/tests.rs b/crates/reims-vgpu/src/graphics/tests.rs
+index 5881f76549d2726cf162835b3bed74b55366f4c4..689f99e938f351d18e9863f5797b57170a73a211 100644
+--- a/crates/reims-vgpu/src/graphics/tests.rs
++++ b/crates/reims-vgpu/src/graphics/tests.rs
+@@ -10258,8 +10258,9 @@ fn surface_and_queue(device: &GraphicsDevice<FakePlatform>) -> (Guest, QueueRing
+ }
+ 
+ /// A present of a surface is shown only once the command buffer committed before it that writes
+-/// the surface's copy has finished, however late the host takes that buffer: a buffer before it
+-/// on the queue finishing shows nothing, and the present is answered once it is shown. The process
++/// the surface's copy is submitted to the GPU (its finish would do too), however late the host
++/// takes that buffer: its commit, while rt holds it back from the GPU, shows nothing, nor does a
++/// buffer before it on the queue finishing, and the present is answered once it is shown. The process
+ /// that made the surface's texture owns the scanout from the present on: its compiles go first,
+ /// until its close
+ #[test]
+@@ -10279,22 +10280,26 @@ fn a_present_waits_for_the_command_buffer_that_wrote_its_surface() {
+     assert!(quiet(&guest), "answered before it was shown");
+     assert_eq!(shown_width(&device), None);
+ 
+-    // The host takes both, and buffer 4 finishes: the present still waits.
++    // The host takes both and commits them, rt holding them back from the GPU, and buffer 4
++    // finishes: the present still waits.
++    let world = platform.world();
++    world.hold_submissions();
+     device.mmio_write(RGFX_REG_DOORBELL.into(), SUBMIT as u32);
+     let ids = committed(&platform, 2);
+-    let world = platform.world();
+     let done = |id| world.complete(id, CommandBufferStatus::COMPLETED, None, CompleteOn::Caller);
+     assert!(done(ids[0]));
+     ring.event().expect("buffer 4's CB_COMPLETE");
+     presents_waiting(&device, 1);
+     assert_eq!(shown_width(&device), None);
+ 
+-    // Buffer 5 finishes: the surface shows, and the present is answered.
+-    assert!(done(ids[1]));
++    // rt submits buffer 5 to the GPU: the surface shows, and the present is answered, before
++    // the buffer finishes.
++    world.release_submissions();
+     let seqno = guest.seqno;
+     assert_eq!(answer_of(&mut guest, seqno), RGFX_STATUS_OK);
+     assert_eq!(shown_width(&device), Some(64));
+     presents_waiting(&device, 0);
++    assert!(done(ids[1]));
+     assert_eq!(
+         answered(&device, &mut guest, context_close(1)),
+         RGFX_STATUS_OK
+@@ -10318,7 +10323,8 @@ fn the_summary_counts_a_present_at_its_first_draw_s_end() {
+     let (mut guest, mut ring) = surface_and_queue(&device);
+     let world = platform.world();
+     let ms = Duration::from_millis;
+-    // Taken now; its writer, buffer 5, finishes 3 ms on, and the surface shows.
++    // Taken now; its writer, buffer 5, is submitted to the GPU 3 ms on, and the surface shows.
++    world.hold_submissions();
+     ring.publish(command_buffer_at(obj(1, 1), 100, 4));
+     ring.publish(command_buffer_at(obj(1, 1), 101, 5));
+     write_writers(&device, BLOCK + WRITERS, &[(obj(1, 1), 5)]);
+@@ -10327,9 +10333,10 @@ fn the_summary_counts_a_present_at_its_first_draw_s_end() {
+     device.mmio_write(RGFX_REG_DOORBELL.into(), SUBMIT as u32);
+     let ids = committed(&platform, 2);
+     world.clock.advance(ms(3));
++    world.release_submissions();
+     let done = |id| world.complete(id, CommandBufferStatus::COMPLETED, None, CompleteOn::Caller);
+-    assert!(done(ids[0]) && done(ids[1]));
+     presents_waiting(&device, 0);
++    assert!(done(ids[0]) && done(ids[1]));
+     assert_eq!(shown_width(&device), Some(64));
+ 
+     // The window draws it, the draw ending 5 ms after the show, then draws it again.
+@@ -10371,6 +10378,8 @@ fn a_present_shown_late_logs_its_last_writer_to_finish() {
+     platform.world().clock.advance(Duration::from_nanos(now));
+     let (mut guest, mut ring) = surface_and_queue(&device);
+     let logs = reims_vgpu_vulkan::core::testkit::logs::capture();
++    // rt holds the buffers back from the GPU, so they count for the present as they finish.
++    platform.world().hold_submissions();
+     ring.publish(command_buffer_at(obj(1, 1), 100, 4));
+     ring.publish(command_buffer_at(obj(1, 1), 101, 5));
+     write_writers(&device, BLOCK + WRITERS, &[(obj(1, 1), 5)]);
+@@ -10496,7 +10505,7 @@ fn a_present_shown_at_a_completion_lets_go_of_the_texture_before_off_the_handler
+ /// decoder make the handle. With the service thread of process 1's new queue held there, as a
+ /// no-copy buffer of the process being made holds it (`pages_buffers`), a present whose writer is
+ /// the queue's first buffer, published on its ring, waits for it; once the thread goes on, the
+-/// buffer is taken and committed, and the present is shown, and answered, when it finishes
++/// buffer is taken and committed, and the present is shown, and answered, when it is submitted
+ #[test]
+ fn a_present_waits_for_a_writer_of_a_queue_whose_handle_is_not_yet_made() {
+     const RING_DATA: u32 = 0x1_0000;
+@@ -10540,32 +10549,36 @@ fn a_present_waits_for_a_writer_of_a_queue_whose_handle_is_not_yet_made() {
+         "the new queue's handle was made"
+     );
+ 
+-    // The service thread goes on: the new queue's handle is made and its buffer committed, and
+-    // once the buffer finishes the surface shows and the present is answered.
++    // The service thread goes on: the new queue's handle is made and its buffer committed, rt
++    // holding it back from the GPU, and once the buffer is submitted the surface shows and the
++    // present is answered.
++    world.hold_submissions();
+     drop(held);
+     let ids = committed(&platform, 1);
+     assert_eq!(log.count(COUNTED_QUEUE), 2);
+     presents_waiting(&device, 1);
++    world.release_submissions();
++    let seqno = guest.seqno;
++    assert_eq!(answer_of(&mut guest, seqno), RGFX_STATUS_OK);
++    assert_eq!(shown_width(&device), Some(64));
++    presents_waiting(&device, 0);
+     assert!(world.complete(
+         ids[0],
+         CommandBufferStatus::COMPLETED,
+         None,
+         CompleteOn::Caller
+     ));
+-    let seqno = guest.seqno;
+-    assert_eq!(answer_of(&mut guest, seqno), RGFX_STATUS_OK);
+-    assert_eq!(shown_width(&device), Some(64));
+-    presents_waiting(&device, 0);
+ }
+ 
+ /// A failure the host posts at once, ahead of the buffers before it on its queue, says nothing of
+-/// them: a present waiting for the earlier buffer that wrote its surface still waits for that
+-/// buffer to finish, and is shown only then
++/// them: a present waiting for the earlier buffer that wrote its surface, committed but held
++/// back from the GPU, still waits for that buffer, and is shown only once it finishes
+ #[test]
+ fn a_later_buffer_failed_at_once_shows_no_present_of_an_earlier_writer() {
+     let raised = Arc::new(AtomicU32::new(0));
+     let (device, platform) = headless_on(&raised);
+     let (mut guest, mut ring) = surface_and_queue(&device);
++    platform.world().hold_submissions();
+     // Buffer 4 draws the surface; buffer 5, on the same ring, names a queue that is not the
+     // ring's, so the host neither carries it out nor stands in for it, and fails it at once.
+     ring.publish(command_buffer_at(obj(1, 1), 100, 4));
+@@ -10597,6 +10610,131 @@ fn a_later_buffer_failed_at_once_shows_no_present_of_an_earlier_writer() {
+     presents_waiting(&device, 0);
+ }
+ 
++/// [`present_surface`] carrying its frame's signal: shared event `event` at `value`, waited for
++/// `timeout_ms` at most (`RgfxPresentSurfaceWait`), after the CPU generation the kext gives it.
++fn present_surface_signalled(id: u32, event: u64, value: u64, timeout_ms: u32) -> Vec<u8> {
++    use reims_vgpu_graphics::wire::{RgfxPresentSurfaceGen, RgfxPresentSurfaceWait};
++    let mut message = present_surface(id);
++    message.extend_from_slice(RgfxPresentSurfaceGen { cpu_gen: 0 }.as_bytes());
++    let wait = RgfxPresentSurfaceWait {
++        event_obj_id: event,
++        value,
++        timeout_ms,
++        flags: 0,
++    };
++    message.extend_from_slice(wait.as_bytes());
++    message
++}
++
++/// [`command_buffer_at`] whose one op signals shared event `event` to `value`.
++fn signalling_at(queue_obj_id: u64, cb_obj_id: u64, seqno: u64, event: u64, value: u64) -> Vec<u8> {
++    use reims_vgpu_graphics::ops::{RGFX_OP_SIGNAL_EVENT, RgfxOpEvent, RgfxOpHeader};
++    let mut message = command_buffer_at(queue_obj_id, cb_obj_id, seqno);
++    let len = (size_of::<RgfxOpHeader>() + size_of::<RgfxOpEvent>()) as u32;
++    let header = RgfxOpHeader {
++        tag: RGFX_OP_SIGNAL_EVENT,
++        flags: 0,
++        len,
++    };
++    message.extend_from_slice(header.as_bytes());
++    message.extend_from_slice(
++        RgfxOpEvent {
++            event_obj_id: event,
++            value,
++        }
++        .as_bytes(),
++    );
++    let at = RGFX_COMMAND_BUFFER_OPS_OFFSET as usize;
++    message[at - 8..at].copy_from_slice(&u64::from(len).to_le_bytes());
++    message
++}
++
++/// A present whose frame's writer has not named itself yet (rt holds its buffer back, which names
++/// its writes only once scheduled, while the guest's `CB_SUBMITTED` let the compositor swap) waits
++/// for the frame's signal it carries: it is not shown while the buffer that signals the frame's
++/// shared event is untaken, and is shown once that buffer is submitted to the GPU, before it
++/// finishes. A present whose event the CPU sets to its value is shown then, one whose wait has
++/// timed out at its take waits only for its writers, and one nothing signals is shown at its
++/// deadline
++#[test]
++fn a_present_waits_for_its_frame_s_signal_to_be_submitted() {
++    let raised = Arc::new(AtomicU32::new(0));
++    let (device, platform) = headless_on(&raised);
++    let (mut guest, mut ring) = surface_and_queue(&device);
++    // Process 1's shared event 20, named, as the compositor's frame event is for the host's
++    // display.
++    guest.send(&device, shared_event_create(obj(1, 20), 0));
++    let name = shared_event_share(RGFX_CMD_SHARED_EVENT_NAME, obj(1, 20), 7, obj(1, 1));
++    assert_eq!(answered(&device, &mut guest, name), RGFX_STATUS_OK);
++
++    // The frame's buffer signals 1 at its end; it is published, its writes not yet named, and
++    // the surface presented with the frame's signal.
++    ring.publish(signalling_at(obj(1, 1), 100, 1, obj(1, 20), 1));
++    write_writers(&device, BLOCK + WRITERS, &[]);
++    guest.send(
++        &device,
++        present_surface_signalled(0x77, obj(1, 20), 1, 60_000),
++    );
++    presents_waiting(&device, 1);
++    assert!(quiet(&guest), "answered before its frame was submitted");
++    assert_eq!(
++        shown_width(&device),
++        None,
++        "shown before its frame was submitted"
++    );
++
++    // The host takes the buffer and submits it: the present is shown, the buffer still running.
++    device.mmio_write(RGFX_REG_DOORBELL.into(), SUBMIT as u32);
++    let ids = committed(&platform, 1);
++    let seqno = guest.seqno;
++    assert_eq!(answer_of(&mut guest, seqno), RGFX_STATUS_OK);
++    assert_eq!(shown_width(&device), Some(64));
++    presents_waiting(&device, 0);
++    let world = platform.world();
++    assert!(world.complete(
++        ids[0],
++        CommandBufferStatus::COMPLETED,
++        None,
++        CompleteOn::Caller
++    ));
++    ring.event().expect("the buffer's CB_COMPLETE");
++
++    // A frame no buffer signals: the CPU's set of the event shows it.
++    guest.send(
++        &device,
++        present_surface_signalled(0x77, obj(1, 20), 2, 60_000),
++    );
++    let second = guest.seqno;
++    presents_waiting(&device, 1);
++    assert!(quiet(&guest), "answered before its frame was signalled");
++    let set = RgfxSharedEventSetValue {
++        header: RgfxMsgHeader {
++            r#type: RGFX_CMD_SHARED_EVENT_SET_VALUE,
++            size: size_of::<RgfxSharedEventSetValue>() as u32,
++            seqno: 0,
++        },
++        obj_id: obj(1, 20),
++        value: 2,
++    };
++    guest.send(&device, set.as_bytes().to_vec());
++    assert_eq!(answer_of(&mut guest, second), RGFX_STATUS_OK);
++    presents_waiting(&device, 0);
++
++    // A frame whose wait has timed out at its take is shown as its writers allow.
++    let expired = present_surface_signalled(0x77, obj(1, 20), 3, 0);
++    assert_eq!(answered(&device, &mut guest, expired), RGFX_STATUS_OK);
++    presents_waiting(&device, 0);
++
++    // A frame nothing signals waits until its deadline, then is shown.
++    guest.send(&device, present_surface_signalled(0x77, obj(1, 20), 4, 200));
++    let late = guest.seqno;
++    presents_waiting(&device, 1);
++    assert!(quiet(&guest), "answered before its deadline");
++    platform.world().clock.advance(Duration::from_millis(300));
++    assert_eq!(answer_of(&mut guest, late), RGFX_STATUS_OK);
++    presents_waiting(&device, 0);
++}
++
+ /// A presented surface's block is given back only once the display is done with it, as a
+ /// compositor holds the IOSurface it shows: its release, after the texture's and its buffer's
+ /// destroys, waits while the display shows the texture, and then while a window draw of it (a

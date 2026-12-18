@@ -2,6 +2,7 @@
 <resources>
     <string name="gpu_required">iOS には描画できる GPU が必要ですが、このデバイスの GPU では描画できません。インストール済みの内容は残ります。</string>
     <string name="gpu_unsupported">GPU は iOS を描画できません。このデバイスには対応していません。</string>
+    <string name="gpu_required_before">以前のバージョンでは、このデバイスで iOS を自動的にプロセッサで描画していました。現在はご自身で選ぶ必要があり、このページの下部から選べます。インストール済みの内容は残ります。</string>
     <string name="gpu_required_android">ハードウェアレンダリングには Android 11 以降が必要です。このデバイスには対応していません。</string>
     <string name="gpu_required_build">このビルドのアプリには GPU サポートがありません。</string>
     <string name="gpu_required_report">このデバイスの GPU を報告するときは、下の詳細をコピーしてください。</string>
@@ -12,4 +13,5 @@
     <string name="gpu_cpu_wait">それでも使う（%1$d）</string>
     <string name="settings_cpu_rendering">CPU レンダリング（非対応）</string>
     <string name="settings_cpu_rendering_detail">このデバイスの GPU は iOS を描画できませんが、iOS を起動します。低速で、速度や表示の問題は想定された動作です。</string>
+    <string name="settings_cpu_rendering_lighter">プロセッサの負荷を抑えるため、iPhone は 2× で描画され、iOS の「透明度を下げる」がオンになります。次回の iPhone の起動時に適用されます。</string>
 </resources>

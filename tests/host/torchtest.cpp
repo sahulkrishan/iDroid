@@ -621,6 +621,77 @@ static void test_panel_cursor_protocol() {
   hostlink::set_scanout(nullptr, nullptr);
 }
 
+void test_scanout_pacer() {
+  // Faster-than-refresh input must stay capped at cap_fps over sustained intervals rather than
+  // accumulating the early-delivery jitter allowance into a higher sustained scan rate.
+  for (int cap_fps : {30, 60}) {
+    hostlink::ScanPacer pacer;
+    uint64_t now = 1000000ULL;  // start away from 0
+    const uint64_t end = now + 10000000ULL;  // 10 seconds
+    int scans = 0;
+    while (now < end) {
+      uint64_t wait = pacer.wait_us(now, cap_fps);
+      if (wait > 0) {
+        now += wait;
+        if (now >= end) break;
+      }
+      pacer.note_scan(now, cap_fps);
+      ++scans;
+      now += 1000ULL;  // continuous 1000 Hz swaps
+    }
+    // 10s of periods plus the initial t=0 scan allows at most cap_fps * 10 + 1 scans.
+    check(scans >= cap_fps * 10 && scans <= cap_fps * 10 + 1,
+          "ScanPacer holds sustained faster-than-refresh rate at cap_fps");
+  }
+
+  // Steady 60 Hz swaps with +/-1.2 ms VSync jitter must never be delayed into phase-beating.
+  {
+    hostlink::ScanPacer pacer;
+    const int64_t jitter_us[6] = {0, -1200, +1100, -1400, +900, -1000};
+    int delayed = 0;
+    for (int f = 0; f < 120; ++f) {
+      uint64_t nominal = 1000000ULL + static_cast<uint64_t>(f) * 16666ULL;
+      uint64_t now = static_cast<uint64_t>(static_cast<int64_t>(nominal) + jitter_us[f % 6]);
+      if (pacer.wait_us(now, 60) != 0) ++delayed;
+      pacer.note_scan(now, 60);
+    }
+    check(delayed == 0, "ScanPacer delivers jittered 60 Hz swaps without phase-beating");
+  }
+
+  // After an idle gap, the pacer resets its nominal deadline and grants no burst credit.
+  {
+    hostlink::ScanPacer pacer;
+    pacer.note_scan(1000000ULL, 60);
+    const uint64_t after_idle = 2000000ULL;
+    check(pacer.wait_us(after_idle, 60) == 0, "ScanPacer scans immediately after idle");
+    pacer.note_scan(after_idle, 60);
+    check(pacer.wait_us(after_idle + 1000ULL, 60) >= 13000ULL,
+          "ScanPacer does not accumulate burst credit across an idle gap");
+  }
+
+  // Raising cap_fps from 30 to 60 clamps any long 30 Hz deadline once and keeps converging
+  // across repeated mid-wait checks through the next delivered scan and subsequent 60 Hz frames.
+  {
+    hostlink::ScanPacer pacer;
+    pacer.note_scan(1000000ULL, 30);  // next_scan_us = 1033333
+    const uint64_t wait1 = pacer.wait_us(1001000ULL, 60);
+    check(wait1 == 15000ULL, "ScanPacer clamps 30->60 Hz deadline on first check");
+    // Repeated check 9 ms later (e.g. another changed() wake) must not push the deadline out.
+    const uint64_t wait2 = pacer.wait_us(1010000ULL, 60);
+    check(wait2 == 6000ULL, "ScanPacer preserves clamped deadline across repeated checks");
+    check(pacer.wait_us(1016000ULL, 60) == 0, "ScanPacer delivers at clamped 60 Hz boundary");
+    pacer.note_scan(1016000ULL, 60);
+    uint64_t now = 1016000ULL;
+    int delayed = 0;
+    for (int f = 1; f <= 10; ++f) {
+      now += 16666ULL;
+      if (pacer.wait_us(now, 60) != 0) ++delayed;
+      pacer.note_scan(now, 60);
+    }
+    check(delayed == 0, "ScanPacer stays on 60 Hz cadence after dynamic rate increase");
+  }
+}
+
 int main() {
   shm::init();
   torch::init();
@@ -630,6 +701,7 @@ int main() {
   test_inherited_descriptor_writes();
   test_wronly_packet_mode();
   test_panel_cursor_protocol();
+  test_scanout_pacer();
   if (failures != 0) {
     fprintf(stderr, "%d torchtest failure(s)\n", failures);
     return 1;

@@ -1,0 +1,49 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: iwyxdxl <iwyxdxl@gmail.com>
+Date: Thu, 17 Dec 2026 03:03:24 +0800
+Subject: [PATCH] bug: Map CoreVideo matrix code 5 to the BT.601 coefficients
+
+AVC playback on the D27 guest supplies YCbCrMatrix#5 on 420v surfaces.
+This is H.273 matrix 5 (BT.470BG), with the same luma coefficients as
+matrix 6. Preserve the range and primaries and send the existing 601
+matrix code. Other unknown matrices still reach the host as Other.
+
+Check the matrix on a new texture after the surface attachment changes.
+
+Upstream-Status: Pending
+Signed-off-by: iwyxdxl <iwyxdxl@gmail.com>
+---
+ guest/bundle/src/RgfxIOSurface.mm | 3 +++
+ guest/bundle/tests/shell_tests.mm | 2 ++
+ 2 files changed, 5 insertions(+)
+
+diff --git a/guest/bundle/src/RgfxIOSurface.mm b/guest/bundle/src/RgfxIOSurface.mm
+index 4478f7225e4e68940446b7736ea271594c7fca6a..a9227f0985f50c906e5c8a19e67ebb65599a9ae1 100644
+--- a/guest/bundle/src/RgfxIOSurface.mm
++++ b/guest/bundle/src/RgfxIOSurface.mm
+@@ -312,6 +312,9 @@ uint32_t ycbcrMatrix(IOSurfaceRef s)
+ 		uint32_t code;
+ 	} kMatrices[] = {
+ 	    {CFSTR("ITU_R_601_4"), RGFX_YCBCR_MATRIX_ITU_R_601_4},
++	    // CoreVideo spells H.273 matrix 5 (BT.470BG) this way. Its coefficients
++	    // match matrix 6 (BT.601), even when the primaries differ.
++	    {CFSTR("YCbCrMatrix#5"), RGFX_YCBCR_MATRIX_ITU_R_601_4},
+ 	    {CFSTR("ITU_R_709_2"), RGFX_YCBCR_MATRIX_ITU_R_709_2},
+ 	    {CFSTR("ITU_R_2020"), RGFX_YCBCR_MATRIX_ITU_R_2020},
+ 	    {CFSTR("SMPTE_240M_1995"), RGFX_YCBCR_MATRIX_SMPTE_240M_1995},
+diff --git a/guest/bundle/tests/shell_tests.mm b/guest/bundle/tests/shell_tests.mm
+index a56fe4f7a1b252fceaed45c7e6115b927ab334a6..d80584fcbd34497bb417efdf2dc2858a485b150a 100644
+--- a/guest/bundle/tests/shell_tests.mm
++++ b/guest/bundle/tests/shell_tests.mm
+@@ -21021,9 +21021,11 @@ static void release(void *, uint64_t) {}
+ 			                                           device:nil
+ 			                                       serializer:&fx.ser];
+ 		};
++		IOSurfaceSetValue(surface, CFSTR("IOSurfaceYCbCrMatrix"), CFSTR("YCbCrMatrix#5"));
+ 		RgfxIOSurfaceTexture *tile = inside(MTLPixelFormatR16Unorm, 32, 16, 32, 32, 0);
+ 		CHECK(tile != nil && src.acquired == 1 && blocks.allocated.empty());
+ 		auto third = expectMessage<RgfxSurfaceTextureMessage>(fx.ring, RGFX_CMD_TEXTURE_FROM_IOSURFACE);
++		CHECK(third.facts.ycbcr_matrix == RGFX_YCBCR_MATRIX_ITU_R_601_4);
+ 		CHECK(third.texture.buffer_obj_id == buffer.obj_id &&
+ 		      third.texture.offset == 16 * kPitch + 32 * 2 && third.texture.bytes_per_row == kPitch &&
+ 		      third.texture.plane == 0);

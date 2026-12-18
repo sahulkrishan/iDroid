@@ -280,6 +280,9 @@ func install(args []string) error {
 	}
 
 	step("registry")
+	if _, err := ensureDeviceIdentity(*root); err != nil {
+		return fmt.Errorf("device identity: %w", err)
+	}
 	treePath := img(fw.deviceTree)
 	if *local {
 		treePath += ".local"

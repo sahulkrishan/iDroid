@@ -227,6 +227,45 @@ static VkResult VKAPI_CALL ok_end(VkCommandBuffer cb_) {
     return VK_SUCCESS;
 }
 
+static void VKAPI_CALL dummy_next_fn(void) {}
+static PFN_vkVoidFunction VKAPI_CALL stub_gipa(VkInstance inst, const char* name) {
+    (void)inst;
+    (void)name;
+    return dummy_next_fn;
+}
+
+static uint32_t stub_pd_api;
+static VkResult stub_enum_result = VK_SUCCESS;
+static int stub_incomplete_list_once = 0;
+static VkResult VKAPI_CALL stub_enum_pd(VkInstance inst, uint32_t* count, VkPhysicalDevice* out) {
+    if (stub_enum_result != VK_SUCCESS) return stub_enum_result;
+    if (!out) {
+        *count = 1;
+        return VK_SUCCESS;
+    }
+    if (stub_incomplete_list_once) {
+        stub_incomplete_list_once = 0;
+        *count = 0;
+        return VK_INCOMPLETE;
+    }
+    if (*count >= 1) out[0] = (VkPhysicalDevice)((uintptr_t)inst + 0x1000);
+    *count = 1;
+    return VK_SUCCESS;
+}
+static void VKAPI_CALL stub_pd_props(VkPhysicalDevice pd, VkPhysicalDeviceProperties* props) {
+    (void)pd;
+    memset(props, 0, sizeof *props);
+    props->apiVersion = stub_pd_api;
+}
+static VkResult VKAPI_CALL stub_enum_dev_exts(VkPhysicalDevice pd, const char* layer, uint32_t* n,
+                                              VkExtensionProperties* exts) {
+    (void)pd;
+    (void)layer;
+    (void)exts;
+    *n = 0;
+    return VK_SUCCESS;
+}
+
 int main(void) {
     repeated_draws();
     submissions();
@@ -410,5 +449,66 @@ int main(void) {
         assert(stripped_var && saw_fn_var && saw_branch_cond && saw_store && saw_barrier);
         free(emu);
         puts("Vulkan adapter: workgroup zero-initialization rewrite passed");
+    }
+
+    // GetInstanceProcAddr discovers physical devices lazily so early lookups before
+    // EnumeratePhysicalDevices still adapt Vulkan 1.1/1.2 while passing Vulkan 1.3 through.
+    {
+        setenv("IDROID_VULKAN_ADAPT", "1", 1);
+        PFN_vkGetInstanceProcAddr saved_gipa = next_gipa;
+        next_gipa = stub_gipa;
+
+        stub_pd_api = VK_API_VERSION_1_3;
+        Instance* unadapted = calloc(1, sizeof *unadapted);
+        unadapted->handle = (VkInstance)(uintptr_t)0x3001;
+        unadapted->gipa = stub_gipa;
+        unadapted->has_adapted = -1;
+        unadapted->EnumeratePhysicalDevices = stub_enum_pd;
+        unadapted->GetPhysicalDeviceProperties = stub_pd_props;
+        unadapted->EnumerateDeviceExtensionProperties = stub_enum_dev_exts;
+        map_put(&instances, H(unadapted->handle), unadapted);
+        assert(GetInstanceProcAddr(unadapted->handle, "vkQueueSubmit2") == dummy_next_fn);
+        assert(__atomic_load_n(&unadapted->has_adapted, __ATOMIC_RELAXED) == 0);
+
+        stub_pd_api = VK_API_VERSION_1_2;
+        Instance* adapted_in = calloc(1, sizeof *adapted_in);
+        adapted_in->handle = (VkInstance)(uintptr_t)0x3002;
+        adapted_in->gipa = stub_gipa;
+        adapted_in->has_adapted = -1;
+        adapted_in->EnumeratePhysicalDevices = stub_enum_pd;
+        adapted_in->GetPhysicalDeviceProperties = stub_pd_props;
+        adapted_in->EnumerateDeviceExtensionProperties = stub_enum_dev_exts;
+        map_put(&instances, H(adapted_in->handle), adapted_in);
+        assert(GetInstanceProcAddr(adapted_in->handle, "vkQueueSubmit2") ==
+               (PFN_vkVoidFunction)QueueSubmit2);
+        assert(__atomic_load_n(&adapted_in->has_adapted, __ATOMIC_RELAXED) == 1);
+
+        // Failed or incomplete discovery must not cache 0 or expose an unsafe wrapper.
+        stub_enum_result = VK_INCOMPLETE;
+        Instance* failed_probe = calloc(1, sizeof *failed_probe);
+        failed_probe->handle = (VkInstance)(uintptr_t)0x3003;
+        failed_probe->gipa = stub_gipa;
+        failed_probe->has_adapted = -1;
+        failed_probe->EnumeratePhysicalDevices = stub_enum_pd;
+        failed_probe->GetPhysicalDeviceProperties = stub_pd_props;
+        map_put(&instances, H(failed_probe->handle), failed_probe);
+        assert(GetInstanceProcAddr(failed_probe->handle, "vkQueueSubmit2") == NULL);
+        assert(__atomic_load_n(&failed_probe->has_adapted, __ATOMIC_RELAXED) == -1);
+        stub_enum_result = VK_SUCCESS;
+
+        // Device-list VK_INCOMPLETE retries and recovers without caching a stale failure.
+        stub_incomplete_list_once = 1;
+        stub_pd_api = VK_API_VERSION_1_3;
+        assert(GetInstanceProcAddr(failed_probe->handle, "vkQueueSubmit2") == dummy_next_fn);
+        assert(__atomic_load_n(&failed_probe->has_adapted, __ATOMIC_RELAXED) == 0);
+
+        map_take(&instances, H(failed_probe->handle));
+        free(failed_probe);
+        map_take(&instances, H(unadapted->handle));
+        map_take(&instances, H(adapted_in->handle));
+        free(unadapted);
+        free(adapted_in);
+        next_gipa = saved_gipa;
+        puts("Vulkan adapter: GetInstanceProcAddr device wrapper gating passed");
     }
 }

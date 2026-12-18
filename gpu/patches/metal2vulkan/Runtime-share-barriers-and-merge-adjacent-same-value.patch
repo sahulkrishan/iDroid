@@ -1,0 +1,387 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: basic049 <198170029+basic049@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 14:17:04 +0800
+Subject: [PATCH] Runtime: share barriers and merge adjacent same-value buffer
+ fills
+
+Fills of one buffer that ascend without overlapping share one pair of
+barriers when no alias or texture copy intervenes. Adjacent fills of the
+same value that start and end on whole words are now recorded as one
+vkCmdFillBuffer: a gap, a different value or an unaligned edge emits the
+pending fill and starts another in the same barrier pair. zeros_for
+answers None for empty or whole-word ranges without planning copies.
+
+Verified on Adreno 830 (OPD2413): 32 x 64 KiB contiguous fills, 15,552
+byte-exact readbacks across all benchmark cases; barriers fall from 64 to
+2. Same value: GPU time 428.3 -> 162.5 us, record 119.7 -> 29.8 us,
+end-to-end 1.371 -> 1.065 ms (-22.3%). Mixed values: end-to-end -4.2%.
+On a Windows RTX 5060 Ti with --cfg m2v_gpu and no validation layer, five
+device tests and the CPU range test pass; the texture-buffer test needs
+llvm-as and returned early. Device tests cover same-value merging, gaps,
+unaligned edges, overlapping and descending ranges, a refused fill
+followed by another fill, copies between buffers, fences and encoder
+drop, and count the fill records each case makes.
+
+Upstream-Status: Pending
+Signed-off-by: basic049 <198170029+basic049@users.noreply.github.com>
+---
+ crates/metal2vulkan-runtime/src/blit.rs       | 111 +++++++++++++++---
+ crates/metal2vulkan-runtime/src/counters.rs   |   7 +-
+ crates/metal2vulkan-runtime/src/fill.rs       |  16 ++-
+ crates/metal2vulkan-runtime/src/tests/blit.rs |  97 +++++++++++++++
+ 4 files changed, 212 insertions(+), 19 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/blit.rs b/crates/metal2vulkan-runtime/src/blit.rs
+index 16a0372d836994adc9094b4d9cc36facd9445d1a..825e597a06ac01620b1edf244b603ec0fbc747dc 100644
+--- a/crates/metal2vulkan-runtime/src/blit.rs
++++ b/crates/metal2vulkan-runtime/src/blit.rs
+@@ -26,7 +26,10 @@
+ //! mipmap chain ends on the same kind of barrier.
+ //!
+ //! A copy between buffers is one `vkCmdCopyBuffer` region between the bytes shaders reach, and a
+-//! fill the commands [`crate::fill::record`] records, each between two barriers: the first after
++//! fill the commands [`crate::fill::record`] records. Ascending, disjoint fills of one buffer
++//! can share their pair of barriers when no alias or texture copies intervene. Adjacent whole-word
++//! ranges of the same value are recorded as one fill, and the fill waits in the encoder until the
++//! next one cannot extend it, a copy comes, or the encoder ends. The first barrier runs after
+ //! every earlier command, as a copy's, the second making its writes visible to every later command.
+ //!
+ //! A synchronize of a Managed buffer with a device copy, or of a texture over one, is one
+@@ -116,7 +119,8 @@ enum Way {
+     IntoBuffer(BlitOption),
+ }
+ 
+-/// `MTLBlitCommandEncoder`: records each copy into its command buffer at once.
++/// `MTLBlitCommandEncoder`: records each copy into its command buffer at once and keeps buffer
++/// fills pending until the encoder ends or a copy or a fill that does not extend them comes.
+ ///
+ /// A copy runs after every earlier command of its command buffer, and every later command runs
+ /// after it, with the writes on either side visible across it: a blit needs no hazard tracking of
+@@ -131,6 +135,36 @@ pub struct BlitCommandEncoder {
+     core: Arc<Core>,
+     /// What the command buffer records, held while the encoder is open.
+     building: Option<Box<Building>>,
++    fills: Option<FillRun>,
++}
++
++/// The open recording keeps this buffer. Its pending fill is recorded when the next one cannot
++/// extend it or the encoder ends.
++struct FillRun {
++    command: vk::CommandBuffer,
++    buffer: vk::Buffer,
++    id: u32,
++    start: u64,
++    end: u64,
++    value: u8,
++    source: Option<vk::Buffer>,
++}
++
++impl FillRun {
++    fn record(&self, device: &ash::Device) {
++        // SAFETY: the encoder closes the run before changing segments or releasing its buffer.
++        // Only adjacent whole words are joined, so the source for any partial words is unchanged.
++        unsafe {
++            crate::fill::record(
++                device,
++                self.command,
++                self.source,
++                self.buffer,
++                (self.start, self.end),
++                self.value,
++            );
++        }
++    }
+ }
+ 
+ impl CommandBuffer {
+@@ -145,17 +179,36 @@ impl CommandBuffer {
+             command_buffer: self.clone(),
+             core: Arc::clone(building.device.core()),
+             building: Some(building),
++            fills: None,
+         })
+     }
+ }
+ 
+ impl BlitCommandEncoder {
++    fn finish_fills(&mut self) {
++        if let Some(run) = self.fills.take() {
++            run.record(&self.core.device);
++            // SAFETY: parts and end close the run before any other recording or segment change.
++            unsafe {
++                self.core.device.cmd_pipeline_barrier2(
++                    run.command,
++                    &vk::DependencyInfo::default().memory_barriers(&[written()]),
++                );
++            }
++            self.building
++                .as_deref_mut()
++                .expect("an open encoder")
++                .count(Metric::BlitBarriers);
++        }
++    }
++
+     fn building(&mut self) -> &mut Building {
+         self.parts().1
+     }
+ 
+     /// The device and the recording, borrowed apart.
+     fn parts(&mut self) -> (&Arc<Core>, &mut Building) {
++        self.finish_fills();
+         let building = (self.building.as_deref_mut())
+             .expect("an encoder holds its command buffer's recording until it ends");
+         (&self.core, building)
+@@ -958,13 +1011,34 @@ impl BlitCommandEncoder {
+         range: Range<u64>,
+         value: u8,
+     ) -> Result<(), Error> {
+-        let (core, building) = self.parts();
+-        if !buffer.is_of(core) {
++        if !buffer.is_of(&self.core) {
+             return Err(Error::Refused(Refusal::OtherDevice));
+         }
+         let (vk_buffer, base) = buffer.device_range();
+         let (offset, end) = fill_range(base, buffer.length(), range)?;
+-        let source = crate::fill::zeros_for(core, offset, end)?;
++        let source = crate::fill::zeros_for(&self.core, offset, end)?;
++        if let Some(run) = &mut self.fills {
++            let building = self.building.as_deref().expect("an open encoder");
++            if run.id == buffer.id()
++                && offset >= run.end
++                && !building.copies_over()
++                && buffer.managed_overs().is_none()
++            {
++                if offset != run.end
++                    || value != run.value
++                    || source.is_some()
++                    || run.source.is_some()
++                {
++                    run.record(&self.core.device);
++                    run.start = offset;
++                    run.value = value;
++                    run.source = source;
++                }
++                run.end = end;
++                return Ok(());
++            }
++        }
++        let (core, building) = self.parts();
+         // The fill's segment marks what it does and takes the copies back owed to it, in a new
+         // one past a signal.
+         building.open_segment()?;
+@@ -987,24 +1061,30 @@ impl BlitCommandEncoder {
+         }
+         building.wrote_shared_buffer(buffer);
+         let earlier = [memory_barrier(Reach::Commands)];
+-        let written = [written()];
+         let device = &core.device;
+-        // SAFETY: the command buffer records outside any render pass and keeps the buffer until it
+-        // retires; the range lies in the buffer's device range (`fill_range`), and `source` is
+-        // what `zeros_for` answered for it, which lives as long as the device.
++        // SAFETY: the command buffer records outside any render pass.
+         unsafe {
+             device.cmd_pipeline_barrier2(
+                 command,
+                 &vk::DependencyInfo::default().memory_barriers(&earlier),
+             );
+-            crate::fill::record(device, command, source, vk_buffer, (offset, end), value);
+-            device.cmd_pipeline_barrier2(
+-                command,
+-                &vk::DependencyInfo::default().memory_barriers(&written),
+-            );
+         }
+         building.count(Metric::BlitBarriers);
+-        building.count(Metric::BlitBarriers);
++        let single = buffer.object().placement().is_some()
++            || building.copies_over()
++            || buffer.managed_overs().is_some();
++        self.fills = Some(FillRun {
++            command,
++            buffer: vk_buffer,
++            id: buffer.id(),
++            start: offset,
++            end,
++            value,
++            source,
++        });
++        if single {
++            self.finish_fills();
++        }
+         Ok(())
+     }
+ 
+@@ -1416,6 +1496,7 @@ impl BlitCommandEncoder {
+     }
+ 
+     fn end(&mut self) {
++        self.finish_fills();
+         if let Some(building) = self.building.take() {
+             self.command_buffer.close_encoder(building);
+         }
+diff --git a/crates/metal2vulkan-runtime/src/counters.rs b/crates/metal2vulkan-runtime/src/counters.rs
+index 705b21d7afca783495083a96a1adca466523f4ad..181ceaf29ebbcca6899d758e0b924a54a67a7f59 100644
+--- a/crates/metal2vulkan-runtime/src/counters.rs
++++ b/crates/metal2vulkan-runtime/src/counters.rs
+@@ -3511,9 +3511,10 @@ pub struct Metrics {
+     /// attachments back to their home layouts. A pass that moves none home owes its barrier: the
+     /// next command's own barrier pays it, counted in that command's cause, or the segment's end.
+     pub pass_home_barriers: u64,
+-    /// Of [`barriers`](Self::barriers), those of blit commands: the two around each copy, fill,
+-    /// synchronize copy and indirect command buffer reset, one between two slabs of a copy
+-    /// between textures, and a mipmap chain's, one a level.
++    /// Of [`barriers`](Self::barriers), those of blit commands: the two around each copy,
++    /// synchronize copy and indirect command buffer reset, the two around a run of fills of one
++    /// buffer that no alias or texture copy interrupts (further fills of the run record none), one
++    /// between two slabs of a copy between textures, and a mipmap chain's, one a level.
+     pub blit_barriers: u64,
+     /// Of [`barriers`](Self::barriers), those a dispatch records before it: at a hazard with an
+     /// earlier dispatch of its encoder, or paying one an earlier command owed (an encoder that
+diff --git a/crates/metal2vulkan-runtime/src/fill.rs b/crates/metal2vulkan-runtime/src/fill.rs
+index c3ae78d7490794080c7e2936bebee1b2b3be7bb7..a10d1548cd30d0ad6f28fd1710f5700f7ffb8593 100644
+--- a/crates/metal2vulkan-runtime/src/fill.rs
++++ b/crates/metal2vulkan-runtime/src/fill.rs
+@@ -18,6 +18,18 @@ pub(crate) const ZEROS: u64 = 64 << 10;
+ /// with no whole 4-byte word inside it copies.
+ const RUN: u64 = 8;
+ 
++// Calls of [`record`] on this thread, for the tests that check how fills are joined.
++#[cfg(test)]
++thread_local! {
++    static RECORD_CALLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
++}
++
++/// Calls of [`record`] on this thread since the process started, where tests are built.
++#[cfg(test)]
++pub(crate) fn record_calls() -> u64 {
++    RECORD_CALLS.with(std::cell::Cell::get)
++}
++
+ /// The source's length: [`ZEROS`] bytes of zeros, then [`RUN`] bytes of each of the 256 byte
+ /// values in order.
+ const SOURCE: u64 = ZEROS + 256 * RUN;
+@@ -72,7 +84,7 @@ pub(crate) fn plan(offset: u64, end: u64) -> Plan {
+ ///
+ /// Err: what [`zeros`] returns.
+ pub(crate) fn zeros_for(core: &Core, offset: u64, end: u64) -> Result<Option<vk::Buffer>, Error> {
+-    match plan(offset, end).copies.is_empty() {
++    match offset == end || (offset.is_multiple_of(4) && end.is_multiple_of(4)) {
+         true => Ok(None),
+         false => zeros(core).map(Some),
+     }
+@@ -98,6 +110,8 @@ pub(crate) unsafe fn record(
+     (offset, end): (u64, u64),
+     value: u8,
+ ) {
++    #[cfg(test)]
++    RECORD_CALLS.with(|calls| calls.set(calls.get() + 1));
+     let plan = plan(offset, end);
+     let copies: Vec<vk::BufferCopy> = plan
+         .copies
+diff --git a/crates/metal2vulkan-runtime/src/tests/blit.rs b/crates/metal2vulkan-runtime/src/tests/blit.rs
+index 43959fc02cae68916c8301e68651597d7f9eb638..198d86a62d9b5ce2bd6377c638639f16e6f36079 100644
+--- a/crates/metal2vulkan-runtime/src/tests/blit.rs
++++ b/crates/metal2vulkan-runtime/src/tests/blit.rs
+@@ -3213,6 +3213,103 @@ pub(crate) mod on_device {
+                 want[start as usize..end as usize].fill(0xab);
+                 assert_eq!(read(&buffer), want, "{name}: the fill of {start}..{end}");
+             }
++            // Ascending fills share a barrier pair. Joining equal values keeps gaps and
++            // partial words intact. An overlap or a return to earlier bytes starts a new pair.
++            for (ranges, values, barriers, records) in [
++                ([(1, 7), (7, 13), (16, 32)], [0x19, 0xf3, 0x47], 2, 3),
++                ([(1, 9), (7, 13), (16, 32)], [0x19, 0xf3, 0x47], 4, 3),
++                ([(16, 32), (1, 7), (6, 13)], [0x19, 0xf3, 0x47], 6, 3),
++                ([(4, 12), (12, 20), (20, 32)], [0x19; 3], 2, 1),
++                ([(4, 12), (12, 20), (20, 32)], [0x19, 0x19, 0xf3], 2, 2),
++                ([(4, 12), (16, 20), (24, 32)], [0x19; 3], 2, 3),
++                ([(1, 7), (7, 13), (13, 32)], [0x19; 3], 2, 3),
++                ([(1, 8), (8, 16), (16, 31)], [0x19; 3], 2, 3),
++            ] {
++                let mut want = pattern(64, 21);
++                write(&buffer, &want);
++                settled(&device);
++                let before = counters.metrics().blit_barriers;
++                let recorded = crate::fill::record_calls();
++                let cb = queue.command_buffer().expect("a command buffer");
++                let mut encoder = cb.blit_command_encoder().expect("a blit encoder");
++                for ((start, end), value) in ranges.into_iter().zip(values) {
++                    encoder
++                        .fill_buffer(&buffer, start..end, value)
++                        .expect("fill");
++                    want[start as usize..end as usize].fill(value);
++                }
++                encoder.end_encoding();
++                cb.commit().expect("commit");
++                finished(name, &cb);
++                assert_eq!(cb.error(), None, "{name}: {ranges:?}");
++                assert_eq!(
++                    counters.metrics().blit_barriers - before,
++                    barriers,
++                    "{name}: {ranges:?}"
++                );
++                assert_eq!(
++                    crate::fill::record_calls() - recorded,
++                    records,
++                    "{name}: {ranges:?}: fill records"
++                );
++                assert_eq!(read(&buffer), want, "{name}: {ranges:?}");
++            }
++            // Refusing an invalid fill preserves the preceding write and lets the encoder
++            // continue with the next adjacent fill.
++            for (start, end) in [(8, 8), (12, 4), (60, 68)] {
++                let mut want = pattern(64, 21);
++                write(&buffer, &want);
++                settled(&device);
++                let before = counters.metrics().blit_barriers;
++                let cb = queue.command_buffer().expect("a command buffer");
++                let mut encoder = cb.blit_command_encoder().expect("a blit encoder");
++                encoder.fill_buffer(&buffer, 4..12, 0x19).expect("fill");
++                assert!(
++                    matches!(
++                        encoder.fill_buffer(&buffer, start..end, 0xf3),
++                        Err(Error::Refused(Refusal::FillRange { len: 64, .. }))
++                    ),
++                    "{name}: {start}..{end}"
++                );
++                encoder.fill_buffer(&buffer, 12..20, 0x19).expect("fill");
++                drop(encoder);
++                cb.commit().expect("commit");
++                finished(name, &cb);
++                assert_eq!(cb.error(), None, "{name}: {start}..{end}");
++                assert_eq!(counters.metrics().blit_barriers - before, 2, "{name}");
++                want[4..20].fill(0x19);
++                assert_eq!(read(&buffer), want, "{name}: {start}..{end}");
++            }
++            // A fence and a switch of buffer each close a run. The copy must see both
++            // writes to its source, even when the encoder ends by being dropped.
++            let other = device
++                .new_buffer(block.id, 512, 64, Some(1))
++                .expect("a buffer");
++            let fence = device.new_fence();
++            settled(&device);
++            let before = counters.metrics().blit_barriers;
++            let cb = queue.command_buffer().expect("a command buffer");
++            let mut encoder = cb.blit_command_encoder().expect("a blit encoder");
++            encoder.fill_buffer(&other, 0..4, 0x11).expect("fill");
++            encoder.fill_buffer(&buffer, 4..12, 0x22).expect("fill");
++            encoder.update_fence(&fence).expect("update");
++            encoder.fill_buffer(&buffer, 12..20, 0x33).expect("fill");
++            encoder.fill_buffer(&buffer, 20..64, 0x44).expect("fill");
++            encoder
++                .copy_from_buffer_to_buffer(&buffer, 4, &other, 4, 60)
++                .expect("copy");
++            encoder.fill_buffer(&buffer, 4..64, 0x55).expect("fill");
++            drop(encoder);
++            cb.commit().expect("commit");
++            finished(name, &cb);
++            assert_eq!(cb.error(), None, "{name}");
++            assert_eq!(counters.metrics().blit_barriers - before, 10, "{name}");
++            let mut want = vec![0x44; 64];
++            want[..4].fill(0x11);
++            want[4..12].fill(0x22);
++            want[12..20].fill(0x33);
++            assert_eq!(read(&other), want, "{name}");
++            assert_eq!(read(&buffer)[4..], [0x55; 60], "{name}");
+         });
+     }
+ 

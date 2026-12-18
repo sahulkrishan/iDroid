@@ -1,0 +1,10 @@
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<resources>
+    <string name="settings_advanced_graphics">Gráficos avanzados</string>
+    <string name="settings_developer_diagnostics">Diagnóstico para desarrolladores</string>
+    <string name="settings_help_button">Ayuda sobre %1$s</string>
+    <string name="settings_mac_resolution_help">Limita la resolución de renderizado de macOS en la pantalla integrada de este dispositivo y mantiene la relación de aspecto. No afecta a los monitores externos ni a Escritorio en una computadora. Si la reduces, baja el uso de GPU y memoria en tabletas de alta resolución y GPU de gama media. Los cambios se aplican la próxima vez que se inicie macOS.</string>
+    <string name="settings_refresh_help">El modo automático sigue la frecuencia de actualización que permite Android. Limitarla a 60 Hz o 30 Hz puede ahorrar energía, pero el movimiento puede verse menos fluido. Los cambios se aplican la próxima vez que se inicie el sistema invitado.</string>
+    <string name="settings_turnip_help">Este ajuste solo se aplica cuando iDroid usa el controlador de gráficos Turnip. Si ves puntos negros o gráficos distorsionados, elige Seguro (sin UBWC) y reinicia el sistema invitado.</string>
+    <string name="settings_logs_help">Toca Compartir registros para crear un archivo ZIP en este dispositivo y elegir dónde compartirlo. El archivo puede contener datos del dispositivo, nombres de archivos e informes de fallos. Comprueba que no haya información personal antes de publicarlo. El ZIP puede incluir los últimos 64 KiB del registro del arranque anterior.</string>
+</resources>

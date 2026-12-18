@@ -1,0 +1,7 @@
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<resources>
+    <string name="safe_start">البدء في الوضع الآمن</string>
+    <string name="safe_detail">احفظ عملك أولًا. يستخدم هذا الإقلاع العرض بالمعالج المركزي، ويتخطى إعداد الكاميرا، ويتجاهل وسائط النواة المخصصة وأوامر بدء التشغيل. تستخدم إعادة التشغيل التالية إعداداتك المعتادة.</string>
+    <string name="safe_failed">تعذّر البدء في الوضع الآمن.</string>
+    <string name="safe_setup">أكمل إعداد iDroid قبل البدء في الوضع الآمن.</string>
+</resources>

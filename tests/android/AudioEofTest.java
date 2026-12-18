@@ -22,7 +22,7 @@ public final class AudioEofTest {
         try (LocalSocket listener = new LocalSocket(LocalSocket.SOCKET_STREAM)) {
             listener.bind(new LocalSocketAddress(path.getPath(), LocalSocketAddress.Namespace.FILESYSTEM));
             LocalServerSocket server = new LocalServerSocket(listener.getFileDescriptor());
-            link.start(path);
+            link.start(null, path);
             StructPollfd poll = new StructPollfd();
             poll.fd = listener.getFileDescriptor();
             poll.events = (short) OsConstants.POLLIN;

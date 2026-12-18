@@ -1,0 +1,66 @@
+MACH_PORT_NULL as the task: allocate 0x10000003, type 0x10000003, mod_refs 0x10000003, deallocate 0x10000003, insert_right 0x10000003, extract_right 0x10000003
+MACH_PORT_NULL as the task, this task's port after: type kr=0 0x30000, send refs kr=0 1
+a dead name as the task: allocate 0x10000003, type 0x10000003, mod_refs 0x10000003, deallocate 0x10000003, insert_right 0x10000003, extract_right 0x10000003
+a dead name as the task, this task's port after: type kr=0 0x30000, send refs kr=0 1
+a receive right alone as the task: allocate 0x10000003, type 0x10000003, mod_refs 0x10000003, deallocate 0x10000003, insert_right 0x10000003, extract_right 0x10000003
+a receive right alone as the task, this task's port after: type kr=0 0x30000, send refs kr=0 1
+a port set as the task: allocate 0x10000003, type 0x10000003, mod_refs 0x10000003, deallocate 0x10000003, insert_right 0x10000003, extract_right 0x10000003
+a port set as the task, this task's port after: type kr=0 0x30000, send refs kr=0 1
+task_name_for_pid: kr=0
+this task's name port as the task: allocate 0x10, type 0x10, mod_refs 0x10, deallocate 0x10, insert_right 0x10, extract_right 0x10
+this task's name port as the task, this task's port after: type kr=0 0x30000, send refs kr=0 1
+this thread's port as the task: allocate 0x10, type 0x10, mod_refs 0x10, deallocate 0x10, insert_right 0x10, extract_right 0x10
+this thread's port as the task, this task's port after: type kr=0 0x30000, send refs kr=0 1
+mach_task_self as the task: allocate 0, type 0, mod_refs 0, deallocate 0, insert_right 0xf, extract_right 0xf
+mach_task_self as the task, this task's port after: type kr=0xf 0, send refs kr=0xf 0
+extract bad disposition: kr=0x12
+extract disposition 15: kr=0x12
+extract disposition 22: kr=0x12
+extract MACH_PORT_NULL, bad disposition: kr=0x12
+extract MACH_PORT_NULL: kr=0x11
+extract MACH_PORT_DEAD: kr=0x11
+extract a name not held: kr=0xf
+extract dead name, MAKE_SEND: kr=0x11
+extract dead name, MAKE_SEND_ONCE: kr=0x11
+extract dead name, MOVE_RECEIVE: kr=0x11
+extract dead name, COPY_SEND: kr=0 dead 1 type 17
+dead name after COPY_SEND: refs 3
+extract dead name, MOVE_SEND: kr=0 dead 1 type 17
+extract dead name, MOVE_SEND_ONCE: kr=0 dead 1 type 18
+dead name after the moves: refs 1
+extract receive right alone, COPY_SEND: kr=0x11
+extract receive right alone, MOVE_SEND: kr=0x11
+extract receive right alone, MOVE_SEND_ONCE: kr=0x11
+extract receive right, MAKE_SEND_ONCE: kr=0 dead 0 type 18
+extract port set, MOVE_RECEIVE: kr=0x11
+extract port set, COPY_SEND: kr=0x11
+extract send right, COPY_SEND: kr=0 dead 0 type 17
+extract thread port, MAKE_SEND: kr=0x11
+extract thread port, MAKE_SEND_ONCE: kr=0x11
+extract thread port, COPY_SEND: kr=0 dead 0 type 17
+extract task port, MAKE_SEND: kr=0x11
+extract task port, COPY_SEND: kr=0 dead 0 type 17
+send the receive right away: kr=0
+blocked receiver, its receive right sent away: kr=0x10004006
+send the receive right away, its send right kept: kr=0
+blocked receiver, its receive right sent away, a send right kept: kr=0x10004006
+destroy the receive right: kr=0
+blocked receiver, its receive right destroyed: kr=0x10004006
+destroy the receive right, a send right kept: kr=0
+blocked receiver, its receive right destroyed, a send right kept: kr=0x10004006
+destroy the port set: kr=0
+blocked receiver, its port set destroyed: kr=0x10004006
+insert member: kr=0
+member before: kr=0 mps_pset=1
+extract the member's receive right: kr=0 same name 1 type 16, the name's rights 0x30000
+member after: kr=0 mps_pset=0
+a message to it: kr=0
+the set receives: kr=0x10004003
+the port receives: kr=0 id 0x7171
+task port, its references: 1
+extract task port, MOVE_SEND of the last reference: kr=0x14
+task port, after: type kr=0 0x10000
+thread port, its references: 1
+extract thread port, MOVE_SEND of the last reference: kr=0x14
+thread port, after: type kr=0 0x10000
+end: reached

@@ -1,0 +1,17 @@
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<resources>
+    <string name="gpu_required">يحتاج iOS إلى معالج رسوميات (GPU) قادر على الرسم له، ومعالج هذا الجهاز لا يستطيع ذلك. يُحتفظ بما ثُبّت.</string>
+    <string name="gpu_unsupported">معالج الرسوميات لا يستطيع الرسم لنظام iOS: هذا الجهاز غير مدعوم.</string>
+    <string name="gpu_required_before">كانت الإصدارات السابقة ترسم iOS على المعالج المركزي هنا دون سؤال. أصبح القرار الآن لك، في أسفل هذه الصفحة. يُحتفظ بما ثُبّت.</string>
+    <string name="gpu_required_android">يتطلب العرض بالعتاد Android 11 أو أحدث: هذا الجهاز غير مدعوم.</string>
+    <string name="gpu_required_build">هذا الإصدار من التطبيق لا يدعم معالج الرسوميات.</string>
+    <string name="gpu_required_report">للإبلاغ عن معالج الرسوميات في هذا الجهاز، انسخ التفاصيل أدناه.</string>
+    <string name="gpu_cpu_anyway">استخدام العرض بالمعالج المركزي رغم ذلك</string>
+    <string name="gpu_cpu_title">استخدام العرض بالمعالج المركزي؟</string>
+    <string name="gpu_cpu_detail">هذا الجهاز غير مدعوم. عند الرسم على المعالج المركزي بدلًا من معالج الرسوميات، يتقطّع iOS وينخفض معدل الإطارات، ولا تُرسم بعض الشاشات والتطبيقات بشكل صحيح.\n\nهذا متوقع وليس خطأً: لن يُنظر في مشكلات السرعة أو الرسم على هذا الجهاز.</string>
+    <string name="gpu_cpu_confirm">الاستخدام رغم ذلك</string>
+    <string name="gpu_cpu_wait">الاستخدام رغم ذلك (%1$d)</string>
+    <string name="settings_cpu_rendering">العرض بالمعالج المركزي (غير مدعوم)</string>
+    <string name="settings_cpu_rendering_detail">يعمل iOS رغم أن معالج الرسوميات في هذا الجهاز لا يستطيع الرسم له. بطيء؛ ومشكلات السرعة أو الرسم متوقعة.</string>
+    <string name="settings_cpu_rendering_lighter">لتخفيف العبء عن المعالج، يُرسم iPhone بدقة 2×، ويُشغَّل خيار «تقليل الشفافية» في iOS. يُطبَّق عند تشغيل iPhone التالي.</string>
+</resources>

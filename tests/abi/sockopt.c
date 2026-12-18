@@ -1,11 +1,16 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-// Socket options that are read back: SO_NOSIGPIPE, the receive timeout, the type; and a
-// closed descriptor.
+// Socket options that are read back: SO_NOSIGPIPE, the receive timeout, the type, the buffer
+// sizes; and a closed descriptor. A buffer size reads back as it was set, up to
+// kern.ipc.maxsockbuf, where Linux reads back twice what it kept. That limit is the machine's
+// (XNU lowers its 8 MiB on a small mbuf pool: 6 MiB on a Mac in CI), so a size above it is
+// recorded against the sysctl, not as a number.
 #include <errno.h>
+#include <limits.h>
 #include <netinet/in.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/sysctl.h>
 #include <sys/time.h>
 
 #include "abi.h"
@@ -54,6 +59,27 @@ int main(void) {
   errno = 0;
   r = setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, 4);
   REC("set RCVTIMEO, 4 bytes", "r=%d errno=%d", r, r ? errno : 0);
+
+  set_int("set RCVBUF 100000", fd, SO_RCVBUF, 100000);
+  get_int("RCVBUF after 100000", fd, SO_RCVBUF);
+  set_int("set RCVBUF 1", fd, SO_RCVBUF, 1);
+  get_int("RCVBUF after 1", fd, SO_RCVBUF);
+  set_int("set RCVBUF INT_MAX", fd, SO_RCVBUF, INT_MAX);
+  int most = 0, value = 0;
+  size_t most_len = sizeof most;
+  int sr = sysctlbyname("kern.ipc.maxsockbuf", &most, &most_len, NULL, 0);
+  REC("kern.ipc.maxsockbuf", "r=%d len=%zu", sr, most_len);
+  len = sizeof value;
+  r = getsockopt(fd, SOL_SOCKET, SO_RCVBUF, &value, &len);
+  REC("RCVBUF after INT_MAX", "r=%d len=%u %s", r, len,
+      value == most ? "kern.ipc.maxsockbuf" : value > most ? "above kern.ipc.maxsockbuf" : "below it");
+  set_int("set RCVBUF 0", fd, SO_RCVBUF, 0);
+  set_int("set RCVBUF -1", fd, SO_RCVBUF, -1);
+  set_int("set SNDBUF 50000", fd, SO_SNDBUF, 50000);
+  get_int("SNDBUF after 50000", fd, SO_SNDBUF);
+  errno = 0;
+  r = setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &tv, 2);
+  REC("set SNDBUF, 2 bytes", "r=%d errno=%d", r, r ? errno : 0);
 
   close(fd);
   get_int("ERROR of a closed descriptor", fd, SO_ERROR);

@@ -1,0 +1,4 @@
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<resources>
+    <string name="update_rate_limited">このネットワークから GitHub に行える更新確認の回数が、1 時間あたりの上限に達しました。VPN などで同じ IP アドレスを使う場合、この上限は他の利用者と共有されます。しばらくしてからもう一度お試しください。</string>
+</resources>

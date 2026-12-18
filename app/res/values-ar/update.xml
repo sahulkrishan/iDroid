@@ -1,0 +1,4 @@
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<resources>
+    <string name="update_rate_limited">استنفدت هذه الشبكة الحد الأقصى لعمليات الفحص التي يسمح بها GitHub في الساعة (وهو حد يتشاركه كثيرون خلف عنوان واحد، كما في شبكات VPN). حاول مرة أخرى لاحقًا.</string>
+</resources>

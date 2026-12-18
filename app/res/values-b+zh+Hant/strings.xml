@@ -119,7 +119,7 @@
 
     <string name="first_boot_title">首次啟動</string>
     <string name="first_boot_body">iOS 的首次啟動會建立應用註冊庫和主螢幕，<b>大約需要一分鐘</b>，以後啟動會更快。\n\n• 保持 iDroid 在前臺、螢幕常亮。不要從最近任務裡劃掉它：這可能會中斷設定。\n• 最好接上充電器：處理器會滿負荷工作。\n• 從左邊緣滑動的 Android 返回手勢就是 iOS 的返回；音量鍵就是 iPhone 的音量鍵。</string>
-    <string name="first_boot_body_mac">macOS 首次啟動會進入登入視窗並初始化桌面環境，<b>大約需要一分鐘</b>，以後啟動會更快。\n\n• 在登入視窗使用初始賬號 <b>darwin</b> 和密碼 <b>darwin</b> 登入。\n• 點選右下角懸浮的 <b>⌨</b> 按鈕可開啟 Android 鍵盤與 Mac 修飾鍵欄。\n• 螢幕作為相對觸控板使用：單指移動指標、輕點左鍵、雙指輕點右鍵或滾動。將指標移到視窗標題欄，單指按住半秒再滑動即可拖動視窗。\n• 保持 iDroid 在前臺、螢幕常亮，最好接上充電器。</string>
+    <string name="first_boot_body_mac">macOS 首次啟動會進入登入視窗並初始化桌面環境，<b>大約需要一分鐘</b>，以後啟動會更快。\n\n• 在登入視窗使用初始賬號 <b>darwin</b> 和密碼 <b>darwin</b> 登入。\n• 預設可直接觸控螢幕。向下拉動或輕點螢幕頂端中央的小把手，即可開啟 Mac 控制列，隨時在直接觸控與<b>觸控板</b>模式之間切換。在觸控板模式下，單指滑動可移動指標，輕點相當於按一下滑鼠左鍵，按住半秒後滑動即可拖曳。雙指輕點相當於按一下滑鼠右鍵，雙指滑動即可捲動。\n• 從頂端控制列或右下角的浮動 <b>⌨</b> 按鈕開啟 Android 鍵盤與 Mac 修飾鍵。浮動按鈕可在設定中隱藏。\n• 保持 iDroid 在前臺、螢幕常亮，最好接上充電器。</string>
     <string name="first_boot_start">啟動 iOS</string>
     <string name="first_boot_no_firmware">韌體還沒有安裝。</string>
 
@@ -133,6 +133,13 @@
     <string name="ipa_pick">安裝 IPA</string>
     <string name="ipa_pick_detail">從安卓本地選擇 .ipa 或 .tipa 檔案並安裝到 %1$s</string>
     <string name="share_install">iDroid 助手</string>
+    <string name="folder_title">共用 Android 資料夾</string>
+    <string name="folder_detail">選擇要讓 iOS App 以唯讀方式存取的資料夾，再透過 iDroid 助手連線。已下載的副本會保留在 iOS 中。</string>
+    <string name="folder_selected">正在共用 %1$s。停止共用後，已下載的副本仍會保留在 iOS 中。</string>
+    <string name="folder_choose">選擇資料夾</string>
+    <string name="folder_stop">停止共用</string>
+    <string name="folder_ready">已取得資料夾的存取權。請在 iOS 中開啟 iDroid 助手並連線。</string>
+    <string name="folder_failed">無法保留此資料夾的讀取權限</string>
     <string name="share_detail">管理 iOS 助手，用於分享安裝 IPA、TIPA 和傳遞剪貼簿文字</string>
     <string name="share_detail_pad">管理 iPad 助手，用於分享安裝 IPA、TIPA 檔案</string>
     <string name="helper_install_pad">在 iPad 中安裝 iDroid 助手，以便從分享選單安裝 IPA、TIPA 檔案？</string>
@@ -172,12 +179,33 @@
 
     <!-- 設定（SettingsActivity），長按 App 圖示進入。 -->
     <string name="settings_title">設定</string>
+    <string name="settings_search_hint">搜尋設定</string>
+    <string name="settings_search_empty">找不到符合的設定</string>
+    <string name="settings_appearance">外觀</string>
+    <string name="settings_theme">主題</string>
+    <string name="theme_system">依照系統設定</string>
+    <string name="theme_light">淺色</string>
+    <string name="theme_dark">深色</string>
+    <string name="settings_language">語言</string>
+    <string name="settings_language_app">App 語言</string>
+    <string name="settings_language_system">系統預設</string>
+    <string name="settings_language_note">iDroid 介面會使用這個語言。</string>
+    <string name="settings_language_guest">客體系統語言</string>
+    <string name="settings_language_guest_system">依照 Android 設定</string>
+    <string name="settings_language_guest_note">客體系統會在下次啟動時使用這個語言。</string>
     <string name="settings_version">版本 %1$s</string>
     <string name="settings_update">檢查更新</string>
     <string name="settings_beta">接收測試版</string>
     <string name="settings_beta_detail">同時提示由最新程式碼構建的測試版（每次程式碼更新都會構建）</string>
     <string name="settings_beta_note">測試版釋出前未經測試。關閉後，已安裝的測試版會保留到下一個正式版：安卓不能用舊版本覆蓋安裝新版本。</string>
     <string name="settings_device">裝置</string>
+    <string name="settings_cat_display">顯示與圖形</string>
+    <string name="settings_cat_controls">導航與輸入</string>
+    <string name="settings_cat_apps">應用與檔案</string>
+    <string name="settings_cat_hardware">硬體與權限</string>
+    <string name="settings_cat_support">反饋與診斷</string>
+    <string name="settings_cat_about">關於與更新</string>
+    <string name="settings_advanced">進階</string>
     <string name="settings_device_current">當前執行</string>
     <string name="settings_device_switch">切換到 %1$s？</string>
     <string name="settings_device_switch_detail">%1$s 會關機，裡面的資料保留。還沒有韌體的裝置會先下載自己的韌體。</string>
@@ -189,6 +217,7 @@
     <string name="location_denied">未允許。如需在地圖中定位，請點一下此處，前往「權限 → 位置」，允許僅在使用 iDroid 時存取。</string>
     <string name="settings_camera">iPhone 相機</string>
     <string name="settings_camera_detail">不使用相機時可關閉此功能，減少記憶體和 GPU 佔用。下次啟動 iOS 時生效。</string>
+    <string name="bluetooth_permission_off">若要在 iOS 中搜尋藍牙裝置，請在 Android 的 iDroid 應用程式權限中允許存取「附近的裝置」，然後在 iOS 中重新開啟藍牙。</string>
     <string name="camera_permission_off">請在 Android 的 iDroid 應用程式設定中允許使用相機。</string>
     <string name="camera_wide">優先使用超廣角</string>
     <string name="camera_wide_detail">下次開啟 iPhone 後置相機時使用最廣視角。iOS 中的變焦標籤維持不變。</string>
@@ -197,6 +226,11 @@
     <string name="stop_on_remove">移除工作時關閉 iOS</string>
     <string name="stop_on_remove_detail">從 Android 最近使用的應用程式移除 iPhone 會結束目前工作階段，未儲存的內容可能遺失。只回到主畫面仍會繼續執行。</string>
     <string name="settings_pip_off">返回安卓桌面時，將 %1$s 放到後臺</string>
+    <string name="settings_island">頂部缺口</string>
+    <string name="settings_island_off">關閉</string>
+    <string name="settings_island_island">動態島</string>
+    <string name="settings_island_notch">瀏海</string>
+    <string name="settings_island_note">僅外觀: 在面板上繪製瀏海或動態島。客系統的安全區域和動態島互動不受影響。</string>
     <string name="settings_watch_charger">手錶放在充電器上</string>
     <string name="settings_watch_charger_on">隨手機充電，閒置時進入床頭鐘模式</string>
     <string name="settings_watch_charger_off">戴在手上，使用電池</string>
@@ -214,6 +248,11 @@
     <string name="settings_mac_touchscreen">原生觸屏</string>
     <string name="settings_mac_trackpad">觸控板</string>
     <string name="settings_mac_touch_external">macOS 顯示在外接螢幕上時，本機會作為觸控板。</string>
+    <string name="settings_mac_keyboard_button">懸浮鍵盤按鈕</string>
+    <string name="settings_mac_keyboard_button_detail">在右下角顯示 ⌨ 按鈕。若已啟用頂端快捷列的下拉把手，也可以從快捷列開啟鍵盤。若兩者都關閉，就必須回到設定重新啟用其中一項。</string>
+    <string name="settings_mac_top_handle">頂端快捷列下拉把手</string>
+    <string name="settings_mac_top_handle_detail">在選單列頂端中央顯示快捷列的下拉把手。若同時關閉把手和懸浮鍵盤按鈕，就必須回到設定重新啟用其中一項，才能開啟螢幕鍵盤。</string>
+    <string name="mac_bar_handle_desc">展開 Mac 控制列</string>
     <string name="settings_refresh">重新整理率</string>
     <string name="settings_refresh_auto">自動</string>
     <string name="settings_refresh_auto_detail">自動：按此螢幕的重新整理率繪製</string>
@@ -237,7 +276,6 @@
     <string name="logs_text_detail">若 ZIP 上傳失敗，可預覽裝置資訊和日誌片段。分享前請刪除個人資訊。</string>
     <string name="logs_collecting">正在收集日誌…</string>
     <string name="logs_failed">收集日誌失敗：%1$s</string>
-    <string name="settings_about">關於</string>
     <string name="settings_licenses">開源許可</string>
     <string name="about_body">iDroid 在一個 Android App 裡執行 iPhone 的系統 iOS，直接跑在這臺裝置的處理器上。</string>
     <string name="about_site">網站</string>
@@ -263,6 +301,17 @@
     <string name="update_latest">%1$s 已是最新版本</string>
     <string name="update_available">有新版本 %1$s</string>
     <string name="update_failed">檢查失敗：%1$s</string>
+
+    <string name="boot_preparing">正在準備 iOS · %1$d 秒</string>
+    <string name="boot_panel">等待面板連線 · %1$d 秒</string>
+    <string name="boot_frame">等待畫面出現 · %1$d 秒</string>
+    <string name="boot_home">等待桌面就緒訊號 · %1$d 秒</string>
+    <string name="boot_help">%1$s\n查看診斷資訊</string>
+    <string name="boot_wait">繼續等待</string>
+    <string name="boot_hide">隱藏提示</string>
+    <string name="boot_restart">重新啟動 iOS</string>
+    <string name="boot_confirm">首次啟動可能需要幾分鐘。強制重新啟動可能會導致未儲存的內容遺失。本次啟動的摘要會保留在裝置上，可在「啟動與顯示診斷」中查看。</string>
+    <string name="boot_previous">上次重新啟動前</string>
 
     <string name="diag_title">啟動與顯示診斷</string>
     <string name="diag_none">本次應用執行期間沒有本地啟動記錄。</string>
@@ -290,4 +339,21 @@
     <string name="running_channel">系統執行中</string>
     <string name="running_title">iOS 正在執行</string>
     <string name="running_text">在後臺保持執行，以便通知和計時器繼續工作。</string>
+    <string name="settings_sileo">Sileo 與 rootless 環境</string>
+    <string name="settings_sileo_detail">下載並在 /var/jb 下安裝 Procursus 命令列工具、dpkg/apt 與 Sileo</string>
+    <string name="settings_sileo_confirm">啟用 Sileo？</string>
+    <string name="settings_sileo_enable">啟用</string>
+    <string name="settings_sileo_warning">僅供學習。Sileo 預設關閉。Sileo 和 Procursus 引導環境不屬於 iDroid：啟用時會從各自專案（github.com/Sileo 與 apt.procurs.us）下載（約 23 MB），它們依各自的授權條款提供，並在下次啟動時安裝。再次啟用會沿用現有環境，不會還原已移除的套件。套件可執行指令稿並修改虛擬裝置中的檔案，請只安裝可信的套件。\n\n外掛注入須另行開啟開關並安裝注入器。關閉 Sileo 後，已安裝的套件和圖示仍會保留。</string>
+    <string name="settings_sileo_downloading">正在下載 Sileo 和 Procursus 引導環境… %1$d%%</string>
+    <string name="settings_sileo_download_failed">無法下載 Sileo 和 Procursus 引導環境，Sileo 維持關閉。\n\n%1$s</string>
+    <string name="settings_tweaks">啟用外掛注入</string>
+    <string name="settings_tweaks_detail">下次啟動時將已安裝的外掛載入 SpringBoard、客體應用程式及外掛指定的系統常駐程式</string>
+    <string name="settings_tweaks_confirm">啟用外掛注入？</string>
+    <string name="settings_tweaks_enable">啟用注入</string>
+    <string name="settings_tweaks_warning">預設關閉。此設定在下次啟動時生效，且僅在安裝了相容的注入器和外掛後才會載入外掛。外掛會在 SpringBoard、客體應用程式及其指定的系統常駐程式中執行，可讀取或修改客體資料，也可能造成當機或無法啟動。請只安裝可信且相容此 iOS 版本的外掛。\n\nSpringBoard 連續當機後，iDroid 會嘗試不載入外掛啟動並顯示安全模式提醒；此措施無法解決所有故障。若需恢復，請關閉此開關並重新啟動客體系統，再到 Sileo 移除有問題的外掛。關閉開關不會解除安裝套件或撤銷其變更。</string>
+    <string name="safemode_channel">安全模式提醒</string>
+    <string name="safemode_title">SpringBoard 已進入安全模式</string>
+    <string name="safemode_body_culprit">啟用外掛後 SpringBoard 反覆崩潰，已暫時停用外掛。\n\n疑似外掛：%1$s\n\n請開啟 Sileo 解除安裝該外掛，然後重新啟動主畫面。</string>
+    <string name="safemode_body_loaded">啟用外掛後 SpringBoard 反覆崩潰，已暫時停用外掛。\n\n已載入外掛：%1$s\n\n請開啟 Sileo 解除安裝不相容的外掛，然後重新啟動主畫面。</string>
+    <string name="safemode_body_unknown">啟用外掛後 SpringBoard 反覆崩潰，已暫時停用外掛。\n\n請開啟 Sileo 解除安裝最近安裝的外掛，然後重新啟動主畫面。</string>
 </resources>

@@ -1,0 +1,113 @@
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<resources>
+    <string name="mac_desktop_title">Escritorio en una computadora</string>
+    <string name="mac_desktop_summary_off">Usa macOS a pantalla completa en una computadora mediante scrcpy o una pantalla externa</string>
+    <string name="mac_desktop_summary_on">Listo · %1$s</string>
+    <string name="mac_desktop_summary_connected">Pantalla conectada · %1$s</string>
+
+    <string name="mac_desktop_status_heading">Comprobación del entorno</string>
+    <string name="mac_desktop_check_android">Android y entrada UHID</string>
+    <string name="mac_desktop_check_android_uhid">Android %1$s (API %2$d): compatible con pantalla virtual + ratón y teclado UHID</string>
+    <string name="mac_desktop_check_android_mirror">Android %1$s (API %2$d): se recomienda Duplicar + UHID o Pantalla externa (el ratón UHID en pantalla virtual necesita Android 15 o posterior)</string>
+    <string name="mac_desktop_check_android_sdk">Android %1$s (API %2$d): modo Pantalla virtual (SDK) o Pantalla externa (UHID y el audio necesitan Android 11 o posterior)</string>
+    <string name="mac_desktop_check_android_mirror_sdk">Android %1$s (API %2$d): modo Duplicar (SDK) o Pantalla externa (la pantalla virtual necesita Android 10 o posterior; UHID y el audio, Android 11 o posterior)</string>
+    <string name="mac_desktop_check_dev">Opciones para desarrolladores</string>
+    <string name="mac_desktop_check_dev_on">Activadas</string>
+    <string name="mac_desktop_check_dev_off">Desactivadas: actívalas en Acerca del teléfono (toca 7 veces Número de compilación) para usar ADB y scrcpy</string>
+    <string name="mac_desktop_check_adb">Depuración por USB</string>
+    <string name="mac_desktop_check_adb_on">Activada</string>
+    <string name="mac_desktop_check_adb_off">Desactivada: activa la depuración por USB en Opciones para desarrolladores para que scrcpy pueda conectarse desde una computadora</string>
+    <string name="mac_desktop_check_display">Pantalla externa</string>
+    <string name="mac_desktop_check_display_found">Conectada: %1$s</string>
+    <string name="mac_desktop_check_display_none">Aún no hay ninguna conectada: conecta una por USB-C HDMI/DP o ejecuta scrcpy en tu computadora</string>
+
+    <string name="mac_desktop_setup_heading">Configuración de la computadora (scrcpy)</string>
+    <string name="mac_desktop_setup_body">Instala scrcpy (se recomienda la versión 3.3 o posterior) y ADB en tu computadora y conecta el teléfono por USB o ADB inalámbrico. Activa Escritorio en una computadora o toca Iniciar antes de ejecutar un comando con resolución personalizada. Elige el sistema operativo de tu computadora en la parte superior derecha del cuadro de comandos:</string>
+    <string name="mac_desktop_setup_install_label">Instalar scrcpy</string>
+    <string name="mac_desktop_setup_linux_note">Si tu distribución de Linux incluye una versión antigua de scrcpy (&lt; 3.3), descarga la más reciente de GitHub.</string>
+    <string name="mac_desktop_setup_releases">Abrir las versiones de scrcpy</string>
+    <string name="mac_desktop_setup_done">Ya instalé scrcpy</string>
+    <string name="mac_desktop_setup_reopen">Guía de configuración de la computadora</string>
+    <string name="mac_desktop_setup_reopen_detail">Instrucciones para instalar scrcpy y ADB (toca para verlas de nuevo)</string>
+
+    <string name="mac_desktop_launch_heading">Inicio y comando</string>
+    <string name="mac_desktop_launch_cmd_label">Comando de inicio</string>
+    <string name="mac_desktop_launch_tip_macos">Usa la tecla Opción derecha para los atajos propios de scrcpy, así Cmd, Ctrl y Opción izquierda van a macOS. Si scrcpy indica que hay varios dispositivos ADB (p. ej., USB + inalámbrico), añade -d (USB) o -e (inalámbrico).</string>
+    <string name="mac_desktop_launch_tip_pc">Usa la tecla Ctrl derecha para los atajos propios de scrcpy, así Ctrl, Alt y Super/Win van a macOS. Si scrcpy indica que hay varios dispositivos ADB (p. ej., USB + inalámbrico), añade -d (USB) o -e (inalámbrico).</string>
+    <string name="mac_desktop_launch_external_note">Conecta tu monitor por USB-C HDMI/DP o activa DeX o el modo de escritorio y toca Iniciar. macOS pasa automáticamente a la pantalla externa y convierte la de este teléfono en un trackpad.</string>
+    <string name="mac_desktop_copy">Copiar</string>
+    <string name="mac_desktop_copied">Copiado</string>
+    <string name="mac_desktop_share">Compartir</string>
+    <string name="mac_desktop_share_title">Compartir el comando de scrcpy</string>
+    <string name="mac_desktop_start">Iniciar</string>
+    <string name="mac_desktop_restarting">Reiniciando macOS…</string>
+
+    <string name="mac_desktop_options_heading">Pantalla y entrada</string>
+    <string name="mac_desktop_enable">Activar Escritorio en una computadora</string>
+    <string name="mac_desktop_enable_on">Usa la resolución y las preferencias de entrada de abajo cuando arranca macOS</string>
+    <string name="mac_desktop_enable_off">Desactivado: usa las dimensiones de la pantalla predeterminada o externa</string>
+    <string name="mac_desktop_resolution">Resolución y relación de aspecto</string>
+    <string name="mac_desktop_resolution_auto_detail">Automática · se ajusta a la pantalla de destino (%1$s)</string>
+    <string name="mac_desktop_resolution_custom_detail">Personalizada · %1$s</string>
+    <string name="mac_desktop_custom_title">Resolución personalizada</string>
+    <string name="mac_desktop_custom_hint">Píxeles en horizontal (ancho 640–3840, alto 480–2560, redondeados a valores pares)</string>
+    <string name="mac_desktop_custom_width">Ancho (px)</string>
+    <string name="mac_desktop_custom_height">Alto (px)</string>
+
+    <string name="mac_desktop_mode">Modo de conexión</string>
+    <string name="mac_desktop_mode_virtual_uhid">Pantalla virtual + UHID</string>
+    <string name="mac_desktop_mode_virtual_uhid_desc">Ventana a pantalla completa en la computadora con la relación de aspecto exacta y teclado y ratón UHID por hardware (Android 15 o posterior)</string>
+    <string name="mac_desktop_mode_mirror_uhid">Duplicar + UHID</string>
+    <string name="mac_desktop_mode_mirror_uhid_desc">Teclado y ratón UHID completos en Android 11–14 (apaga la pantalla del teléfono)</string>
+    <string name="mac_desktop_mode_virtual_sdk">Pantalla virtual (SDK)</string>
+    <string name="mac_desktop_mode_virtual_sdk_desc">Ventana virtual en la computadora con ratón y teclado del SDK (Android 10–14)</string>
+    <string name="mac_desktop_mode_mirror_sdk">Duplicar (SDK)</string>
+    <string name="mac_desktop_mode_mirror_sdk_desc">Modo compatible: duplica la pantalla con entrada del SDK (Android 8.0–9)</string>
+    <string name="mac_desktop_mode_external">Pantalla externa / DeX</string>
+    <string name="mac_desktop_mode_external_desc">USB-C HDMI/DP directo, DeX o pantalla de escritorio para desarrolladores, sin scrcpy</string>
+
+    <string name="mac_desktop_video_codec">Códec de video</string>
+    <string name="mac_desktop_video_codec_h265">H.265 (HEVC)</string>
+    <string name="mac_desktop_video_codec_h265_desc">Comprime mejor, con texto y degradados más nítidos (recomendado si es compatible)</string>
+    <string name="mac_desktop_video_codec_h264">H.264 (AVC)</string>
+    <string name="mac_desktop_video_codec_h264_desc">La mayor compatibilidad de codificadores para dispositivos antiguos</string>
+    <string name="mac_desktop_video_codec_av1">AV1</string>
+    <string name="mac_desktop_video_codec_av1_desc">La compresión más eficiente en dispositivos con codificador AV1 por hardware</string>
+
+    <string name="mac_desktop_video_bitrate">Tasa de bits de video</string>
+    <string name="mac_desktop_video_bitrate_24">24 Mbps</string>
+    <string name="mac_desktop_video_bitrate_24_desc">Menos ancho de banda: adecuado para ADB inalámbrico</string>
+    <string name="mac_desktop_video_bitrate_40">40 Mbps</string>
+    <string name="mac_desktop_video_bitrate_40_desc">Equilibrio entre detalle y claridad del color (recomendado)</string>
+    <string name="mac_desktop_video_bitrate_60">60 Mbps</string>
+    <string name="mac_desktop_video_bitrate_60_desc">Alta calidad para QHD / WQXGA por USB</string>
+    <string name="mac_desktop_video_bitrate_80">80 Mbps</string>
+    <string name="mac_desktop_video_bitrate_80_desc">Máxima fidelidad por USB</string>
+
+    <string name="mac_desktop_full_range_color">Color BT.709 de rango completo</string>
+    <string name="mac_desktop_full_range_color_on">Solicita una salida BT.709 completa de 0–255 para reducir los colores deslavados (color-range=1, color-standard=1)</string>
+    <string name="mac_desktop_full_range_color_off">Usa el rango y la matriz de color predeterminados del codificador</string>
+
+    <string name="mac_desktop_swap_alt_cmd">Intercambiar Alt ↔ Cmd</string>
+    <string name="mac_desktop_swap_alt_cmd_on">Alt funciona como Comando (⌘) y Meta/Win como Opción (⌥): práctico con teclados de Windows/Linux</string>
+    <string name="mac_desktop_swap_alt_cmd_off">Asignación estándar: Alt → Opción (⌥), Meta/Win/Cmd → Comando (⌘)</string>
+    <string name="mac_desktop_natural_scroll">Desplazamiento natural</string>
+    <string name="mac_desktop_natural_scroll_on">La dirección del desplazamiento sigue el movimiento de los dedos en el trackpad</string>
+    <string name="mac_desktop_natural_scroll_off">Dirección estándar de la rueda del ratón en una computadora</string>
+    <string name="mac_desktop_hide_overlay">Ocultar el botón del teclado en pantalla</string>
+    <string name="mac_desktop_hide_overlay_on">Oculta el botón flotante ⌨ mientras hay un teclado físico conectado</string>
+    <string name="mac_desktop_hide_overlay_off">Mantiene en pantalla el botón flotante ⌨ si está activado en Ajustes</string>
+    <string name="mac_desktop_forward_audio">Enviar el audio a la computadora</string>
+    <string name="mac_desktop_forward_audio_on">Transmite el sonido de macOS a los altavoces de tu computadora mediante scrcpy</string>
+    <string name="mac_desktop_forward_audio_off">Mantiene el sonido en el teléfono (--no-audio)</string>
+    <string name="mac_desktop_turn_screen_off">Apagar la pantalla del teléfono</string>
+    <string name="mac_desktop_turn_screen_off_on">Apaga la pantalla del teléfono mientras se duplica (--turn-screen-off)</string>
+    <string name="mac_desktop_turn_screen_off_off">Mantiene encendida la pantalla del teléfono mientras se duplica</string>
+    <string name="mac_desktop_footer">La resolución y la relación de aspecto se aplican cuando macOS se inicia o se reinicia.</string>
+
+    <string name="mac_desktop_restart_title">¿Reiniciar macOS a %1$s?</string>
+    <string name="mac_desktop_restart_body">macOS se está ejecutando a %1$s. ¿Quieres reiniciarlo ahora para aplicar la nueva resolución y relación de aspecto?</string>
+    <string name="mac_desktop_restart_body_unknown">macOS ya se está ejecutando desde una sesión anterior. ¿Quieres reiniciarlo ahora para aplicar %1$s?</string>
+    <string name="mac_desktop_restart_now">Reiniciar e iniciar</string>
+    <string name="mac_desktop_open_without_restart">Abrir la sesión actual</string>
+</resources>

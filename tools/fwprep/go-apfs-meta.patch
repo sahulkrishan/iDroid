@@ -1,0 +1,143 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Local follow-up to github.com/blacktop/go-apfs v1.0.34 (Apache-2.0), for disk images (hfs.go):
+# expose the volume name, modification times and extended attributes, and accept the resource
+# tables of compressed files that afsctool and older macOS write (LZVN chunks past 64 KiB + 1,
+# up to twice that, and slack at the end of the fork), with the reader test updated to match.
+
+--- a/reader.go
++++ b/reader.go
+@@ -96,6 +96,7 @@
+ 	root        uint64
+ 	extentRoot  uint64
+ 	sealed      bool                           // the volume sets APFS_INCOMPAT_SEALED_VOLUME
++	name        string
+ 	sum         func([]byte) [sha256.Size]byte // a sealed tree's hash of a node
+ 	cache       *lru.Cache[uint64, *readerBlock]
+ }
+@@ -148,6 +149,8 @@
+ 	Mode fs.FileMode
+ 	UID  uint32
+ 	GID  uint32
++	// ModTime is the inode's modification time (nanoseconds since 1970).
++	ModTime int64
+ }
+ 
+ // OpenReader opens the container held in the first size bytes of source, using
+@@ -225,6 +228,10 @@
+ 	r.rootOID = le.Uint64(volume[136:])
+ 	r.extentRoot = le.Uint64(volume[1032:])
+ 	r.sealed = le.Uint64(volume[56:])&uint64(types.APFS_INCOMPAT_SEALED_VOLUME) != 0
++	r.name = string(bytes.TrimRight(volume[704:960], "\x00"))
++	if i := strings.IndexByte(r.name, 0); i >= 0 {
++		r.name = r.name[:i]
++	}
+ 	r.sum = sha256.Sum256
+ 	// A seal without integrity metadata has the first hash there was.
+ 	if meta := le.Uint64(volume[1024:]); r.sealed && meta != 0 {
+@@ -727,6 +734,58 @@
+ 		return nil, err
+ 	}
+ 	return value, nil
++}
++
++// VolumeName is the volume's name (apfs_volname).
++func (r *Reader) VolumeName() string { return r.name }
++
++// Xattr is an extended attribute's name and value.
++type Xattr struct {
++	Name  string
++	Value []byte
++}
++
++// Xattrs returns the extended attributes of inode id, each of at most limit bytes (larger
++// ones are left out), without those that are the file's contents or link target: the
++// symbolic link's, and a compressed file's com.apple.decmpfs and resource fork.
++func (r *Reader) Xattrs(id uint64, limit int64) ([]Xattr, error) {
++	records, err := r.records(id, false)
++	if err != nil {
++		return nil, err
++	}
++	var list []Xattr
++	compressed := false
++	for _, rec := range records {
++		if rec.kind() != kindXattr {
++			continue
++		}
++		name, x, err := parseXattr(rec)
++		if err != nil {
++			return nil, err
++		}
++		switch name {
++		case types.XATTR_DECMPFS_EA_NAME:
++			compressed = true
++			continue
++		case types.XATTR_SYMLINK_EA_NAME:
++			continue
++		}
++		value, err := r.xattrValue(x, limit)
++		if err != nil {
++			continue
++		}
++		list = append(list, Xattr{name, value})
++	}
++	if compressed {
++		kept := list[:0]
++		for _, x := range list {
++			if x.Name != types.XATTR_RESOURCEFORK_EA_NAME {
++				kept = append(kept, x)
++			}
++		}
++		list = kept
++	}
++	return list, nil
+ }
+ 
+ // Readlink returns the target of the symbolic link with inode number id.
+@@ -890,6 +949,7 @@
+ 	}
+ 	file.Mode = inodeMode(inode)
+ 	file.UID = le.Uint32(inode[72:76])
++	file.ModTime = int64(le.Uint64(inode[24:32]))
+ 	file.GID = le.Uint32(inode[76:80])
+ 	return file, nil
+ }
+@@ -1057,13 +1117,13 @@
+ 		return nil, err
+ 	}
+ 	start := le.Uint32(table)
+-	if start != uint32(len(table)) || int64(le.Uint32(table[len(table)-4:])) != source.Size {
++	if start < uint32(len(table)) || int64(le.Uint32(table[len(table)-4:])) > source.Size {
+ 		return nil, fmt.Errorf("invalid resource table")
+ 	}
+ 	chunks := make([]resourceChunk, count)
+ 	for i := range chunks {
+ 		end := le.Uint32(table[(i+1)*4:])
+-		if end <= start || end-start > readerChunkSize+1 {
++		if end <= start || end-start > 2*readerChunkSize {
+ 			return nil, fmt.Errorf("invalid resource offsets")
+ 		}
+ 		chunks[i] = resourceChunk{int64(start), end - start}
+--- a/reader_test.go
++++ b/reader_test.go
+@@ -600,10 +600,20 @@
+ 			t.Fatalf("offset %d: error = %v, want %q", tc.offset, err, tc.want)
+ 		}
+ 	}
+-	oversized := testFork(make([]byte, readerChunkSize+2), []byte{6, 'B'})
++	// LZVN may take a little more than the chunk it encodes (afsctool writes such chunks);
++	// twice the chunk size is the limit.
++	if err := open(testFork(make([]byte, readerChunkSize+2), []byte{6, 'B'})); err != nil {
++		t.Fatalf("slightly oversized chunk: %v", err)
++	}
++	oversized := testFork(make([]byte, 2*readerChunkSize+1), []byte{6, 'B'})
+ 	if err := open(oversized); !errContains(err, "invalid resource offsets") {
+ 		t.Fatalf("oversized chunk: error = %v, want an offsets error", err)
+ 	}
++	// Slack after the last chunk is allowed.
++	slack := append(bytes.Clone(fork), 0, 0, 0, 0)
++	if err := open(slack); err != nil {
++		t.Fatalf("trailing slack: %v", err)
++	}
+ 	if err := open(fork[:8]); !errors.Is(err, io.EOF) {
+ 		t.Fatalf("truncated table: error = %v, want io.EOF", err)
+ 	}

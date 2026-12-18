@@ -1,0 +1,536 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: TangYuanqing <22631775+TangYuanqing@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 11:30:22 +0800
+Subject: [PATCH] Without rasterization order, a fetching draw's instances are
+ drawn one at a time
+
+A fragment's in-place read answers earlier instances of its own draw only where the device orders
+reads by primitive, as it answers earlier triangles. Core Animation clears, fills and blits a
+path's coverage in a single-sample R32Float attachment with instanced four-vertex strips that read
+it in place, and a Metal strip restarts, so those draws carry primitive restart: the triangle split
+took none of them. On an Adreno 750 the instances of one draw raced, and the magnifying glass of a
+Liquid Glass search field vanished from whole frames while Settings' Liquid Glass slider moved.
+
+Without VK_EXT_rasterization_order_attachment_access, a single-sample draw that reads its
+attachment in place, by a color fetch or by an extended-range blend the shader computes, and draws
+more than one instance is recorded one instance a draw, in Metal's order, so the in-pass barrier
+orders each instance's reads after the one before; a triangle list's instances are split by
+triangle too, instance by instance. Each draw keeps its [[instance_id]] (Vulkan's InstanceIndex
+counts from the first instance as Metal's from the base instance) and its own primitives, a
+strip's restarts included, so primitive restart stops only the split by triangle. A draw whose
+vertex function reads a draw base, or a binding of which steps by other than one instance
+(Draws::divided), stays whole.
+
+The one restart before a split draw is made, or left out after another split draw, by the rule the
+triangle split has (order_fetch_split): a draw split by instance counts as a split draw on both
+sides of it, as the in-pass barrier orders its instances as it orders triangles. On the Adreno 750
+a restart before every instance left as many frames without the glyph as the barrier alone.
+
+On a Galaxy S24 (Adreno 750), with the slider dragged back and forth, the frames without the glyph
+went from 136 of 361 to 10 of 354 with this change alone (on metal2vulkan 88dec0fc4). Both tests
+fail there without the split. The frames left have a cause of their own, which the next change takes.
+
+Tests: overlapping_instances_of_one_fetch_draw_see_both_writes_in_place,
+instances_of_a_fetching_strip_draw_in_order_under_their_own_ids.
+
+Upstream-Status: Pending
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: TangYuanqing <22631775+TangYuanqing@users.noreply.github.com>
+---
+ crates/metal2vulkan-runtime/src/counters.rs   |   8 +-
+ crates/metal2vulkan-runtime/src/render.rs     |   4 +
+ .../src/render_encoder.rs                     | 145 +++++++------
+ .../metal2vulkan-runtime/src/tests/fetch.rs   | 205 +++++++++++++++++-
+ .../src/tests/indirect.rs                     |   1 +
+ .../metal2vulkan-runtime/src/tests/labels.rs  |   2 +
+ 6 files changed, 295 insertions(+), 70 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/counters.rs b/crates/metal2vulkan-runtime/src/counters.rs
+index 181ceaf29ebbcca6899d758e0b924a54a67a7f59..a449d58713828c4621936e74268aace2a7996a57 100644
+--- a/crates/metal2vulkan-runtime/src/counters.rs
++++ b/crates/metal2vulkan-runtime/src/counters.rs
+@@ -4930,10 +4930,10 @@ pub struct Metrics {
+     /// moves of attachments to the feedback layout or of heap textures, and an execution's count
+     /// kernel. No Metal counterpart: a Metal render encoder is one pass.
+     pub rendering_interrupts: u64,
+-    /// Restarts before a framebuffer-fetch draw split one triangle at a time (on a device without
+-    /// rasterization order) that the encoder did not make, its rendering instance having drawn
+-    /// nothing yet or its last draw being such a split draw (`crate::render_encoder`). No Metal
+-    /// counterpart.
++    /// Restarts before a framebuffer-fetch draw split one instance or triangle at a time (on a
++    /// device without rasterization order) that the encoder did not make, its rendering instance
++    /// having drawn nothing yet or its last draw being such a split draw
++    /// (`crate::render_encoder`). No Metal counterpart.
+     pub fetch_restarts_skipped: u64,
+     /// Mesh draws refused because an object or mesh threadgroup was within Metal's maximum for its
+     /// stage and past the state's on this device, which the stage's Vulkan limits hold
+diff --git a/crates/metal2vulkan-runtime/src/render.rs b/crates/metal2vulkan-runtime/src/render.rs
+index 8b393dda5b01b1c2947543d3e462dc2b33ff300b..757c1c1b3ffdcd6d78f4d8cb31b888f79293d186 100644
+--- a/crates/metal2vulkan-runtime/src/render.rs
++++ b/crates/metal2vulkan-runtime/src/render.rs
+@@ -462,6 +462,9 @@ pub(crate) struct Draws {
+     /// Whether a draw must be at base instance 0: a binding has a divisor other than 1 and the
+     /// device does not report `supportsNonZeroFirstInstance` (VUID-vkCmdDraw-pNext-09461).
+     pub(crate) first_instance_zero: bool,
++    /// Whether a binding steps by other than one instance (a divisor other than 1): its
++    /// attribute's index counts from the draw's base instance.
++    pub(crate) divided: bool,
+     /// Whether the vertex function is post-tessellation: the content draws patches alone, through
+     /// its patch-class `VkPipeline`, and reads the encoder's tessellation factor buffer.
+     pub(crate) patches: bool,
+@@ -1988,6 +1991,7 @@ fn draws(
+         offsets,
+         blocks,
+         first_instance_zero: divided && !nonzero_first_instance,
++        divided,
+         patches: pipeline.graphics.tessellation.is_some(),
+         control_point_index_type: (pipeline.graphics.tessellation.as_ref())
+             .map_or(TessellationControlPointIndexType::None, |t| {
+diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
+index 4a1dee5874e79044c4c6bd622d787736da1fe6f7..ba621aeaa30e4a75d922d5a2f658052a58ee0771 100644
+--- a/crates/metal2vulkan-runtime/src/render_encoder.rs
++++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
+@@ -1086,10 +1086,10 @@ pub struct RenderCommandEncoder {
+     /// that it has no rasterization-order flag (`crate::render`): with the feature, it is their
+     /// writes alone that a later draw's read in place needs the barrier for.
+     in_place_unflagged: bool,
+-    /// The last draw recorded in the current rendering instance was a triangle of a
+-    /// framebuffer-fetch draw split one triangle at a time (`separate_fetch_triangles`), with no
+-    /// other draw since: the next such draw orders its reads after it by the in-pass barrier, as
+-    /// each of its own triangles does, and needs no restart ([`Self::order_fetch_split`]).
++    /// The last draw recorded in the current rendering instance was a piece, an instance or a
++    /// triangle, of a framebuffer-fetch draw split into them (`separate_fetches`), with no other
++    /// draw since: the next such draw orders its reads after it by the in-pass barrier, as each
++    /// of its own pieces does, and needs no restart ([`Self::order_fetch_split`]).
+     fetch_split_tail: bool,
+     /// A draw was recorded in the current rendering instance: since the pass began, or since the
+     /// last interrupt began it again.
+@@ -3313,8 +3313,8 @@ impl RenderCommandEncoder {
+     ///
+     /// No restart where the draw before this one, in this rendering instance, was itself a
+     /// split framebuffer-fetch draw (`tail`): the in-pass barrier, which orders each split
+-    /// triangle's reads after the one before it, orders this draw's first triangle the same way.
+-    /// Each restart stores and loads every attachment over the whole render area, a tiler's
++    /// instance's or triangle's reads after the one before it, orders this draw's first the same
++    /// way. Each restart stores and loads every attachment over the whole render area, a tiler's
+     /// costliest step, and Core Animation's material and blur layers draw one such draw after
+     /// another (`Metrics::fetch_restarts_skipped` counts the restarts so left out). The first
+     /// split of a rendering instance still orders the load.
+@@ -4295,7 +4295,7 @@ impl RenderCommandEncoder {
+         instances: Option<[u32; 2]>,
+     ) -> Result<(), Error> {
+         // Whether the draw before this one was a split framebuffer-fetch draw; any draw
+-        // ends that, and a split one sets it again once its triangles are recorded.
++        // ends that, and a split one sets it again once its pieces are recorded.
+         let fetch_split_tail = std::mem::take(&mut self.fetch_split_tail);
+         let Some(state) = &self.pipeline else {
+             return Err(Error::Refused(Refusal::NoPipeline));
+@@ -4407,10 +4407,11 @@ impl RenderCommandEncoder {
+                 Some((buffer, reached, place, vk::IndexType::from_raw(ty.as_raw())))
+             }
+         };
+-        // Without rasterization ordering, preserve the order of framebuffer fetches by
+-        // issuing one triangle at a time so the in-pass barrier can order their reads.
+-        // Restart before the list to store and reload the attachments. On Adreno 750 this
+-        // avoids black edges on in-place reads, without copying attachments per triangle.
++        // Without rasterization ordering, preserve the order of framebuffer fetches, and of the
++        // blends the shader computes over them, by issuing one instance, and of a list one
++        // triangle, at a time so the in-pass barrier can order their reads.
++        // Restart before the draw to store and reload the attachments. On Adreno 750 this
++        // avoids black edges on in-place reads, without copying attachments per piece.
+         // Skip draws whose shaders can observe the split or whose results prevent it.
+         if self.can_upgrade_own_inputs && !draws.in_place_colors.is_empty() {
+             self.ensure_own_inputs(true)?;
+@@ -4420,73 +4421,93 @@ impl RenderCommandEncoder {
+         };
+         let compiled = &state.inner.compiled;
+         let draws = &compiled.draws;
+-        let separate_fetch_triangles = self.own_inputs()
++        let separate_fetches = self.own_inputs()
+             && !self.core.raster_order
+             && self.pass.samples == vk::SampleCountFlags::TYPE_1
+             && !self.results.open()
+-            && topology == vk::PrimitiveTopology::TRIANGLE_LIST
+-            && !restart
+-            && instances.is_some_and(|[count, _]| count == 1)
+             && !draws.in_place_colors.is_empty()
+             && draws.planes_fetched.is_empty()
+             && !draws.patches
+             && !draws.reads_primitive_id
+             && !draws.writes_memory
+             && draws.stencil_bit.is_none();
+-        if separate_fetch_triangles {
+-            match call {
++        // The instances of one draw overlap as its triangles do (Core Animation clears, fills and
++        // blits a path's coverage with instanced strips that read it in place): one instance a
++        // draw, in Metal's order. Each keeps its own `[[instance_id]]`, which counts from the base
++        // instance in Vulkan as in Metal, and its own primitives, a strip's restarts included. A
++        // function that reads the base instance, or a binding that steps by other than one
++        // instance, would see the split.
++        let split_instances = separate_fetches
++            && !draws.reads_draw_bases
++            && !draws.divided
++            && instances
++                .is_some_and(|[count, base]| count > 1 && base.checked_add(count).is_some())
++            && matches!(
++                call,
+                 Call::Direct {
+-                    vertex_start,
+-                    vertex_count,
+-                } if !draws.reads_draw_bases
+-                    && vertex_count > 3
+-                    && vertex_count.is_multiple_of(3)
+-                    && vertex_start.checked_add(vertex_count).is_some() =>
+-                {
+-                    self.order_fetch_split(fetch_split_tail)?;
+-                    for offset in (0..vertex_count).step_by(3) {
+-                        self.draw(
+-                            (topology, restart),
+-                            Call::Direct {
+-                                vertex_start: vertex_start + offset,
+-                                vertex_count: 3,
+-                            },
+-                            instances,
+-                        )?;
+-                    }
+-                    self.fetch_split_tail = true;
+-                    return Ok(());
++                    vertex_count: 1..,
++                    ..
++                } | Call::Indexed {
++                    index_count: 1..,
++                    ..
+                 }
+-                Call::Indexed {
+-                    index_count,
+-                    indices,
+-                    base_vertex,
+-                } if index_count > 3 && index_count.is_multiple_of(3) => {
+-                    let size = match indices.index_type {
+-                        IndexType::UInt16 => 2,
+-                        IndexType::UInt32 => 4,
+-                    };
+-                    self.order_fetch_split(fetch_split_tail)?;
+-                    for offset in (0..index_count).step_by(3) {
+-                        let indices = IndexBuffer {
+-                            offset: indices.offset + u64::from(offset) * size,
+-                            ..indices
+-                        };
+-                        self.draw(
+-                            (topology, restart),
++            );
++        // The triangles of each instance recorded, where they are split too.
++        let triangles = match call {
++            _ if !separate_fetches
++                || topology != vk::PrimitiveTopology::TRIANGLE_LIST
++                || restart
++                || !(split_instances || instances.is_some_and(|[count, _]| count == 1)) =>
++            {
++                None
++            }
++            Call::Direct {
++                vertex_start,
++                vertex_count,
++            } if !draws.reads_draw_bases && vertex_start.checked_add(vertex_count).is_some() => {
++                Some(vertex_count)
++            }
++            Call::Indexed { index_count, .. } => Some(index_count),
++            _ => None,
++        }
++        .filter(|&vertices| vertices > 3 && vertices.is_multiple_of(3))
++        .map(|vertices| vertices / 3);
++        if let Some([count, base]) = instances.filter(|_| split_instances || triangles.is_some()) {
++            self.order_fetch_split(fetch_split_tail)?;
++            for instance in 0..count {
++                for triangle in 0..triangles.unwrap_or(1) {
++                    let piece = match call {
++                        Call::Direct { vertex_start, .. } if triangles.is_some() => Call::Direct {
++                            vertex_start: vertex_start + 3 * triangle,
++                            vertex_count: 3,
++                        },
++                        Call::Indexed {
++                            indices,
++                            base_vertex,
++                            ..
++                        } if triangles.is_some() => {
++                            let size = match indices.index_type {
++                                IndexType::UInt16 => 2,
++                                IndexType::UInt32 => 4,
++                            };
+                             Call::Indexed {
+                                 index_count: 3,
+-                                indices,
++                                indices: IndexBuffer {
++                                    offset: indices.offset + u64::from(3 * triangle) * size,
++                                    ..indices
++                                },
+                                 base_vertex,
+-                            },
+-                            instances,
+-                        )?;
+-                    }
+-                    self.fetch_split_tail = true;
+-                    return Ok(());
++                            }
++                        }
++                        whole => whole,
++                    };
++                    self.draw((topology, restart), piece, Some([1, base + instance]))?;
+                 }
+-                _ => {}
+             }
++            // The in-pass barrier orders an instance drawn whole as it orders a triangle, so a
++            // split draw after either needs no restart.
++            self.fetch_split_tail = true;
++            return Ok(());
+         }
+         let index_buffer = index.map(|(buffer, ..)| buffer);
+         // A function of the draw's that uses a texture slot holding a texture of `Memoryless`
+diff --git a/crates/metal2vulkan-runtime/src/tests/fetch.rs b/crates/metal2vulkan-runtime/src/tests/fetch.rs
+index 49988aaeba63a5de43fcffe90e05781414f50603..2135f90d70c7a367e993ab4bc38ef680a86993c1 100644
+--- a/crates/metal2vulkan-runtime/src/tests/fetch.rs
++++ b/crates/metal2vulkan-runtime/src/tests/fetch.rs
+@@ -20,10 +20,11 @@ pub(crate) mod on_device {
+     use crate::texture::TextureObject;
+     use crate::{
+         Buffer, BufferLayout, ClearColor, ColorAttachmentDescriptor, CommandQueue, Device,
+-        DeviceOptions, DrawKind, Error, ExportHandle, FunctionDescriptor, Gap, IndexClass,
+-        Instance, Library, LoadAction, MemoryClass, PixelFormat, PlaneSpec, PrimitiveType, Region,
+-        RenderPassDescriptor, RenderPipelineDescriptor, StageSource, SurfaceForm, SurfaceSpec,
+-        Texture, TextureDescriptor, TexturePlace, TextureType, TextureUsage, VisibilityResultMode,
++        DeviceOptions, DrawKind, Error, ExportHandle, FunctionDescriptor, Gap, IndexBuffer,
++        IndexClass, IndexType, Instance, Library, LoadAction, MemoryClass, PixelFormat, PlaneSpec,
++        PrimitiveType, Region, RenderPassDescriptor, RenderPipelineDescriptor, StageSource,
++        SurfaceForm, SurfaceSpec, Texture, TextureDescriptor, TexturePlace, TextureType,
++        TextureUsage, VisibilityResultMode,
+     };
+     use metal2vulkan_devtools::{engine_dir, llvm_assemble_text, AssembleError};
+ 
+@@ -428,6 +429,202 @@ pub(crate) mod on_device {
+         });
+     }
+ 
++    /// Two instances of one fetching draw over the same pixels, as Core Animation fills a path's
++    /// coverage: without rasterization order each instance is a draw of its own, so the second
++    /// reads what the first wrote, and with two triangles an instance, each of those too. The
++    /// pass's second such draw follows the first one's last instance with no restart
++    /// (`Metrics::fetch_restarts_skipped`).
++    #[test]
++    fn overlapping_instances_of_one_fetch_draw_see_both_writes_in_place() {
++        let Some(d) = fetching(
++            "exf_fetch_count",
++            "exf_fetch_count",
++            PixelFormat::RGBA32Uint,
++        ) else {
++            return;
++        };
++        each_device(Label::FetchOverlappingInstances, |name, _, device| {
++            if device.core().feedback_loop || device.core().raster_order {
++                return;
++            }
++            device
++                .grant_indices(IndexClass::Texture, 4096, 1)
++                .expect("a texture index");
++            let color = readable(&device, PixelFormat::RGBA32Uint, 1, 4096);
++            if !color.takes_input() {
++                return;
++            }
++            let state = state(name, &device, &d);
++            let queue = device.new_command_queue(4).expect("a queue");
++            let clear = ClearColor {
++                red: 0.0,
++                green: 0.0,
++                blue: 0.0,
++                alpha: 1.0,
++            };
++            for (draws, triangles) in [(1, 1), (1, 2), (2, 1)] {
++                let what = format!("{name}: {draws} draws of 2 instances of {triangles} triangles");
++                let before = device.counters().metrics().fetch_restarts_skipped;
++                let (drew, counted) = pass_with_triangles(
++                    (name, &device, &queue),
++                    &state,
++                    (&color, [0, 0]),
++                    clear,
++                    draws,
++                    (triangles, 2, None),
++                );
++                drew.unwrap_or_else(|error| panic!("{what}: {error}"));
++                let skipped = device.counters().metrics().fetch_restarts_skipped - before;
++                let fetches = 2 * draws * triangles;
++                assert_eq!(counted.in_place_reads, u64::from(fetches), "{what}: reads");
++                assert_eq!(counted.copies, 0, "{what}: no shadow copies");
++                assert_eq!(skipped, u64::from(draws - 1), "{what}: restarts left out");
++                assert_eq!(read(&color, 16), counted_texels(fetches), "{what}");
++            }
++        });
++    }
++
++    /// A four-vertex strip over the whole target, `instances` of it from a base instance other
++    /// than 0, as Core Animation draws a path's coverage, whose fragments write
++    /// `count * 3 + [[instance_id]]`: every texel holds that of each instance in Metal's order
++    /// only where each was drawn whole, under its own `[[instance_id]]` and after the one before
++    /// it. The second draw, indexed, needs no restart after the first.
++    #[test]
++    fn instances_of_a_fetching_strip_draw_in_order_under_their_own_ids() {
++        let bitcode = match llvm_assemble_text(
++            r#"target datalayout = "e-p:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-v128:128:128"
++target triple = "air64_v28-apple-macosx26.0.0"
++
++define <{ <4 x float>, i32 }> @strip_vertex(i32 %id, i32 %instance) memory(none) {
++  %right = and i32 %id, 1
++  %left = icmp eq i32 %right, 0
++  %x = select i1 %left, float -1.000000e+00, float 1.000000e+00
++  %low = icmp ult i32 %id, 2
++  %y = select i1 %low, float -1.000000e+00, float 1.000000e+00
++  %across = insertelement <4 x float> <float poison, float poison, float 0.000000e+00, float 1.000000e+00>, float %x, i64 0
++  %position = insertelement <4 x float> %across, float %y, i64 1
++  %a = insertvalue <{ <4 x float>, i32 }> poison, <4 x float> %position, 0
++  %b = insertvalue <{ <4 x float>, i32 }> %a, i32 %instance, 1
++  ret <{ <4 x float>, i32 }> %b
++}
++
++define <4 x i32> @strip_fragment(<4 x i32> %count, i32 %instance) memory(none) {
++  %three = mul <4 x i32> %count, splat (i32 3)
++  %one = insertelement <4 x i32> poison, i32 %instance, i64 0
++  %all = shufflevector <4 x i32> %one, <4 x i32> poison, <4 x i32> zeroinitializer
++  %sum = add <4 x i32> %three, %all
++  ret <4 x i32> %sum
++}
++
++!air.vertex = !{!0}
++!air.fragment = !{!7}
++!air.version = !{!12}
++!air.language_version = !{!13}
++!air.compile_options = !{!14}
++!0 = !{ptr @strip_vertex, !1, !4}
++!1 = !{!2, !3}
++!2 = !{!"air.position", !"air.arg_type_name", !"float4", !"air.arg_name", !"position"}
++!3 = !{!"air.vertex_output", !"generated(8instancej)", !"air.arg_type_name", !"uint", !"air.arg_name", !"instance"}
++!4 = !{!5, !6}
++!5 = !{i32 0, !"air.vertex_id", !"air.arg_type_name", !"uint", !"air.arg_name", !"id"}
++!6 = !{i32 1, !"air.instance_id", !"air.arg_type_name", !"uint", !"air.arg_name", !"instance"}
++!7 = !{ptr @strip_fragment, !8, !9}
++!8 = !{!15}
++!9 = !{!10, !11}
++!10 = !{i32 0, !"air.render_target", i32 0, !"air.arg_type_name", !"uint4", !"air.arg_name", !"count"}
++!11 = !{i32 1, !"air.fragment_input", !"generated(8instancej)", !"air.flat", !"air.arg_type_name", !"uint", !"air.arg_name", !"instance"}
++!12 = !{i32 2, i32 8, i32 0}
++!13 = !{!"Metal", i32 4, i32 0, i32 0}
++!14 = !{!"air.compile.framebuffer_fetch_enable"}
++!15 = !{!"air.render_target", i32 0, i32 0, !"air.arg_type_name", !"uint4"}"#,
++        ) {
++            Ok(bitcode) => bitcode,
++            Err(AssembleError::Missing(why)) => {
++                eprintln!("SKIPPED: {why}");
++                return;
++            }
++            Err(error) => panic!("the strip's functions: {error:?}"),
++        };
++        let library = Library::from_air(&bitcode).expect("the strip's library");
++        let function = |name| {
++            StageSource::Function(FunctionDescriptor::new(
++                library.function(name).expect("the function"),
++            ))
++        };
++        let format = PixelFormat::RGBA32Uint;
++        let mut desc = RenderPipelineDescriptor::new(function("strip_vertex"));
++        desc.fragment = Some(function("strip_fragment"));
++        desc.color_attachments[0] = Some(ColorAttachmentDescriptor::new(format));
++        each_device(Label::FetchInstancedStrip, |name, _, device| {
++            if device.core().feedback_loop || device.core().raster_order {
++                return;
++            }
++            device
++                .grant_indices(IndexClass::Texture, 4096, 1)
++                .expect("a texture index");
++            let color = readable(&device, format, 1, 4096);
++            if !color.takes_input() {
++                return;
++            }
++            let state = state(name, &device, &desc);
++            let mut buffers = Buffers::new(&device);
++            let strip = buffers.of(&device, &[0u16, 1, 2, 3].map(u16::to_le_bytes).concat());
++            let indices = IndexBuffer {
++                buffer: &strip,
++                offset: 0,
++                index_type: IndexType::UInt16,
++            };
++            let queue = device.new_command_queue(4).expect("a queue");
++            let command = queue.command_buffer().expect("a command buffer");
++            let mut pass = RenderPassDescriptor::default();
++            let target = &mut pass.color_attachments[0];
++            target.texture = Some(color.clone());
++            target.load_action = LoadAction::Clear;
++            target.clear_color = ClearColor {
++                red: 0.0,
++                green: 0.0,
++                blue: 0.0,
++                alpha: 1.0,
++            };
++            let before = device.counters().metrics();
++            let mut encoder = command
++                .render_command_encoder(&pass)
++                .expect("a render encoder");
++            encoder
++                .set_render_pipeline_state(&state)
++                .expect("the pipeline state");
++            encoder
++                .draw_primitives(PrimitiveType::TriangleStrip, 0, 4, 2, 3)
++                .expect("instances 3 and 4");
++            encoder
++                .draw_indexed_primitives(PrimitiveType::TriangleStrip, 4, indices, 3, 0, 5)
++                .expect("instances 5 to 7");
++            encoder.end_encoding();
++            run(name, &command);
++            let after = device.counters().metrics();
++            assert_eq!(
++                after.attachment_in_place_reads - before.attachment_in_place_reads,
++                5,
++                "{name}: one input read per instance"
++            );
++            assert_eq!(
++                after.fetch_restarts_skipped - before.fetch_restarts_skipped,
++                1,
++                "{name}: the second draw needs no restart"
++            );
++            let texel: Vec<u8> = [0u32, 0, 0, 1]
++                .into_iter()
++                .map(|count| (3..8).fold(count, |count, instance| count * 3 + instance))
++                .flat_map(u32::to_le_bytes)
++                .collect();
++            assert_eq!(
++                read(&color, 16),
++                texel.repeat((SIDE * SIDE) as usize),
++                "{name}"
++            );
++        });
++    }
++
+     /// Color 0 reads in place and color 4 reads through a shadow. The first draw populates the
+     /// shadow, then writes over the same pixels before the split draw restarts the render pass.
+     #[test]
+diff --git a/crates/metal2vulkan-runtime/src/tests/indirect.rs b/crates/metal2vulkan-runtime/src/tests/indirect.rs
+index e932be642cf9d29851262a96387953a587eaf1fd..4a3d75d3d7cb4901663e729d8e449ead4d3a5d42 100644
+--- a/crates/metal2vulkan-runtime/src/tests/indirect.rs
++++ b/crates/metal2vulkan-runtime/src/tests/indirect.rs
+@@ -124,6 +124,7 @@ fn draws(fields: Vec<(DrawPlace, usize, FieldValue)>) -> Draws {
+         offsets: None,
+         blocks: [None; crate::render::TABLES],
+         first_instance_zero: false,
++        divided: false,
+         patches: false,
+         control_point_index_type: metal2vulkan::metal::TessellationControlPointIndexType::None,
+         selects_viewport: false,
+diff --git a/crates/metal2vulkan-runtime/src/tests/labels.rs b/crates/metal2vulkan-runtime/src/tests/labels.rs
+index ba9a6a97a4abbb42e65cb947a0e221740c8f8fed..410eb6612b6fd40e7acdaf5a7d0b8801010d96d7 100644
+--- a/crates/metal2vulkan-runtime/src/tests/labels.rs
++++ b/crates/metal2vulkan-runtime/src/tests/labels.rs
+@@ -495,6 +495,8 @@ labels! {
+     FetchModifierPlane = "fetch_modifier_plane",
+     FetchOrdered = "fetch_ordered",
+     FetchOverlapping = "overlapping_fetch",
++    FetchOverlappingInstances = "overlapping_instances_fetch",
++    FetchInstancedStrip = "instanced_strip_fetch",
+     FetchMixed = "mixed_fetch",
+     FetchOver = "fetch_over",
+     FetchRenderTarget = "fetch_render_target",

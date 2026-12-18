@@ -8,6 +8,12 @@
     <string name="phone_pixel_perfect">Pixel-perfect display</string>
     <string name="phone_pixel_perfect_detail">Centers the iPhone display at 1:1 with black bars when it fits. Scales it down to fit smaller windows.</string>
     <string name="phone_points">%1$d pt wide · fewer points enlarge the interface</string>
+    <string name="phone_points_native">%1$d pt wide · matches this screen\'s resolution at 3×</string>
+    <string name="phone_points_auto">Auto · %1$d pt (%2$s at %3$d×, fits screen)</string>
+    <string name="phone_points_auto_native">Auto · %1$d pt (%2$s at %3$d×, native 1:1)</string>
+    <string name="phone_points_auto_min">Auto · %1$d pt (%2$s at %3$d×, smallest width)</string>
+    <string name="phone_points_auto_fallback">Auto · %1$d pt (%2$s at %3$d×)</string>
+    <string name="phone_points_auto_cpu">Auto · %1$d pt (%2$s at 2× CPU)</string>
     <string name="phone_next_boot">Saved. Force stop iDroid in Android app settings and reopen it to apply. Default is 390 pt at 3×.</string>
     <string name="phone_quality_auto">Auto · 2× with Android Battery Saver at boot, otherwise 3×</string>
 </resources>

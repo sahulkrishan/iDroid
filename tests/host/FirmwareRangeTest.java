@@ -59,6 +59,22 @@ public final class FirmwareRangeTest {
             throw new AssertionError("ambiguous 416");
     }
 
+    private static void ifRange() {
+        Map<String, List<String>> fields = new HashMap<>();
+        fields.put(null, Collections.singletonList("HTTP/1.1 206 Partial Content"));
+        if (FirmwareRange.strongETag(fields) != null) throw new AssertionError("missing ETag");
+        for (String tag : Arrays.asList("W/\"v1\"", "v1", "\"a\", \"b\"", "\"two words\"")) {
+            fields.put("etag", Collections.singletonList(tag));
+            if (FirmwareRange.strongETag(fields) != null) throw new AssertionError(tag);
+        }
+        for (String tag : Arrays.asList("\"\"", "\"v1\"", "\"a,b\"")) {
+            fields.put("etag", Collections.singletonList(tag));
+            if (!tag.equals(FirmwareRange.strongETag(fields))) throw new AssertionError(tag);
+        }
+        fields.put("ETag", Collections.singletonList("\"other\""));
+        if (FirmwareRange.strongETag(fields) != null) throw new AssertionError("repeated ETag");
+    }
+
     public static void main(String[] args) throws Exception {
         long tailFrom = FirmwareRange.tailStart(SIZE, 65536);
         if (tailFrom != 10999934464L
@@ -84,6 +100,7 @@ public final class FirmwareRangeTest {
                 || FirmwareRange.sameArchive("bytes 10999934464-10999950000/10999950001", SIZE, tailFrom, SIZE - 1))
             throw new AssertionError("archive length or range");
         responseHeaders();
+        ifRange();
         retry(null);
         retry("bytes 0-29/*, bytes 50-79/*");
         retry("bytes 51-80/11000000000");

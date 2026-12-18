@@ -14,12 +14,11 @@ public final class PosterCacheTest {
         return cache(dir, type.getBytes("US-ASCII"));
     }
 
-    // A texture as PosterBoard keeps it: ASTC blocks from 16384 on, here 64 of them, the last
-    // the padding after the picture.
-    private static byte[] texture(boolean empty) {
-        ByteBuffer b = ByteBuffer.allocate(16384 + 64 * 16 + 8).order(ByteOrder.LITTLE_ENDIAN);
+    // ASTC blocks from 16384 on, one final padding block, then an incomplete block.
+    private static byte[] texture(int clear, int visible) {
+        ByteBuffer b = ByteBuffer.allocate(16384 + (clear + visible + 1) * 16 + 8).order(ByteOrder.LITTLE_ENDIAN);
         b.put(new byte[]{'A', 'A', 'P', 'L', '\r', '\n', 0x1a, '\n'}).position(16384);
-        for (int i = 0; i < 63; i++) b.putLong(0xfffffffffffffdfcL).putLong(empty || i < 40 ? 0 : 0x1234);
+        for (int i = 0; i < clear + visible; i++) b.putLong(0xfffffffffffffdfcL).putLong(i < clear ? 0 : 0x1234);
         return b.array();
     }
 
@@ -67,13 +66,20 @@ public final class PosterCacheTest {
                 throw new AssertionError("PNG remains active");
 
             Path photo = ext.resolve("photo");
-            Path empty = cache(photo.resolve("configurations"), texture(true));
-            Path shown = cache(photo.resolve("descriptors"), texture(false));
+            Path empty = cache(photo.resolve("configurations"), texture(63, 0));
+            Path shown = cache(photo.resolve("descriptors"), texture(40, 23));
+            // Cross a full batch after the first block, including a visible block in the next.
+            Path large = cache(ext.resolve("large/descriptors"), texture(513, 0));
+            Path late = cache(ext.resolve("late/descriptors"), texture(513, 1));
+            Path padding = cache(ext.resolve("padding/descriptors"), texture(0, 0));
             PosterCache.refreshEmpty(root.toFile());
+            if (Files.exists(large) || !Files.exists(large.resolveSibling("SnapshotCache.empty"))
+                    || !Files.exists(late) || !Files.exists(padding))
+                throw new AssertionError("multi-batch and padding-only snapshots");
             if (Files.exists(empty) || !Files.exists(empty.resolveSibling("SnapshotCache.empty")) || !Files.exists(shown)
                     || !Files.exists(gallery) || !Files.exists(other) || !Files.exists(png))
                 throw new AssertionError("empty snapshots");
-            cache(photo.resolve("configurations"), texture(true));
+            cache(photo.resolve("configurations"), texture(63, 0));
             PosterCache.refreshEmpty(root.toFile());
             if (!Files.exists(empty)) throw new AssertionError("set aside twice");
         } finally {

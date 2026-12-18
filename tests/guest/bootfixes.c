@@ -9,7 +9,8 @@
 //  - setrlimit(RLIMIT_NOFILE, 512) does not break fileport_makeport;
 //  - mach_thread_self() grants a send uref balanced by mach_port_deallocate();
 //  - mach_port_set_context() / mach_port_get_context() round-trip;
-//  - IOKit Root entry publishes OSKernelCPUType and OSKernelCPUSubtype.
+//  - IOKit Root entry publishes OSKernelCPUType and OSKernelCPUSubtype;
+//  - mprotect on an address unaligned to the 16 KiB guest page returns EINVAL.
 #include <CoreFoundation/CoreFoundation.h>
 #include <IOKit/IOKitLib.h>
 #include <errno.h>
@@ -24,6 +25,7 @@
 #include <sys/attr.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/sysctl.h>
 #include <sys/time.h>
@@ -33,6 +35,7 @@
 
 extern int __proc_info(int callnum, int pid, uint32_t flavor, uint64_t arg, void* buffer, int buffersize);
 extern int __mac_syscall(const char* policy, int call, void* arg);
+extern int csops(pid_t pid, unsigned int ops, void* useraddr, size_t usersize);
 extern int fileport_makeport(int fd, mach_port_t* port);
 extern size_t os_proc_available_memory(void);
 extern kern_return_t mach_voucher_attr_command(mach_voucher_t, mach_voucher_attr_key_t, mach_voucher_attr_command_t,
@@ -46,6 +49,22 @@ extern kern_return_t mach_vm_map(vm_map_t, mach_vm_address_t*, mach_vm_size_t, m
                                  vm_prot_t, vm_prot_t, vm_inherit_t);
 extern kern_return_t mach_vm_region_recurse(vm_map_t, mach_vm_address_t*, mach_vm_size_t*, natural_t*,
                                             vm_region_recurse_info_t, mach_msg_type_number_t*);
+
+// Enter the allocator with a scratch value in x18. Check it survived the
+// call, then restore the platform register before returning to C.
+extern int scratch_memalign(void**, size_t, size_t, uintptr_t);
+asm(".text\n"
+    ".p2align 2\n"
+    "_scratch_memalign:\n"
+    "  stp x18, x30, [sp, #-32]!\n"
+    "  str x3, [sp, #16]\n"
+    "  mov x18, x3\n"
+    "  bl _posix_memalign\n"
+    "  ldr x9, [sp, #16]\n"
+    "  cmp x9, x18\n"
+    "  csinv w0, w0, wzr, eq\n"
+    "  ldp x18, x30, [sp], #32\n"
+    "  ret\n");
 
 static void* pidpath_worker(void* arg) {
   int* fail = (int*)arg;
@@ -61,7 +80,14 @@ static void* pidpath_worker(void* arg) {
   return NULL;
 }
 
-int main(void) {
+int main(int argc, char** argv) {
+  if (argc == 2 && strcmp(argv[1], "--csops-check") == 0) {
+    uint32_t flags = 0;
+    if (csops(0, 0 /* CS_OPS_STATUS */, &flags, sizeof flags) != 0) return 2;
+    const uint32_t want_hard = 0x100u | 0x200u | 0x800u | 0x2000u;
+    if ((flags & want_hard) != want_hard || (flags & 0x10000000u) != 0) return 3;
+    return 0;
+  }
   int bad = 0;
   {
     // Activity Monitor reads an out-of-line array, with separate CPU and word counts.
@@ -565,6 +591,16 @@ int main(void) {
     bad += !ok;
   }
 
+  // libsystem_malloc must read this thread's TSD even when x18 is nonzero.
+  {
+    void* p = NULL;
+    int r = scratch_memalign(&p, 16, 32, 0x494);
+    int ok = r == 0 && p && !((uintptr_t)p & 15);
+    free(p);
+    printf("posix_memalign with scratch x18: %s\n", ok ? "ok" : "FAIL");
+    bad += !ok;
+  }
+
   // 14. Fast-svc trampoline & TPIDR_EL0 hiding:
   //     - guest `mrs xN, tpidr_el0` reads 0 (never exposes ThreadHost*);
   //     - direct inline `svc #0x80` still succeeds via seccomp/SIGSYS fallback;
@@ -859,6 +895,134 @@ int main(void) {
     if (__mac_syscall("Quarantine", 182, NULL) != -1 || errno != EFAULT) ok = 0;
 
     printf("quarantine 182: %s\n", ok ? "ok" : "FAIL");
+    bad += !ok;
+  }
+
+  // Package services default off. A guest cannot turn them on.
+  {
+    int writable = 1, enabled = -1;
+    size_t size = sizeof enabled;
+    (void)sysctlbyname("kern.idroid.packages", NULL, NULL, &writable, sizeof writable);
+    int ok = sysctlbyname("kern.idroid.packages", &enabled, &size, NULL, 0) == 0 &&
+             size == sizeof enabled && !enabled;
+    printf("package services disabled: %s\n", ok ? "ok" : "FAIL");
+    bad += !ok;
+  }
+
+  // 18. AF_UNIX LOCAL_PEERPID, stock CS_STATUS preservation without --tweaks,
+  //     /var/jb non-root chown EPERM, and /var/jb link + 0440 mode persistence.
+  {
+    int ok = 1;
+    int sp[2] = {-1, -1};
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sp) != 0) {
+      ok = 0;
+    } else {
+      pid_t peer = 0;
+      socklen_t plen = sizeof peer;
+      if (getsockopt(sp[0], 0 /* SOL_LOCAL */, 2 /* LOCAL_PEERPID */, &peer, &plen) != 0 ||
+          plen != sizeof peer || peer != getpid()) {
+        ok = 0;
+      }
+      close(sp[0]);
+      close(sp[1]);
+    }
+    uint32_t flags = 0;
+    if (csops(0, 0 /* CS_OPS_STATUS */, &flags, sizeof flags) != 0) {
+      ok = 0;
+    } else {
+      const uint32_t want_hard = 0x100u | 0x200u | 0x800u | 0x2000u;
+      if ((flags & want_hard) != want_hard || (flags & 0x10000000u) != 0) ok = 0;
+    }
+    if (ok && argv && argv[0]) {
+      char* child_argv[] = {argv[0], (char*)"--csops-check", NULL};
+      char* child_env[] = {(char*)"DYLD_INSERT_LIBRARIES=/usr/lib/libSystem.B.dylib", NULL};
+      pid_t cpid = -1;
+      int st = 0;
+      if (posix_spawn(&cpid, argv[0], NULL, NULL, child_argv, child_env) != 0 ||
+          waitpid(cpid, &st, 0) != cpid || !WIFEXITED(st) || WEXITSTATUS(st) != 0) {
+        ok = 0;
+      }
+      if (ok) {
+        int created_jb = (mkdir("/var/jb", 0755) == 0);
+        const char* jb_probe = "/var/jb/.bootfixes_csops_test";
+        const char* jb_link = "/var/jb/.bootfixes_link_test";
+        int sfd = open(argv[0], O_RDONLY);
+        int dfd = open(jb_probe, O_WRONLY | O_CREAT | O_TRUNC, 0755);
+        int copied = (sfd >= 0 && dfd >= 0);
+        if (copied) {
+          char buf[8192];
+          ssize_t n;
+          while ((n = read(sfd, buf, sizeof buf)) > 0) {
+            ssize_t off = 0;
+            while (off < n) {
+              ssize_t w = write(dfd, buf + off, (size_t)(n - off));
+              if (w <= 0) { copied = 0; break; }
+              off += w;
+            }
+            if (!copied) break;
+          }
+          if (n < 0) copied = 0;
+        }
+        if (sfd >= 0) close(sfd);
+        if (dfd >= 0) close(dfd);
+        if (!copied) {
+          ok = 0;
+        } else {
+          char* jb_argv[] = {(char*)jb_probe, (char*)"--csops-check", NULL};
+          pid_t jpid = -1;
+          int jst = 0;
+          if (posix_spawn(&jpid, jb_probe, NULL, NULL, jb_argv, child_env) != 0 ||
+              waitpid(jpid, &jst, 0) != jpid || !WIFEXITED(jst) || WEXITSTATUS(jst) != 0) {
+            ok = 0;
+          }
+          struct stat jbst = {};
+          if (ok && (chmod(jb_probe, 0440) != 0 || stat(jb_probe, &jbst) != 0 ||
+                     (jbst.st_mode & 07777) != 0440)) {
+            ok = 0;
+          }
+          unlink(jb_link);
+          if (ok && (link(jb_probe, jb_link) != 0 || stat(jb_link, &jbst) != 0 || jbst.st_size == 0)) {
+            ok = 0;
+          }
+          unlink(jb_link);
+          if (ok && geteuid() == 0) {
+            if (chown(jb_probe, 0, 0) == 0 && seteuid(501) == 0) {
+              errno = 0;
+              if (chown(jb_probe, 501, 501) != -1 || errno != EPERM) ok = 0;
+              if (seteuid(0) != 0) ok = 0;
+            } else {
+              ok = 0;
+            }
+          }
+        }
+        unlink(jb_probe);
+        if (created_jb) rmdir("/var/jb");
+      }
+    }
+    printf("local-peerpid+csops+jb-chown+mode: %s\n", ok ? "ok" : "FAIL");
+    bad += !ok;
+  }
+
+  // mprotect with an address unaligned to the 16 KiB guest page must fail with EINVAL
+  // instead of rounding down and hiding adjacent 4 KiB sub-pages inside a PROT_NONE guard.
+  {
+    const size_t total = 0x8e000;
+    uint8_t* base = mmap(NULL, total, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    int ok = base != MAP_FAILED;
+    if (ok) {
+      errno = 0;
+      ok &= mprotect(base + 0x1000, 0x1000, PROT_NONE) == -1 && errno == EINVAL;
+      base[0x1000] = 0x42;
+      ok &= base[0x1000] == 0x42;
+
+      ok &= mprotect(base, 0x1000, PROT_NONE) == 0;
+      errno = 0;
+      ok &= mprotect(base + 0x87000, 0x1000, PROT_NONE) == -1 && errno == EINVAL;
+      errno = 0;
+      ok &= mprotect(base + 0x8d000, 0x1000, PROT_NONE) == -1 && errno == EINVAL;
+      ok &= munmap(base, total) == 0;
+    }
+    printf("mprotect-unaligned-einval: %s\n", ok ? "ok" : "FAIL");
     bad += !ok;
   }
 

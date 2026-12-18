@@ -13,8 +13,10 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.Date;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Set;
 import java.util.UUID;
 
 final class InstallJobs {
@@ -35,7 +37,13 @@ final class InstallJobs {
     }
 
     private static final String UUID_PATTERN = "[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}";
-    private static final int REQUEST_LENGTH = "install-".length() + 36;
+    private static final String SHARE_KEY = "(?s)install-" + UUID_PATTERN + "(-.+)?";
+    private static final int UUID_LENGTH = 36;
+    private static final int REQUEST_LENGTH = "install-".length() + UUID_LENGTH;
+
+    private static String requestUuid(String key) {
+        return key.substring("install-".length(), REQUEST_LENGTH);
+    }
 
     // Called only after the previous guest has stopped. No preview can still be active.
     void discardPreviews() {
@@ -52,7 +60,7 @@ final class InstallJobs {
     // Keep the original request outside the guest root until extraction has a durable outcome.
     // Assistant 11 sent a single install-UUID-filename file instead of a directory.
     File claimShare(String key) throws IOException {
-        if (!key.matches("(?s)install-" + UUID_PATTERN + "(-.+)?")) return null;
+        if (!key.matches(SHARE_KEY)) return null;
         File entry = new File(pendingShares, key);
         if (!Files.exists(entry.toPath(), LinkOption.NOFOLLOW_LINKS)) {
             File source = new File(shares, key);
@@ -73,7 +81,7 @@ final class InstallJobs {
     }
 
     Job resumeShare(String key, File file) throws IOException {
-        String uuid = key.substring("install-".length(), REQUEST_LENGTH);
+        String uuid = requestUuid(key);
         for (Job job : list()) {
             if (!job.id.endsWith(uuid)) continue;
             if (published(job.id) || !("queued".equals(job.stage) || "unpacking".equals(job.stage)
@@ -262,6 +270,14 @@ final class InstallJobs {
 
     // 仅由唯一解包线程在任务之间执行，禁止清理 iOS 正在安装或等待恢复的完整目录。
     void recover() throws IOException {
+        // Android can stop after publishing a job but before removing the claimed source.
+        // GuestShare will offer it again on startup. Keep the job and receipt for resumeShare.
+        String[] keys = pendingShares.list();
+        boolean canTrim = keys != null || Files.notExists(pendingShares.toPath(), LinkOption.NOFOLLOW_LINKS);
+        Set<String> claimed = new HashSet<>();
+        if (keys != null) for (String key : keys)
+            if (key.matches(SHARE_KEY)) claimed.add(requestUuid(key));
+
         int keep = 0;
         for (Job j : list()) {
             File part = new File(inbox, j.id + ".part");
@@ -273,7 +289,8 @@ final class InstallJobs {
                     save(j, "interrupted", "");
                 }
             }
-            if (j.finished() && ++keep > 32 && !published(j.id)) {
+            if (canTrim && j.finished() && ++keep > 32 && !published(j.id)
+                    && !claimed.contains(j.id.substring(j.id.length() - UUID_LENGTH))) {
                 Files.deleteIfExists(new File(jobs, j.id).toPath());
                 Files.deleteIfExists(new File(results, j.id).toPath());
             }

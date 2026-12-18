@@ -6,7 +6,7 @@ How to build iDroid from source, package the Android APK, deploy from a computer
 ## Build requirements
 
 - **macOS with Xcode:** the iOS SDK builds the components that run inside iOS
-  (`guest/audio`, `guest/camera`, `guest/clipboard`, `guest/dns`, `guest/installer`, `tests/guest`, and the Metal bundle).
+  (`guest/audio`, `guest/camera`, `guest/clipboard`, `guest/dns`, `guest/installer`, `guest/location`, `guest/maps`, `guest/panel`, `guest/share`, `tests/guest`, and the Metal bundle).
 - **Android SDK & NDK:** Android SDK (platform 37, build-tools) and NDK 29.
 - **Build tools:** CMake, Ninja, a JDK, Go (see `tools/fwprep/go.mod`), and Python 3
   ([`uv`](https://github.com/astral-sh/uv) for `fw/isa_census.py`).
@@ -34,7 +34,7 @@ scripts/build.sh            # ikernel                   -> build/android/ikernel
 scripts/build-camera.sh     # Camera2 guest provider  -> build/camera
 scripts/build-audio.sh      # the speaker's driver      -> build/guest-audio
 scripts/build-dns.sh        # DNS for Network.framework -> build/guest-dns
-scripts/build-installer.sh  # the IPA installer         -> build/guest-installer
+scripts/build-installer.sh  # IPA installer, Maps/share/sensors and Mac input agent -> build/guest-installer
 scripts/build-location.sh   # the location daemon       -> build/guest-location
 scripts/build-apk.sh        # the Android app           -> build/apk/idroid.apk
 ```
@@ -47,7 +47,7 @@ To build the APK **with GPU hardware rendering**, fetch and build the GPU stack 
 `scripts/build-apk.sh` (details in [gpu/README.md](../gpu/README.md)):
 
 ```sh
-scripts/gpu-sources.sh      # clones & patches work/src/{reims-vgpu,metal2vulkan}
+scripts/gpu-sources.sh      # clones & patches the pinned GPU sources under work/src
 scripts/build-gpu.sh        # builds library, Metal bundle, and gpu-host -> build/gpu/
 scripts/build.sh
 scripts/build-audio.sh
@@ -113,11 +113,32 @@ run these commands in `tools/fwprep`.
 ```
 
 `build/host/fwprep` (built by `scripts/build-fwprep.sh host`) can inspect and unpack AEA
-archives, plain APFS images, and APFS-backed UDIF disk images (`.dmg`; HFS+ images are not
-supported) directly on macOS ([`ipsw`](https://github.com/blacktop/ipsw) works too):
+archives, plain APFS images, and APFS-backed UDIF disk images (`.dmg`) directly on
+macOS ([`ipsw`](https://github.com/blacktop/ipsw) works too):
 
 ```sh
 build/host/fwprep ls IMAGE.aea [PATH]
 build/host/fwprep extract IMAGE.aea DEST [PATH]
 build/host/fwprep decrypt IMAGE.aea OUT
 ```
+
+For a Mac download, **Settings → Apps and files → Extract apps from a DMG**
+uses a separate command. Its first argument is the Mac instance directory,
+the parent of `root`. The second is a filename in `root/Users/darwin/Downloads`.
+
+```sh
+build/host/fwprep mac-apps MAC_HOME Example.dmg
+```
+
+This creates `Downloads/Example/` containing the top-level application bundles.
+Open that folder in Finder and double-click the app. The image is left in
+place. An existing destination is never replaced. No app is launched by
+extraction. The Mac instance reserves `mac-apps.new` for incomplete output.
+The next extraction or deleting the Mac removes an interrupted copy.
+
+The reader accepts unencrypted, single-file UDIF images with XML block tables,
+HFS+/HFSX or one supported APFS volume. The input and extracted files are each
+limited to 4 GiB in total. HFS+ files needing resource forks, filesystem
+compression or overflow extents and links leaving the bundle are unsupported.
+This does not mount the volume or run package installers. The firmware commands
+above still require APFS for disk images.

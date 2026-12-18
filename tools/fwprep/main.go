@@ -16,6 +16,9 @@
 //	fwprep locale -root DIR [-locale L ...]                  Android's language, region,
 //	                                                         clock format, appearance (locale.go)
 //	fwprep ls IMAGE.aea [PATH], extract, decrypt              looking into the images
+//	fwprep dmg IMAGE DEST                                    a disk image's volume, for the
+//	                                                         guest to mount (hfs.go)
+//	fwprep mac-apps HOME NAME.dmg                            expand Mac apps in Downloads
 //
 // Progress goes to stdout, one line at a time, for the app to show:
 //
@@ -40,6 +43,10 @@ func main() {
 		err = ls(os.Args[2:])
 	case "extract":
 		err = extractCmd(os.Args[2:])
+	case "dmg":
+		err = dmgCmd(os.Args[2:])
+	case "mac-apps":
+		err = macAppsCmd(os.Args[2:])
 	case "cache":
 		err = cacheCmd(os.Args[2:])
 	case "camera":
@@ -56,6 +63,8 @@ func main() {
 		err = localeCmd(os.Args[2:])
 	case "wifi":
 		err = wifiCmd(os.Args[2:])
+	case "sileo":
+		err = sileoCmd(os.Args[2:])
 	default:
 		usage()
 	}
@@ -70,14 +79,18 @@ func usage() {
 	fmt.Fprintln(os.Stderr, `usage: fwprep install -firmware DIR -root DIR -ikernel PATH [-device MODEL]
        fwprep ls IMAGE [PATH]
        fwprep extract IMAGE DEST [PATH]
+       fwprep dmg IMAGE DEST
+       fwprep mac-apps HOME NAME.dmg
        fwprep decrypt IMAGE.aea OUT
        fwprep cache [-from SRC | -patch-only] [-ldar] [-nopauth] [-nolse2] DIR
        fwprep camera ROOT PROVIDER CAPABILITIES.json
        fwprep registry DEVICETREE OUT.bin
        fwprep registry -root DIR [DEVICETREE]
        fwprep data -root DIR -ikernel PATH [-lockscreen]
-       fwprep job -root DIR
+       fwprep job -root DIR [-packages]
        fwprep locale -root DIR [-locale L] [-languages A,B] [-hour24 yes|no] [-dark yes|no]
-       fwprep wifi -root DIR [-remove]`)
+       fwprep wifi -root DIR [-remove]
+       fwprep sileo list
+       fwprep sileo tar DOWNLOADS > JB.tar`)
 	os.Exit(2)
 }

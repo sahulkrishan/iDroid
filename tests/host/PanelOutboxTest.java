@@ -1,119 +1,123 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 package dev.idroid.panel;
 
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 
 /** Regression tests for PanelOutbox priority ordering and wire-order TIME framing. */
 public final class PanelOutboxTest {
-    private static final int TOUCH = 0x43544449;         // 'IDTC'
-    private static final int POINTER = 0x54504449;       // 'IDPT'
-    private static final int KEY = 0x594B4449;           // 'IDKY'
-    private static final int SENSOR = 0x4E534449;        // 'IDSN'
-    private static final int DEVICE_MOTION = 0x4D444449; // 'IDDM'
+    private static final int TOUCH = 0x43544449, SENSOR = 0x4E534449, MOTION = 0x4D444449;
+    private static final int KEY = 0x594B4449, POINTER = 0x54504449;
 
-    private static byte[] pkt20(int magic, int a, int b, float x, float y) {
-        return ByteBuffer.allocate(20).order(ByteOrder.LITTLE_ENDIAN)
-                .putInt(magic).putInt(a).putInt(b).putFloat(x).putFloat(y).array();
+    private static ByteBuffer drain(PanelOutbox out) throws IOException {
+        ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+        out.next().removeFirst().writeTo(bytes);
+        return ByteBuffer.wrap(bytes.toByteArray()).order(ByteOrder.LITTLE_ENDIAN);
     }
 
-    private static byte[] dm48() {
-        ByteBuffer b = ByteBuffer.allocate(48).order(ByteOrder.LITTLE_ENDIAN).putInt(DEVICE_MOTION);
-        for (int i = 0; i < 10; i++) b.putFloat(i * 0.1f);
-        return b.putInt(0).array();
+    private static void time(ByteBuffer b, long nanos) {
+        if (b.getInt() != 0x4D544449 || b.getLong() != nanos || b.getLong() != 0)
+            throw new AssertionError("wrong wire timestamp, expected " + nanos);
     }
 
-    private static void check(boolean cond, String msg) {
-        if (!cond) throw new AssertionError(msg);
+    private static void packet(ByteBuffer b, int magic, int value) {
+        if (b.getInt() != magic || b.getInt() != value) throw new AssertionError("wrong packet or order");
+        b.position(b.position() + 12);
     }
 
-    public static void main(String[] args) {
+    public static void main(String[] args) throws IOException {
         PanelOutbox out = new PanelOutbox();
-        byte[] buf = new byte[1024];
+        out.sensor(100, SENSOR).put(new byte[16]);
+        for (int f = 0; f < 2; ++f) out.input.sample(100, TOUCH).putInt(f).put(new byte[12]);
+        ByteBuffer input = drain(out);
+        time(input, 100);
+        packet(input, TOUCH, 0);
+        packet(input, TOUCH, 1);
+        ByteBuffer sensors = drain(out);
+        time(sensors, 100);
+        packet(sensors, SENSOR, 0);
 
-        // 1. Sensor(T=100) queued before multi-touch(T=100, f0 + f1):
-        //    Touches drain first, MUST emit TIME(100) once, and second finger deduplicates TIME.
-        out.enqueueSensor(100L, pkt20(SENSOR, 1, 0, 1f, 2f));
-        out.enqueueInput(true, 100L, pkt20(TOUCH, 0, 0, 10f, 20f));
-        out.enqueueInput(true, 100L, pkt20(TOUCH, 1, 0, 30f, 40f));
+        out.sensor(200, SENSOR).put(new byte[16]);
+        out.input.sample(205, TOUCH).put(new byte[16]);
+        out.sensor(205, MOTION).put(new byte[44]);
+        input = drain(out);
+        time(input, 205);
+        packet(input, TOUCH, 0);
+        sensors = drain(out);
+        time(sensors, 200);
+        packet(sensors, SENSOR, 0);
+        time(sensors, 205);
+        if (sensors.getInt() != MOTION || sensors.remaining() != 44) throw new AssertionError("motion");
 
-        int n1 = out.drainBatch(buf);
-        check(n1 == 60, "expected 60 bytes for input batch, got " + n1);
-        ByteBuffer r1 = ByteBuffer.wrap(buf, 0, n1).order(ByteOrder.LITTLE_ENDIAN);
-        check(r1.getInt() == PanelOutbox.TIME && r1.getLong() == 100L, "first packet must be TIME(100)");
-        r1.getLong();
-        check(r1.getInt() == TOUCH && r1.getInt() == 0 && r1.getInt() == 0, "second packet must be TOUCH f0 DOWN");
-        r1.getFloat(); r1.getFloat();
-        check(r1.getInt() == TOUCH && r1.getInt() == 1 && r1.getInt() == 0, "third packet must be TOUCH f1 DOWN");
-
-        // Next drain pops sensor(T=100); wire sentTime is already 100, so no duplicate TIME.
-        int n2 = out.drainBatch(buf);
-        check(n2 == 20, "expected 20 bytes for sensor at same timestamp, got " + n2);
-        ByteBuffer r2 = ByteBuffer.wrap(buf, 0, n2).order(ByteOrder.LITTLE_ENDIAN);
-        check(r2.getInt() == SENSOR, "expected SENSOR packet");
-
-        // 2. Sensor(T=200) queued before touch(T=205) then deviceMotion(T=205):
-        //    Touch(205) goes out first with TIME(205); sensor(200) and deviceMotion(205)
-        //    each carry their own TIME packets on the wire so timestamps never misassociate.
-        out.enqueueSensor(200L, pkt20(SENSOR, 1, 0, 0f, 0f));
-        out.enqueueInput(true, 205L, pkt20(TOUCH, 0, 1, 12f, 22f));
-        out.enqueueSensor(205L, dm48());
-
-        int n3 = out.drainBatch(buf);
-        check(n3 == 40, "expected TIME(205)+TOUCH(205) = 40 bytes, got " + n3);
-        ByteBuffer r3 = ByteBuffer.wrap(buf, 0, n3).order(ByteOrder.LITTLE_ENDIAN);
-        check(r3.getInt() == PanelOutbox.TIME && r3.getLong() == 205L, "touch must emit TIME(205)");
-
-        int n4 = out.drainBatch(buf);
-        check(n4 == 108, "expected 108 bytes for two sensors with distinct timestamps, got " + n4);
-        ByteBuffer r4 = ByteBuffer.wrap(buf, 0, n4).order(ByteOrder.LITTLE_ENDIAN);
-        check(r4.getInt() == PanelOutbox.TIME && r4.getLong() == 200L, "sensor1 must emit TIME(200)");
-        r4.getLong();
-        check(r4.getInt() == SENSOR, "sensor1 payload");
-        r4.position(r4.position() + 16);
-        check(r4.getInt() == PanelOutbox.TIME && r4.getLong() == 205L, "sensor2 must emit TIME(205)");
-        r4.getLong();
-        check(r4.getInt() == DEVICE_MOTION, "sensor2 payload");
-
-        // 3. Non-timestamped KEY does not clobber sentTime; POINTER(205) reuses 205.
-        out.enqueueInput(false, 0L, pkt20(KEY, 0x07, 4, 1, 0));
-        out.enqueueInput(true, 205L, pkt20(POINTER, 1, 0, 5f, 6f));
-        int n5 = out.drainBatch(buf);
-        check(n5 == 40, "expected KEY+POINTER without extra TIME, got " + n5);
-
-        // 4. Reconnect resets sentTime to 0 so T=205 re-emits TIME(205).
+        out.input.sample(205, TOUCH).put(new byte[16]);
+        out.input.packet(KEY).put(new byte[16]);
+        out.input.sample(205, POINTER).put(new byte[16]);
+        input = drain(out);
+        time(input, 205);
+        packet(input, TOUCH, 0);
+        packet(input, KEY, 0);
+        packet(input, POINTER, 0);
         out.reset();
-        check(out.isEmpty(), "reset must clear queues");
-        out.enqueueInput(true, 205L, pkt20(TOUCH, 0, 2, 12f, 22f));
-        int n6 = out.drainBatch(buf);
-        check(n6 == 40, "expected TIME(205)+TOUCH after reset, got " + n6);
-        ByteBuffer r6 = ByteBuffer.wrap(buf, 0, n6).order(ByteOrder.LITTLE_ENDIAN);
-        check(r6.getInt() == PanelOutbox.TIME && r6.getLong() == 205L, "reconnect must re-emit TIME(205)");
+        out.input.sample(205, TOUCH).put(new byte[16]);
+        out.input.sample(0, TOUCH).put(new byte[16]);
+        input = drain(out);
+        time(input, 205);
+        packet(input, TOUCH, 0);
+        time(input, 0);
+        packet(input, TOUCH, 0);
 
-        // 5. Explicit nanos=0 after non-zero timestamp emits TIME(0) ("now").
-        out.enqueueInput(true, 0L, pkt20(TOUCH, 0, 3, 0f, 0f));
-        int n7 = out.drainBatch(buf);
-        check(n7 == 40, "expected TIME(0)+TOUCH after non-zero time, got " + n7);
-        ByteBuffer r7 = ByteBuffer.wrap(buf, 0, n7).order(ByteOrder.LITTLE_ENDIAN);
-        check(r7.getInt() == PanelOutbox.TIME && r7.getLong() == 0L, "must emit TIME(0)");
-
-        // 6. Sensor backpressure caps buffered samples without affecting input queue.
-        int accepted = 0;
-        for (int i = 0; i < 20; i++) {
-            if (out.enqueueSensor(300L + i, pkt20(SENSOR, 1, 0, i, 0))) accepted++;
+        for (int i = 0; i < 9; ++i) {
+            if (out.full()) throw new AssertionError("early backpressure");
+            out.sensor(300 + i, MOTION).put(new byte[44]);
         }
-        check(accepted == PanelOutbox.MAX_SENSOR_BACKLOG + 1, "expected 9 buffered sensor samples, got " + accepted);
-
-        // 7. Batch splitting when buffer fills mid-queue preserves all events and timestamps.
-        byte[] small = new byte[80];
-        int totalEvents = 0;
-        while (!out.isEmpty()) {
-            int n = out.drainBatch(small);
-            check(n > 0 && n <= small.length, "invalid small batch size " + n);
-            totalEvents += n / 40;
+        if (!out.full()) throw new AssertionError("unbounded sensors");
+        for (int i = 0; i < 100; ++i) out.input.sample(400 + i, TOUCH).putInt(i).put(new byte[12]);
+        for (int i = 0; i < 100;) {
+            input = drain(out);
+            while (input.hasRemaining()) {
+                time(input, 400 + i);
+                packet(input, TOUCH, i++);
+            }
         }
-        check(totalEvents == accepted, "expected all " + accepted + " sensor events drained, got " + totalEvents);
+        if (drain(out).remaining() != 9 * 68 || !out.isEmpty()) throw new AssertionError("lost samples");
 
+        // Long commits should never split Option down/up or drop unrelated physical keys.
+        PanelOutput keys = out.input;
+        keys.packet(KEY).putInt(227).put(new byte[12]);
+        keys.text(new byte[200], true);
+        keys.text(new byte[40], false);
+        keys.text(new byte[360], true);
+        keys.packet(KEY).putInt(4).put(new byte[12]);
+        if (keys.nextText() != PanelOutbox.Text.NONE || drain(out).remaining() != 20
+                || keys.nextText() != PanelOutbox.Text.CHORD)
+            throw new AssertionError("separate a selection shortcut from its replacement");
+        PanelOutbox.Text chord = keys.nextText();
+        if (drain(out).remaining() != 200 || keys.nextText() != PanelOutbox.Text.KEY)
+            throw new AssertionError("isolate Return");
+        PanelOutbox.Text enter = keys.nextText();
+        if (enter.delayFrom(chord) <= chord.delayFrom(chord) || chord.delayFrom(enter) <= chord.delayFrom(chord))
+            throw new AssertionError("pace the input source change on either side of Return");
+        if (drain(out).remaining() != 40 || keys.nextText() != chord) throw new AssertionError("resume normal chord pacing");
+        if (keys.textPending() != 1) throw new AssertionError("one character left");
+        keys.cancelText();
+        if (keys.textPending() != 0 || keys.nextText() != PanelOutbox.Text.NONE) throw new AssertionError("cancel text");
+        input = drain(out);
+        packet(input, KEY, 4);
+        if (input.hasRemaining() || !out.isEmpty()) throw new AssertionError("keep hardware key-up on cancellation");
+        keys.text(new byte[360], true);
+        keys.packet(KEY).putInt(5).put(new byte[12]);
+        keys.text(new byte[20], false);
+        keys.cancelText();
+        keys.packet(KEY).putInt(6).put(new byte[12]);
+        input = drain(out);
+        packet(input, KEY, 5);
+        packet(input, KEY, 6);
+        if (input.hasRemaining() || !out.isEmpty()) throw new AssertionError("append after cancelling trailing text");
+        keys.text(new byte[360], true);
+        out.reset();
+        if (keys.textPending() != 0 || !out.isEmpty()) throw new AssertionError("reconnect clears text");
         System.out.println("PanelOutboxTest: passed");
     }
 }

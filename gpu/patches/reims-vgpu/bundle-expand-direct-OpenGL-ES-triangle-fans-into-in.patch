@@ -1,0 +1,106 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: LiangKam <lweijin87@gmail.com>
+Date: Thu, 17 Dec 2026 12:51:53 +0800
+Subject: [PATCH] bundle: expand direct OpenGL ES triangle fans into indexed
+ triangles
+
+Upstream-Status: Pending
+Signed-off-by: LiangKam <lweijin87@gmail.com>
+---
+ guest/bundle/src/RgfxCommandObjects.mm | 58 ++++++++++++++++++++++++++
+ 1 file changed, 58 insertions(+)
+
+diff --git a/guest/bundle/src/RgfxCommandObjects.mm b/guest/bundle/src/RgfxCommandObjects.mm
+index c3124a0c06d585cb8001e2c931ad16b9345b988c..cd2e20dc04a437eb89e3f72e90e1864ca3a77d63 100644
+--- a/guest/bundle/src/RgfxCommandObjects.mm
++++ b/guest/bundle/src/RgfxCommandObjects.mm
+@@ -52,6 +52,7 @@
+  * and are logged (RgfxUnsupported.h).
+  */
+ 
++#include <TargetConditionals.h>
+ #import "RgfxCommandObjects.h"
+ #include "RgfxLogOnce.hpp"
+ #import "RgfxBuffer.h"
+@@ -4982,10 +4983,55 @@ - (void)setTessellationFactorScale:(float)scale
+ 
+ // --- draws -------------------------------------------------------------------
+ 
++#if TARGET_OS_IOS
++// AppleMetalGLRenderer uses private primitive 6 for glDrawArrays(GL_TRIANGLE_FAN).
++// Keep the original vertex IDs and winding. Each triangle ends with its new rim
++// vertex, so the last provoking vertex stays the same as in the fan.
++- (void)rgfxDrawFanFrom:(NSUInteger)start
++                  count:(NSUInteger)count
++              instances:(NSUInteger)instances
++           baseInstance:(NSUInteger)base
++{
++	if (count < 3 || !instances)
++		return;
++	id<MTLDevice> device = _device;
++	if (start > INT32_MAX || count > UINT32_MAX - start ||
++	    count - 2 > device.maxBufferLength / (3 * sizeof(uint32_t)))
++		return;
++	NSUInteger n = (count - 2) * 3;
++	id<MTLBuffer> indices = [device newBufferWithLength:n * sizeof(uint32_t)
++	                                           options:MTLResourceStorageModeShared];
++	if (!indices)
++		return;
++	uint32_t *out = static_cast<uint32_t *>(RgfxBufferContents(indices));
++	if (!out)
++		return;
++	for (uint32_t i = 1; i < count - 1; ++i) {
++		*out++ = 0;
++		*out++ = i;
++		*out++ = i + 1;
++	}
++	[self drawIndexedPrimitives:MTLPrimitiveTypeTriangle
++	                  indexCount:n
++	                   indexType:MTLIndexTypeUInt32
++	                 indexBuffer:indices
++	           indexBufferOffset:0
++	               instanceCount:instances
++	                  baseVertex:static_cast<NSInteger>(start)
++	                baseInstance:base];
++}
++#endif
++
+ - (void)drawPrimitives:(MTLPrimitiveType)primitiveType
+            vertexStart:(NSUInteger)vertexStart
+            vertexCount:(NSUInteger)vertexCount
+ {
++#if TARGET_OS_IOS
++	if (static_cast<uint64_t>(primitiveType) == 6) {
++		[self rgfxDrawFanFrom:vertexStart count:vertexCount instances:1 baseInstance:0];
++		return;
++	}
++#endif
+ 	[self rgfxNoteDrawWrites];
+ 	_enc->renderDrawPrimitives(static_cast<uint64_t>(primitiveType), vertexStart, vertexCount);
+ }
+@@ -4994,6 +5040,12 @@ - (void)drawPrimitives:(MTLPrimitiveType)primitiveType
+            vertexCount:(NSUInteger)vertexCount
+          instanceCount:(NSUInteger)instanceCount
+ {
++#if TARGET_OS_IOS
++	if (static_cast<uint64_t>(primitiveType) == 6) {
++		[self rgfxDrawFanFrom:vertexStart count:vertexCount instances:instanceCount baseInstance:0];
++		return;
++	}
++#endif
+ 	[self rgfxNoteDrawWrites];
+ 	_enc->renderDrawPrimitivesInstances(static_cast<uint64_t>(primitiveType), vertexStart,
+ 	                                    vertexCount, instanceCount);
+@@ -5004,6 +5056,12 @@ - (void)drawPrimitives:(MTLPrimitiveType)primitiveType
+          instanceCount:(NSUInteger)instanceCount
+           baseInstance:(NSUInteger)baseInstance
+ {
++#if TARGET_OS_IOS
++	if (static_cast<uint64_t>(primitiveType) == 6) {
++		[self rgfxDrawFanFrom:vertexStart count:vertexCount instances:instanceCount baseInstance:baseInstance];
++		return;
++	}
++#endif
+ 	[self rgfxNoteDrawWrites];
+ 	_enc->renderDrawPrimitivesBase(static_cast<uint64_t>(primitiveType), vertexStart, vertexCount,
+ 	                               instanceCount, baseInstance);

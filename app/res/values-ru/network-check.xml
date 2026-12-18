@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<resources>
+    <string name="net_lan">Локальная сеть</string>
+    <string name="net_lan_on">Разрешено · Управление доступом в настройках Android</string>
+    <string name="net_lan_off">Разрешить гостевым приложениям подключаться к устройствам в локальной сети</string>
+    <string name="net_check">Диагностика сети</string>
+    <string name="net_check_detail">Проверка подключения Android, DNS гостевой системы и HTTPS</string>
+    <string name="net_host">Android · %s</string>
+    <string name="net_validated">Интернет проверен</string>
+    <string name="net_unverified">Интернет не проверен</string>
+    <string name="net_unknown">Статус неизвестен</string>
+    <string name="net_offline">Нет активной сети</string>
+    <string name="net_consent">Гостевая сеть ещё не проверена. Запустить проверку в %1$s? Она проверит интерфейс, выполнит DNS-разрешение example.com и отправит HTTPS HEAD-запрос к https://example.com/ без cookie, учётных данных или файлов. Сайт увидит ваш публичный IP-адрес.</string>
+    <string name="net_run">Запустить проверку</string>
+    <string name="net_not_running">Гостевая система не проверена. Запустите выбранную систему и попробуйте снова.</string>
+    <string name="net_unavailable">Нет результата гостевой системы. Проверьте, что гостевая система запущена с текущей версией Помощника iDroid.</string>
+    <string name="net_in_progress">Проверка %s…</string>
+    <string name="net_busy">Предыдущая проверка ещё выполняется в %s. Попробуйте позже.</string>
+    <string name="net_previous">Предыдущая проверка\n\n%s</string>
+    <string name="net_report">%1$s · example.com\nИнтерфейс (en0 IPv4) · %2$s\nDNS · %3$s\nHTTPS · %4$s</string>
+    <string name="net_ok">Пройдено</string>
+    <string name="net_failed">Не удалось</string>
+    <string name="net_timeout">Время вышло</string>
+    <string name="net_skipped">Не проверено</string>
+    <string name="net_http">Подключено, сервер вернул статус не 2xx</string>
+    <string name="net_tls">Ошибка TLS или сертификата</string>
+    <string name="net_enabled">Вкл.</string>
+    <string name="net_disabled">Выкл.</string>
+    <string name="net_context">VPN · %1$s\nЧастный DNS · %2$s</string>
+</resources>

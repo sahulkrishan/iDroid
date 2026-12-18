@@ -1,0 +1,518 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: weishu <twsxtd@gmail.com>
+Date: Thu, 17 Dec 2026 13:08:13 +0800
+Subject: [PATCH] Runtime: reuse clean shadow subresources across passes in one
+ command buffer
+
+Shadow copy tracking previously reset Held on every render encoder, so a
+mipmap downsample chain (where pass L renders mip L while binding the
+full pyramid) re-copied unmodified mip levels (especially mip 0) on every
+subsequent pass.
+
+Track clean non-rendered shadow areas per image hazard_id on Building for
+non-aliased, non-buffer textures:
+- Invalidate only the rendered/resolved (level, layers) when opening a
+  render pass, keeping other mip levels and layers clean.
+- Invalidate the image on compute, blit, storage, or YCbCr texture writes,
+  and invalidate all tracked shadow state on event waits, unbound writes,
+  over-buffer copies into images, or shadows_written().
+- Seed Held from Building's clean areas while preserving Moment::FirstInPass
+  for each pass's first actual copy.
+
+Upstream-Status: Pending
+Signed-off-by: weishu <twsxtd@gmail.com>
+---
+ crates/metal2vulkan-runtime/src/command.rs    | 107 +++++++++++++++++-
+ crates/metal2vulkan-runtime/src/encoder.rs    |   9 ++
+ .../src/render_encoder.rs                     | 105 +++++++++++++++--
+ crates/metal2vulkan-runtime/src/shadow.rs     |  29 ++++-
+ .../metal2vulkan-runtime/src/tests/shadow.rs  |  41 +++++++
+ crates/metal2vulkan-runtime/src/texture.rs    |   8 ++
+ 6 files changed, 279 insertions(+), 20 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/command.rs b/crates/metal2vulkan-runtime/src/command.rs
+index b55ec0d73908bc503512cf4a5ceafffb18b7847b..2c08f429c2d99d8eb966211edcbe53d13321c65d 100644
+--- a/crates/metal2vulkan-runtime/src/command.rs
++++ b/crates/metal2vulkan-runtime/src/command.rs
+@@ -383,6 +383,9 @@ pub(crate) struct Building {
+     /// What its commands did to the heap placements with links they touched (`crate::alias`),
+     /// from the first such touch.
+     marks: Option<Box<Marks>>,
++    /// Subresources of non-aliased, non-buffer textures whose shadow image is known to match the
++    /// attachment image at this point in the command buffer, keyed by `hazard_id`.
++    shadow_clean: Vec<(u32, Vec<crate::shadow::Area>)>,
+ }
+ 
+ /// For the device tests: one thing a command buffer recorded that bears on the attachment feedback
+@@ -713,6 +716,7 @@ impl CommandBuffer {
+                         tally: Tally::default(),
+                         presents: Vec::new(),
+                         marks: None,
++                        shadow_clean: Vec::new(),
+                     })),
+                     ended: None,
+                     times: Times::default(),
+@@ -1752,6 +1756,8 @@ impl Building {
+     }
+ 
+     fn wait(&mut self, event: &Arc<EventInner>, value: u64) -> Result<(), Error> {
++        // Another submission signalled before this wait may have modified any texture.
++        self.shadow_invalidate_all();
+         let last = self.last();
+         if last.command.is_some() || !last.signals.is_empty() {
+             self.split()?;
+@@ -1868,6 +1874,9 @@ impl Building {
+         uses: &[(&Arc<Placement>, Access)],
+         rendering: bool,
+     ) -> Result<Vec<vk::ImageMemoryBarrier2<'static>>, Error> {
++        if uses.iter().any(|(_, access)| access.writes()) {
++            self.shadow_invalidate_all();
++        }
+         if !rendering && !self.last().signals.is_empty() {
+             self.split()?;
+         }
+@@ -2474,6 +2483,7 @@ impl Building {
+     /// A command recorded may write through something other than its bound slots.
+     pub(crate) fn note_writes_unbound(&mut self) {
+         self.writes_unbound = true;
++        self.shadow_invalidate_all();
+     }
+ 
+     /// A command recorded may write Shared memory of `block`; nothing for `None`
+@@ -2678,6 +2688,9 @@ impl Building {
+         if copies.is_empty() {
+             return Ok(());
+         }
++        if !copies.into.is_empty() {
++            self.shadow_invalidate_all();
++        }
+         let command = self.ordered_command()?;
+         let core = Arc::clone(self.device.core());
+         // SAFETY: the command buffer records outside any render pass and keeps each texture,
+@@ -2751,11 +2764,97 @@ impl Building {
+         }
+     }
+ 
+-    /// A command writes `texture`: where it is over a Managed buffer's device copy in an image of
+-    /// its own, it owes its copy back to the later commands of the command buffer that reach the
+-    /// buffer, and from the segment's submission, where none of them took it, to the readers
+-    /// submitted after (`crate::over::ManagedOvers`).
++    /// Whether no cross-pass shadow subresources are currently tracked clean.
++    pub(crate) fn shadow_clean_empty(&self) -> bool {
++        self.shadow_clean.is_empty()
++    }
++
++    /// Clean shadow subresources known to match the attachment image of `hazard` at this point in
++    /// the command buffer.
++    pub(crate) fn shadow_clean_for(&self, hazard: u32) -> &[crate::shadow::Area] {
++        self.shadow_clean
++            .iter()
++            .find(|(id, _)| *id == hazard)
++            .map_or(&[], |(_, areas)| areas.as_slice())
++    }
++
++    /// Records non-rendered areas just copied into `hazard`'s shadow so later passes in this
++    /// command buffer can reuse them without re-copying.
++    pub(crate) fn shadow_record_clean(
++        &mut self,
++        hazard: u32,
++        areas: impl IntoIterator<Item = crate::shadow::Area>,
++    ) {
++        let mut iter = areas.into_iter().filter(|area| !area.is_empty()).peekable();
++        if iter.peek().is_none() {
++            return;
++        }
++        let list = if let Some(pos) = self.shadow_clean.iter().position(|(id, _)| *id == hazard) {
++            &mut self.shadow_clean[pos].1
++        } else {
++            if self.shadow_clean.len() == 32 {
++                self.shadow_clean.remove(0);
++            }
++            self.shadow_clean.push((hazard, Vec::new()));
++            &mut self.shadow_clean.last_mut().expect("just pushed").1
++        };
++        for area in iter {
++            crate::shadow::keep(list, area);
++        }
++    }
++
++    /// Invalidates all tracked cross-pass shadow state (e.g. after an event wait or unbound write).
++    pub(crate) fn shadow_invalidate_all(&mut self) {
++        self.shadow_clean.clear();
++    }
++
++    /// Invalidates all tracked shadow subresources for image `hazard`.
++    pub(crate) fn shadow_invalidate_image(&mut self, hazard: u32) {
++        if let Some(pos) = self.shadow_clean.iter().position(|(id, _)| *id == hazard) {
++            self.shadow_clean.swap_remove(pos);
++        }
++    }
++
++    /// Invalidates tracked shadow subresources of `hazard` overlapping `(level, layers)`.
++    pub(crate) fn shadow_invalidate_subresource(
++        &mut self,
++        hazard: u32,
++        level: u32,
++        layers: [u32; 2],
++    ) {
++        if let Some(pos) = self.shadow_clean.iter().position(|(id, _)| *id == hazard) {
++            let areas = &mut self.shadow_clean[pos].1;
++            areas.retain(|area| {
++                area.level != level || area.layers[1] <= layers[0] || layers[1] <= area.layers[0]
++            });
++            if areas.is_empty() {
++                self.shadow_clean.swap_remove(pos);
++            }
++        }
++    }
++
++    /// A command writes `texture`: invalidates any cross-pass shadow state for its image and,
++    /// where it is over a Managed buffer's device copy in an image of its own, marks its copy back
++    /// (`crate::over::ManagedOvers`).
+     pub(crate) fn wrote_texture_managed(&mut self, texture: &impl TextureObject) {
++        self.shadow_invalidate_image(texture.hazard_id());
++        self.mark_texture_managed_written(texture);
++    }
++
++    /// A render pass writes attachment/resolve subresource `(level, layers)` of `texture`:
++    /// invalidates only that subresource in cross-pass shadow state while keeping other mip
++    /// levels/layers clean, and marks any Managed copy back.
++    pub(crate) fn wrote_attachment_managed(
++        &mut self,
++        texture: &impl TextureObject,
++        level: u32,
++        layers: [u32; 2],
++    ) {
++        self.shadow_invalidate_subresource(texture.hazard_id(), level, layers);
++        self.mark_texture_managed_written(texture);
++    }
++
++    fn mark_texture_managed_written(&mut self, texture: &impl TextureObject) {
+         let Some(buffer) = texture.managed_over() else {
+             return;
+         };
+diff --git a/crates/metal2vulkan-runtime/src/encoder.rs b/crates/metal2vulkan-runtime/src/encoder.rs
+index a8891a026a429b675477458ae07b21fd89657498..f45973d1bd3619699ae99a28ff4863cf9c6c1511 100644
+--- a/crates/metal2vulkan-runtime/src/encoder.rs
++++ b/crates/metal2vulkan-runtime/src/encoder.rs
+@@ -1698,6 +1698,15 @@ impl ComputeCommandEncoder {
+                     }
+                 }
+             }
++            if !building.shadow_clean_empty() {
++                for &(slot, access) in &interface.textures {
++                    if let (true, Some(Some(texture))) =
++                        (access.writes(), self.textures.get(slot as usize))
++                    {
++                        building.shadow_invalidate_image(texture.hazard_id());
++                    }
++                }
++            }
+             let wrote = building.dispatch_hazards(self.serial, interface, &accesses)?;
+             let written = accesses.overs(interface, true, true);
+             building.overs_after(written, interface.writes_unbound);
+diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
+index 1fd2a34445b214c0c7df454b9025dbb1d320769e..05ece870dc5759fb78e152e8fde8b4aa8a75a0fc 100644
+--- a/crates/metal2vulkan-runtime/src/render_encoder.rs
++++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
+@@ -332,6 +332,9 @@ struct Shadowed {
+     /// The pass resolves into the image: each end of its rendering may write it other than as
+     /// its attachment.
+     resolved: bool,
++    /// Whether non-rendered subresources copied into this shadow can be reused by later passes in
++    /// the same command buffer (`TextureObject::shadow_trackable` and not resolved into).
++    trackable: bool,
+ }
+ 
+ impl Shadowed {
+@@ -1435,13 +1438,27 @@ fn begin(
+     // The attachments and resolve textures the pass writes, marked after `ordered_command`, which
+     // may have split the recording at a signal: the marks are the pass's own segment's
+     // (`crate::over::ManagedOvers`). YCbCr planes are marked in `end()` after the store draws.
+-    for texture in (pass
+-        .targets()
+-        .filter(|t| t.ycbcr.is_none())
+-        .map(|t| &t.texture))
+-    .chain(resolves().map(|r| &r.texture))
+-    {
+-        building.wrote_texture_managed(texture);
++    for target in pass.targets() {
++        let layers = [
++            target.attachment.layer,
++            target.attachment.layer + pass.layers,
++        ];
++        if target.ycbcr.is_none() {
++            building.wrote_attachment_managed(&target.texture, target.attachment.level, layers);
++        } else {
++            building.shadow_invalidate_subresource(
++                target.texture.hazard_id(),
++                target.attachment.level,
++                layers,
++            );
++        }
++    }
++    for resolve in resolves() {
++        let layers = [
++            resolve.attachment.layer,
++            resolve.attachment.layer + pass.layers,
++        ];
++        building.wrote_attachment_managed(&resolve.texture, resolve.attachment.level, layers);
+     }
+     // Marked after `ordered_command`, as a blit's copy marks them, in one walk of the attachments,
+     // resolve textures and chroma planes: each in Shared memory is the pass's to write
+@@ -3356,6 +3373,9 @@ impl RenderCommandEncoder {
+         for shadowed in &mut self.shadowed {
+             shadowed.held.written();
+         }
++        if let Some(building) = self.building.as_deref_mut() {
++            building.shadow_invalidate_all();
++        }
+     }
+ 
+     /// Where a copy back the encoder's work took before or inside its rendering left the pass's
+@@ -3396,8 +3416,19 @@ impl RenderCommandEncoder {
+             )
+         });
+         building.overs_after(reached, false);
+-        for texture in textures() {
+-            building.wrote_texture_managed(texture);
++        for target in pass.targets().filter(|t| t.ycbcr.is_none()) {
++            let layers = [
++                target.attachment.layer,
++                target.attachment.layer + pass.layers,
++            ];
++            building.wrote_attachment_managed(&target.texture, target.attachment.level, layers);
++        }
++        for resolve in resolves() {
++            let layers = [
++                resolve.attachment.layer,
++                resolve.attachment.layer + pass.layers,
++            ];
++            building.wrote_attachment_managed(&resolve.texture, resolve.attachment.level, layers);
+         }
+     }
+ 
+@@ -3517,6 +3548,15 @@ impl RenderCommandEncoder {
+                     let same = texture.shadow_format() == Some(a.format);
+                     let resolved = self.pass.resolving
+                         && (self.pass.resolves()).any(|r| r.attachment.image == a.image);
++                    let trackable = texture.shadow_trackable() && !resolved;
++                    let held = if trackable {
++                        let building = (self.building.as_deref()).expect(
++                            "an encoder holds its command buffer's recording until it ends",
++                        );
++                        Held::seeded(building.shadow_clean_for(hazard))
++                    } else {
++                        Held::default()
++                    };
+                     self.shadowed.push(Shadowed {
+                         hazard,
+                         image: a.image,
+@@ -3526,9 +3566,10 @@ impl RenderCommandEncoder {
+                         layout: target.layout,
+                         home: a.home,
+                         texel: target.texture.texel_bytes(),
+-                        held: Held::default(),
++                        held,
+                         cleared: target.clear_color().filter(|_| same),
+                         resolved,
++                        trackable,
+                     });
+                     self.shadowed.len() - 1
+                 }
+@@ -3652,7 +3693,33 @@ impl RenderCommandEncoder {
+             building.count_by(Metric::HomeMoves, home_moves(&away) + home_moves(&back));
+             core.counters.attachment_read_copied(count, &copied_bytes);
+             Ok(())
+-        })
++        })?;
++        // Record copied non-rendered subresources so later passes in this command buffer (such as
++        // mipmap downsample chains) skip re-copying unmodified levels/layers.
++        let pass = &self.pass;
++        let building = (self.building.as_deref_mut())
++            .expect("an encoder holds its command buffer's recording until it ends");
++        for (s, plan) in self.shadowed.iter().zip(&planned) {
++            if !s.trackable || plan.is_empty() {
++                continue;
++            }
++            let clean = plan.iter().map(|copy| copy.area).filter(|area| {
++                !pass.targets().any(|t| {
++                    t.texture.hazard_id() == s.hazard
++                        && area.level == t.attachment.level
++                        && area.layers[0] < t.attachment.layer + pass.layers
++                        && t.attachment.layer < area.layers[1]
++                }) && !(pass.resolving
++                    && pass.resolves().any(|r| {
++                        r.texture.hazard_id() == s.hazard
++                            && area.level == r.attachment.level
++                            && area.layers[0] < r.attachment.layer + pass.layers
++                            && r.attachment.layer < area.layers[1]
++                    }))
++            });
++            building.shadow_record_clean(s.hazard, clean);
++        }
++        Ok(())
+     }
+ 
+     /// `useResource:usage:stages:` (`useResources:count:usage:stages:` is a loop of it, as are the
+@@ -4909,6 +4976,22 @@ impl RenderCommandEncoder {
+         if self.facts.host {
+             building.wrote_host();
+         }
++        if (writes_memory || commands) && !building.shadow_clean_empty() {
++            if commands
++                || (self.pipeline.as_ref())
++                    .is_some_and(|state| state.inner.compiled.draws.writes_unbound)
++            {
++                building.shadow_invalidate_all();
++            } else if let Some(state) = &self.pipeline {
++                for &(table, slot, access) in &state.inner.compiled.draws.textures {
++                    if access.writes() {
++                        if let Some(texture) = self.tables[table].texture(slot) {
++                            building.shadow_invalidate_image(texture.hazard_id());
++                        }
++                    }
++                }
++            }
++        }
+         // A state whose functions may reach a resource no encoder call named, and an execution
+         // of an indirect command buffer's commands, hold every release committed after this
+         // command buffer until it retires.
+diff --git a/crates/metal2vulkan-runtime/src/shadow.rs b/crates/metal2vulkan-runtime/src/shadow.rs
+index bcf41c04cae72924dd95595d4b290ffdcd9c29c6..da5f194f5e077414e904b4349ea6722a48fde49b 100644
+--- a/crates/metal2vulkan-runtime/src/shadow.rs
++++ b/crates/metal2vulkan-runtime/src/shadow.rs
+@@ -327,9 +327,24 @@ pub(crate) struct Held {
+     written: bool,
+     /// A barrier left it holding nothing, and it has held nothing since.
+     dropped: bool,
++    /// Whether this pass has already planned a copy into the shadow, kept separate from
++    /// `!areas.is_empty()` when seeded with clean subresources from earlier passes in the same
++    /// command buffer.
++    copied: bool,
+ }
+ 
+ impl Held {
++    /// Starts with subresources already known to match the shadow from earlier passes in the same
++    /// command buffer.
++    pub(crate) fn seeded(clean: &[Area]) -> Self {
++        let mut held = Self::default();
++        for &area in clean {
++            if !area.is_empty() {
++                keep(&mut held.areas, area);
++            }
++        }
++        held
++    }
+     /// The copies a draw that reads `reads` of the image, each with whether it is at the
+     /// fragment's own pixel, makes first: for each read, what of it the shadow does not hold, the
+     /// least area one held area leaves of it, or all of it, and what of it lies in each area out
+@@ -374,6 +389,9 @@ impl Held {
+             }
+             keep(&mut self.fresh, copy.area);
+         }
++        if !copies.is_empty() {
++            self.copied = true;
++        }
+         if !self.areas.is_empty() {
+             self.dropped = false;
+         }
+@@ -405,6 +423,7 @@ impl Held {
+             if !self.areas.is_empty() {
+                 self.dropped = true;
+             }
++            self.copied = false;
+             self.areas.clear();
+             self.rendered.clear();
+             self.stale.clear();
+@@ -419,17 +438,17 @@ impl Held {
+ 
+     /// When a draw's copies of what is new to the shadow come, taken before the draw plans them.
+     fn moment(&self) -> Moment {
+-        match (self.areas.is_empty(), self.dropped) {
+-            (false, _) => Moment::BeyondHeld,
+-            (true, false) => Moment::FirstInPass,
+-            (true, true) => Moment::AfterBarrier,
++        match (self.copied, self.dropped) {
++            (true, _) => Moment::BeyondHeld,
++            (false, false) => Moment::FirstInPass,
++            (false, true) => Moment::AfterBarrier,
+         }
+     }
+ }
+ 
+ /// `area` into `areas`, each held whole: an area inside it is dropped, and past [`HELD`] the
+ /// oldest, which only forgets what is held.
+-fn keep(areas: &mut Vec<Area>, area: Area) {
++pub(crate) fn keep(areas: &mut Vec<Area>, area: Area) {
+     areas.retain(|held| !area.contains(held));
+     if areas.len() == HELD {
+         areas.remove(0);
+diff --git a/crates/metal2vulkan-runtime/src/tests/shadow.rs b/crates/metal2vulkan-runtime/src/tests/shadow.rs
+index 6d9fb97965e69816f306493ec6c018b934b3cc77..7a1bee26e0765a55c255a911b6e4e14083e9d0fa 100644
+--- a/crates/metal2vulkan-runtime/src/tests/shadow.rs
++++ b/crates/metal2vulkan-runtime/src/tests/shadow.rs
+@@ -651,3 +651,44 @@ fn the_copies_bytes_part_by_read_and_by_moment() {
+     );
+     assert_eq!(copied.bytes(), 280);
+ }
++
++#[test]
++fn seeded_shadow_skips_clean_mipmap_levels_across_passes() {
++    // Simulate a 5-mip Core Animation downsample chain (144 -> 72 -> 36 -> 18 -> 9) where each
++    // pass renders mip `level` while sampling the full 5-mip pyramid.
++    let pyramid = whole(0, 5, 0, 1, [144, 144]);
++    let reads: Vec<(Area, bool)> = pyramid.iter().map(|&area| (area, false)).collect();
++    let mut clean: Vec<Area> = Vec::new();
++    let mut total_copied_texels = 0u64;
++    for level in 1..5u32 {
++        // Opening pass `level` invalidates only `level`.
++        clean.retain(|area| area.level != level);
++        let mut held = Held::seeded(&clean);
++        let planned = held.plan(&reads);
++        // Every pass's first copy is still reported as `FirstInPass`.
++        assert!(planned.iter().all(|c| c.moment == Moment::FirstInPass));
++        // Only levels not already clean (the freshly rendered `level - 1`, `level`, plus initial
++        // levels on pass 1) are planned; mip 0 is copied only on pass 1.
++        let planned_levels: Vec<u32> = planned.iter().map(|c| c.area.level).collect();
++        if level == 1 {
++            assert_eq!(planned_levels, vec![0, 1, 2, 3, 4]);
++        } else {
++            assert_eq!(planned_levels, vec![level - 1, level]);
++        }
++        // Only non-rendered areas are copied (rendered `level` is cleared in shadow).
++        for c in &planned {
++            if c.area.level != level {
++                total_copied_texels += c.area.texels();
++                crate::shadow::keep(&mut clean, c.area);
++            }
++        }
++    }
++    // 144^2 + 36^2 + 18^2 + 9^2 (pass 1) + 72^2 (pass 2) + 36^2 (pass 3) + 18^2 (pass 4)
++    // Wait: levels 2, 3, 4 are already clean from pass 1 until invalidated at their own render pass:
++    // pass 1 copies 0 (144^2), 2 (36^2), 3 (18^2), 4 (9^2); pass 2 copies 1 (72^2);
++    // pass 3 copies 2 (36^2); pass 4 copies 3 (18^2).
++    assert_eq!(
++        total_copied_texels,
++        144 * 144 + 72 * 72 + 36 * 36 * 2 + 18 * 18 * 2 + 9 * 9
++    );
++}
+diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
+index 57232732d91734fb41c5ab9e12c2eecd57e27f47..bcbb44125c451115d92f57c64fa8d33d14421a58 100644
+--- a/crates/metal2vulkan-runtime/src/texture.rs
++++ b/crates/metal2vulkan-runtime/src/texture.rs
+@@ -8916,6 +8916,14 @@ pub(crate) trait TextureObject {
+         }
+     }
+ 
++    /// Whether cross-pass shadow subresource reuse within one command buffer is sound for this
++    /// texture: not aliased with any overlapping heap placement (`Placement::linked`) and not
++    /// backed by a buffer.
++    fn shadow_trackable(&self) -> bool {
++        !self.object().place.as_ref().is_some_and(|p| p.linked())
++            && self.backing() != TextureBacking::Buffer
++    }
++
+     /// Whether it reads through a swizzle other than each channel's own.
+     fn swizzled(&self) -> bool {
+         TextureInner::reads(self.object()) != TextureSwizzleChannels::DEFAULT

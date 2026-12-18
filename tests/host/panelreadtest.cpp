@@ -14,10 +14,30 @@ using namespace idroid::hostlink;
 int main() {
   std::vector<uint8_t> stream;
   std::vector<size_t> sizes;
+  // Each record's length as the panel writes it, not as the reader computes it.
+  struct Record {
+    uint32_t magic;
+    size_t size;
+  };
+  static constexpr Record kRecords[] = {
+      {0x4d544449u, 20},   // IDTM time
+      {0x43544449u, 20},   // IDTC touch
+      {0x4e534449u, 20},   // IDSN sensor
+      {0x4d444449u, 48},   // IDDM device motion
+      {0x50544449u, 20},   // IDTP trackpad
+      {0x524d4449u, 32},   // IDMR mouse report
+      {0x50474449u, 32},   // IDGP gamepad report
+      {0x54474449u, 24},   // IDGT gamepad touch
+      {0x53474449u, 20},   // IDGS gamepad sensor
+      {0x424b4449u, 188},  // IDKB keyboard: header, 40-byte UUID, 128-byte name
+      {0x444d4449u, 188},  // IDMD mouse device
+      {0x44474449u, 188},  // IDGD gamepad device
+  };
   for (int i = 0; i < 16; ++i) {
-    for (uint32_t magic : {0x4d544449u, 0x43544449u, 0x4e534449u, 0x4d444449u, 0x50544449u}) {
+    for (const Record& record : kRecords) {
+      const uint32_t magic = record.magic;
       size_t pos = stream.size();
-      sizes.push_back(magic == 0x4d444449u ? 48 : 20);
+      sizes.push_back(record.size);
       stream.resize(pos + sizes.back());
       memcpy(stream.data() + pos, &magic, 4);
       for (size_t j = pos + 4; j < stream.size(); ++j) stream[j] = static_cast<uint8_t>(j);

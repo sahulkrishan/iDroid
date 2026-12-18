@@ -1,0 +1,14 @@
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<resources>
+    <string name="phone_display">Pantalla</string>
+    <string name="display_next_boot">Se aplica en el próximo arranque del iPhone.</string>
+    <string name="phone_zoom">Tamaño de la interfaz</string>
+    <string name="phone_quality">Calidad de renderizado</string>
+    <string name="phone_quality_no_clock">sin reloj en la barra de estado</string>
+    <string name="phone_pixel_perfect">Pantalla con píxeles exactos</string>
+    <string name="phone_pixel_perfect_detail">Centra la pantalla del iPhone a 1:1 con barras negras cuando cabe. En ventanas más pequeñas, la reduce para que quepa.</string>
+    <string name="phone_points">%1$d pt de ancho · con menos puntos, la interfaz se ve más grande</string>
+    <string name="phone_points_native">%1$d pt de ancho · coincide con la resolución de esta pantalla a 3×</string>
+    <string name="phone_next_boot">Guardado. Para aplicarlo, fuerza la detención de iDroid en los ajustes de apps de Android y vuelve a abrirlo. El valor predeterminado es 390 pt a 3×.</string>
+    <string name="phone_quality_auto">Automática · 2× si el ahorro de batería de Android está activado al arrancar; si no, 3×</string>
+</resources>

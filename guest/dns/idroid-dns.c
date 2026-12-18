@@ -16,6 +16,7 @@
 #include <ifaddrs.h>
 #include <net/if.h>
 #include <netinet/in.h>
+#include <notify.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -23,6 +24,11 @@
 #include <sys/sysctl.h>
 #include <unistd.h>
 #include <xpc/xpc.h>
+#include <TargetConditionals.h>
+
+#if defined(TARGET_OS_OSX) && TARGET_OS_OSX
+#define IDROID_DNS_MAC 1
+#endif
 
 extern xpc_connection_t mach_listener(const char*, dispatch_queue_t, uint64_t)
     __asm__("_xpc_connection_create_mach_service");
@@ -31,9 +37,22 @@ static void answer(xpc_connection_t peer, xpc_object_t request);
 static int serve_queries(void);
 static void publish_service(void);
 
-int main(void) {
+enum { kRecheckSeconds = 10 };
+
+static void start_udp(void* unused) {
+  (void)unused;
   // en0's service names this daemon's server, so only once the server is there.
-  if (serve_queries()) publish_service();
+  if (serve_queries()) {
+    publish_service();
+    return;
+  }
+  // XPC keeps us alive after a transient bind failure. Retry the UDP side alone.
+  dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, kRecheckSeconds * NSEC_PER_SEC),
+                   dispatch_get_main_queue(), NULL, start_udp);
+}
+
+int main(void) {
+  start_udp(NULL);
   xpc_connection_t listener = mach_listener("com.apple.dnssd.service", NULL, XPC_CONNECTION_MACH_SERVICE_LISTENER);
   xpc_connection_set_event_handler(listener, ^(xpc_object_t peer) {
     if (xpc_get_type(peer) != XPC_TYPE_CONNECTION) return;
@@ -243,9 +262,13 @@ extern Boolean store_set(SCDynamicStoreRef, CFDictionaryRef, CFArrayRef, CFArray
 extern CFPropertyListRef store_copy(SCDynamicStoreRef, CFStringRef) __asm__("_SCDynamicStoreCopyValue");
 extern int sc_error(void) __asm__("_SCError");
 extern const char* sc_error_string(int) __asm__("_SCErrorString");
+extern int necp_open(int flags) __asm__("_necp_open");
+extern int necp_client_action(int necp_fd, uint32_t action, uint8_t* client_id,
+                              size_t client_id_len, uint8_t* buffer, size_t buffer_size)
+    __asm__("_necp_client_action");
 
 #define SERVICE_KEY "State:/Network/Service/dev.idroid.en0/"
-enum { kRecheckSeconds = 10 };
+#define PROXY_KEY "State:/Network/Global/Proxies"
 
 enum { kNetRtFlags = 2, kRtfGateway = 0x2, kRtaxDst = 0, kRtaxGateway = 1, kRtaxMax = 8 };
 struct RouteMessage {
@@ -261,6 +284,24 @@ _Static_assert(sizeof(struct RouteMessage) == 92, "struct rt_msghdr");
 struct Lease {
   struct in_addr addr, mask, router;
 };
+
+struct DnsServers {
+  size_t count;
+  struct in_addr addrs[2];  // up to 2 host IPv4 resolvers + 127.0.0.1 fallback (BSD MAXNS = 3)
+};
+
+static void read_host_dns4(struct DnsServers* out) {
+  memset(out, 0, sizeof *out);
+  uint32_t raw[4] = {0, 0, 0, 0};
+  size_t len = sizeof raw;
+  if (sysctlbyname("net.idroid.dns4", raw, &len, NULL, 0) != 0) return;
+  size_t total = len / sizeof(uint32_t);
+  for (size_t i = 0; i < total && out->count < 2; ++i) {
+    uint32_t h = ntohl(raw[i]);
+    if (h == 0 || (h >> 24) == 127) continue;
+    out->addrs[out->count++].s_addr = raw[i];
+  }
+}
 
 // 1 for a complete lease, 0 for no service. A failed snapshot (-1) must not
 // withdraw the working resolver while a link change is still being observed.
@@ -322,13 +363,32 @@ static CFArrayRef one_address(struct in_addr addr) {
   return array;
 }
 
+static CFArrayRef server_addresses(const struct DnsServers* dns) {
+  CFStringRef items[3] = {NULL, NULL, NULL};
+  CFIndex count = 0;
+  char text[INET_ADDRSTRLEN];
+  if (dns) {
+    for (size_t i = 0; i < dns->count && i < 2; ++i) {
+      if (inet_ntop(AF_INET, &dns->addrs[i], text, sizeof text)) {
+        CFStringRef s = CFStringCreateWithCString(NULL, text, kCFStringEncodingUTF8);
+        if (s) items[count++] = s;
+      }
+    }
+  }
+  CFStringRef lo = CFStringCreateWithCString(NULL, "127.0.0.1", kCFStringEncodingUTF8);
+  if (lo) items[count++] = lo;
+  CFArrayRef array = CFArrayCreate(NULL, (const void**)items, count, &kCFTypeArrayCallBacks);
+  for (CFIndex i = 0; i < count; ++i) CFRelease(items[i]);
+  return array;
+}
+
 static CFDictionaryRef dictionary(const void** keys, const void** values, CFIndex count) {
   return CFDictionaryCreate(NULL, keys, values, count, &kCFTypeDictionaryKeyCallBacks,
                             &kCFTypeDictionaryValueCallBacks);
 }
 
 // Sets en0's service (lease) or takes it away (NULL); 1 where the store took the change.
-static int publish(SCDynamicStoreRef store, const struct Lease* lease) {
+static int publish(SCDynamicStoreRef store, const struct Lease* lease, const struct DnsServers* dns_list) {
   CFStringRef ipv4_key = CFSTR(SERVICE_KEY "IPv4"), dns_key = CFSTR(SERVICE_KEY "DNS");
   Boolean done;
   if (!lease) {
@@ -338,7 +398,7 @@ static int publish(SCDynamicStoreRef store, const struct Lease* lease) {
     CFRelease(gone);
   } else {
     CFArrayRef addresses = one_address(lease->addr), masks = one_address(lease->mask),
-               router = one_address(lease->router), servers = one_address((struct in_addr){htonl(INADDR_LOOPBACK)});
+               router = one_address(lease->router), servers = server_addresses(dns_list);
     const void* ipv4_keys[] = {CFSTR("Addresses"), CFSTR("SubnetMasks"), CFSTR("InterfaceName"), CFSTR("Router")};
     const void* ipv4_values[] = {addresses, masks, CFSTR("en0"), CFArrayGetValueAtIndex(router, 0)};
     // Direct links have no router for IPMonitor to elect as primary. Ask
@@ -366,11 +426,203 @@ static int publish(SCDynamicStoreRef store, const struct Lease* lease) {
   return done;
 }
 
-// Whether the store still has en0's service (it has none after configd starts again).
-static int still_published(SCDynamicStoreRef store) {
+#if !defined(IDROID_DNS_MAC)
+
+enum ProxyReadStatus {
+  kProxyReadError = -1,
+  kProxyReadDisabled = 0,
+  kProxyReadEnabled = 1,
+};
+
+static bool cf_truthy(CFDictionaryRef dict, CFStringRef key) {
+  CFTypeRef value = CFDictionaryGetValue(dict, key);
+  if (!value) return false;
+  if (CFGetTypeID(value) == CFBooleanGetTypeID()) return CFBooleanGetValue((CFBooleanRef)value);
+  if (CFGetTypeID(value) == CFNumberGetTypeID()) {
+    int n = 0;
+    return CFNumberGetValue((CFNumberRef)value, kCFNumberIntType, &n) && n != 0;
+  }
+  return false;
+}
+
+static bool proxy_enabled(CFDictionaryRef proxies) {
+  if (!proxies || CFGetTypeID(proxies) != CFDictionaryGetTypeID()) return false;
+  return cf_truthy(proxies, CFSTR("HTTPEnable")) || cf_truthy(proxies, CFSTR("HTTPSEnable")) ||
+         cf_truthy(proxies, CFSTR("SOCKSEnable")) || cf_truthy(proxies, CFSTR("ProxyAutoConfigEnable")) ||
+         cf_truthy(proxies, CFSTR("ProxyAutoDiscoveryEnable"));
+}
+
+// The real en0 service in ServiceOrder. Settings writes proxy changes there;
+// dev.idroid.en0 is only the synthetic service idroid-dns publishes. Skip missing
+// or non-en0 services so a cellular/other service ahead of Wi-Fi cannot be chosen.
+// An invalid service order is a read error. Only a valid search can disable the proxy.
+static enum ProxyReadStatus preferences_proxies(CFDictionaryRef doc, CFDictionaryRef* out) {
+  CFDictionaryRef services = CFDictionaryGetValue(doc, CFSTR("NetworkServices"));
+  if (!services || CFGetTypeID(services) != CFDictionaryGetTypeID()) return kProxyReadError;
+  CFStringRef cur_set = CFDictionaryGetValue(doc, CFSTR("CurrentSet"));
+  if (!cur_set || CFGetTypeID(cur_set) != CFStringGetTypeID()) return kProxyReadError;
+  CFStringRef prefix = CFSTR("/Sets/");
+  CFIndex start = CFStringGetLength(prefix), length = CFStringGetLength(cur_set);
+  if (!CFStringHasPrefix(cur_set, prefix) || start == length) return kProxyReadError;
+  CFStringRef set_id = CFStringCreateWithSubstring(NULL, cur_set, CFRangeMake(start, length - start));
+  if (!set_id) return kProxyReadError;
+  CFDictionaryRef sets = CFDictionaryGetValue(doc, CFSTR("Sets"));
+  CFDictionaryRef set = sets && CFGetTypeID(sets) == CFDictionaryGetTypeID()
+                            ? CFDictionaryGetValue(sets, set_id) : NULL;
+  CFRelease(set_id);
+  if (!set || CFGetTypeID(set) != CFDictionaryGetTypeID()) return kProxyReadError;
+  CFDictionaryRef network = CFDictionaryGetValue(set, CFSTR("Network"));
+  CFDictionaryRef global = network && CFGetTypeID(network) == CFDictionaryGetTypeID()
+                               ? CFDictionaryGetValue(network, CFSTR("Global")) : NULL;
+  CFDictionaryRef ipv4 = global && CFGetTypeID(global) == CFDictionaryGetTypeID()
+                             ? CFDictionaryGetValue(global, CFSTR("IPv4")) : NULL;
+  CFArrayRef order = ipv4 && CFGetTypeID(ipv4) == CFDictionaryGetTypeID()
+                         ? CFDictionaryGetValue(ipv4, CFSTR("ServiceOrder")) : NULL;
+  if (!order || CFGetTypeID(order) != CFArrayGetTypeID()) return kProxyReadError;
+  for (CFIndex i = 0; i < CFArrayGetCount(order); ++i) {
+    CFStringRef id = CFArrayGetValueAtIndex(order, i);
+    if (!id || CFGetTypeID(id) != CFStringGetTypeID()) return kProxyReadError;
+    if (CFEqual(id, CFSTR("dev.idroid.en0"))) continue;
+    CFDictionaryRef service = CFDictionaryGetValue(services, id);
+    if (!service) continue;
+    if (CFGetTypeID(service) != CFDictionaryGetTypeID()) return kProxyReadError;
+    CFDictionaryRef iface = CFDictionaryGetValue(service, CFSTR("Interface"));
+    if (!iface) continue;
+    if (CFGetTypeID(iface) != CFDictionaryGetTypeID()) return kProxyReadError;
+    CFStringRef device = CFDictionaryGetValue(iface, CFSTR("DeviceName"));
+    if (!device) continue;
+    if (CFGetTypeID(device) != CFStringGetTypeID()) return kProxyReadError;
+    if (!CFEqual(device, CFSTR("en0"))) continue;
+    CFDictionaryRef proxies = CFDictionaryGetValue(service, CFSTR("Proxies"));
+    if (proxies && CFGetTypeID(proxies) != CFDictionaryGetTypeID()) return kProxyReadError;
+    if (!proxy_enabled(proxies)) return kProxyReadDisabled;
+    *out = (CFDictionaryRef)CFRetain(proxies);
+    return kProxyReadEnabled;
+  }
+  return kProxyReadDisabled;
+}
+
+// Reads the real en0 service's Proxies from preferences.plist. A disabled proxy
+// dictionary (Settings leaves one with no HTTPEnable/HTTPSEnable) is kProxyReadDisabled.
+// A failed open, parse or malformed preferences is kProxyReadError: the caller keeps the
+// existing store value until a later refresh succeeds.
+static enum ProxyReadStatus read_preferences_proxies(CFDictionaryRef* out) {
+  *out = NULL;
+  CFURLRef url = CFURLCreateWithFileSystemPath(
+      NULL, CFSTR("/private/var/preferences/SystemConfiguration/preferences.plist"),
+      kCFURLPOSIXPathStyle, false);
+  if (!url) return kProxyReadError;
+  CFReadStreamRef stream = CFReadStreamCreateWithFile(NULL, url);
+  CFRelease(url);
+  if (!stream) return kProxyReadError;
+  if (!CFReadStreamOpen(stream)) {
+    CFRelease(stream);
+    return kProxyReadError;
+  }
+  CFPropertyListRef plist = CFPropertyListCreateWithStream(NULL, stream, 0, kCFPropertyListImmutable, NULL, NULL);
+  CFReadStreamClose(stream);
+  CFRelease(stream);
+  if (!plist) return kProxyReadError;
+  enum ProxyReadStatus status = CFGetTypeID(plist) == CFDictionaryGetTypeID()
+                                    ? preferences_proxies((CFDictionaryRef)plist, out)
+                                    : kProxyReadError;
+  CFRelease(plist);
+  return status;
+}
+
+// Builds State:/Network/Global/Proxies as CFNetwork expects it: the flat proxy dictionary
+// plus __SCOPED__/en0 for the only network interface iDroid exposes.
+static CFDictionaryRef global_proxy_dictionary(CFDictionaryRef proxies) {
+  if (!proxies) return NULL;
+  CFMutableDictionaryRef flat = CFDictionaryCreateMutableCopy(NULL, 0, proxies);
+  if (!flat) return NULL;
+  CFDictionaryRemoveValue(flat, CFSTR("__SCOPED__"));
+  CFMutableDictionaryRef scoped = CFDictionaryCreateMutable(
+      NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+  if (!scoped) {
+    CFRelease(flat);
+    return NULL;
+  }
+  CFDictionarySetValue(scoped, CFSTR("en0"), flat);
+  CFMutableDictionaryRef global = CFDictionaryCreateMutableCopy(NULL, 0, flat);
+  if (global) CFDictionarySetValue(global, CFSTR("__SCOPED__"), scoped);
+  CFRelease(scoped);
+  CFRelease(flat);
+  return global;
+}
+
+static int publish_proxy(SCDynamicStoreRef store) {
+  CFDictionaryRef proxies = NULL;
+  enum ProxyReadStatus status = read_preferences_proxies(&proxies);
+  if (status == kProxyReadError) {
+    fprintf(stderr, "idroid-dns: cannot read proxy preferences; keeping existing proxy\n");
+    return 0;
+  }
+  if (status == kProxyReadDisabled) {
+    CFPropertyListRef existing = store_copy(store, CFSTR(PROXY_KEY));
+    if (!existing) return 1;
+    CFRelease(existing);
+    const void* keys[] = {CFSTR(PROXY_KEY)};
+    CFArrayRef gone = CFArrayCreate(NULL, keys, 1, &kCFTypeArrayCallBacks);
+    Boolean done = store_set(store, NULL, gone, NULL);
+    CFRelease(gone);
+    if (done) notify_post("com.apple.system.config.proxy_change");
+    if (!done) fprintf(stderr, "idroid-dns: cannot remove global proxies: %s\n", sc_error_string(sc_error()));
+    return done;
+  }
+  CFDictionaryRef global = global_proxy_dictionary(proxies);
+  CFRelease(proxies);
+  if (!global) {
+    fprintf(stderr, "idroid-dns: cannot build global proxy dictionary; keeping existing proxy\n");
+    return 0;
+  }
+  CFPropertyListRef existing = store_copy(store, CFSTR(PROXY_KEY));
+  if (existing && CFEqual(existing, global)) {
+    CFRelease(existing);
+    CFRelease(global);
+    return 1;
+  }
+  if (existing) CFRelease(existing);
+  const void* keys[] = {CFSTR(PROXY_KEY)};
+  const void* values[] = {global};
+  CFDictionaryRef dict = dictionary(keys, values, 1);
+  Boolean done = store_set(store, dict, NULL, NULL);
+  CFRelease(dict);
+  CFRelease(global);
+  if (done) notify_post("com.apple.system.config.proxy_change");
+  if (!done) fprintf(stderr, "idroid-dns: cannot publish global proxies: %s\n", sc_error_string(sc_error()));
+  return done;
+}
+
+#endif  // !defined(IDROID_DNS_MAC)
+
+// Whether the store still has en0's service with the expected DNS ServerAddresses.
+static int still_published(SCDynamicStoreRef store, const struct DnsServers* dns_list) {
   CFPropertyListRef dns = store_copy(store, CFSTR(SERVICE_KEY "DNS"));
   if (!dns) return 0;
+  int ok = 0;
+  if (CFGetTypeID(dns) == CFDictionaryGetTypeID()) {
+    CFArrayRef arr = (CFArrayRef)CFDictionaryGetValue((CFDictionaryRef)dns, CFSTR("ServerAddresses"));
+    CFIndex want_n = (CFIndex)(dns_list ? dns_list->count : 0) + 1;
+    if (arr && CFGetTypeID(arr) == CFArrayGetTypeID() && CFArrayGetCount(arr) == want_n) {
+      CFTypeRef last = CFArrayGetValueAtIndex(arr, want_n - 1);
+      if (last && CFEqual(last, CFSTR("127.0.0.1"))) {
+        ok = 1;
+        for (size_t i = 0; dns_list && i < dns_list->count; ++i) {
+          char text[INET_ADDRSTRLEN];
+          if (!inet_ntop(AF_INET, &dns_list->addrs[i], text, sizeof text)) { ok = 0; break; }
+          CFStringRef want = CFStringCreateWithCString(NULL, text, kCFStringEncodingUTF8);
+          if (!want) { ok = 0; break; }
+          CFTypeRef got = CFArrayGetValueAtIndex(arr, (CFIndex)i);
+          if (!got || !CFEqual(got, want)) ok = 0;
+          CFRelease(want);
+          if (!ok) break;
+        }
+      }
+    }
+  }
   CFRelease(dns);
+  if (!ok) return 0;
   CFPropertyListRef ipv4 = store_copy(store, CFSTR(SERVICE_KEY "IPv4"));
   if (!ipv4) return 0;
   CFRelease(ipv4);
@@ -379,32 +631,75 @@ static int still_published(SCDynamicStoreRef store) {
 
 static void publish_service(void) {
   dispatch_queue_t queue = dispatch_queue_create("dev.idroid.dns.service", NULL);
-  dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, queue);
-  // The session is the timer's: one that failed (configd gone, or back without it) is let go,
+  // The session is the queue's: one that failed (configd gone, or back without it) is let go,
   // and the next look opens another and publishes again.
   __block SCDynamicStoreRef store = NULL;
   __block struct Lease last;
+  __block struct DnsServers last_dns;
+  memset(&last, 0, sizeof last);
+  memset(&last_dns, 0, sizeof last_dns);
   __block int have = -1;  // what the store has: -1 unknown, 0 nothing, 1 the lease in last
-  dispatch_source_set_event_handler(timer, ^{
+  void (^sync_now)(void) = ^{
     if (!store && !(store = store_create(NULL, CFSTR("dev.idroid.dns"), NULL, NULL))) {
       fprintf(stderr, "idroid-dns: no configd store: %s\n", sc_error_string(sc_error()));
       return;
     }
+#if !defined(IDROID_DNS_MAC)
+    // Proxy publication is independent of IPv4/DNS publication. A rejected proxy write
+    // must not prevent the resolver from being registered; the next tick retries it.
+    (void)publish_proxy(store);
+#endif
     struct Lease now;
     int up = read_lease(&now);
     if (up < 0) return;
-    if (up == have && (!up || (!memcmp(&now, &last, sizeof now) && still_published(store)))) return;
+    struct DnsServers dns;
+    memset(&dns, 0, sizeof dns);
+    if (up) read_host_dns4(&dns);
+    if (up == have &&
+        (!up || (!memcmp(&now, &last, sizeof now) && !memcmp(&dns, &last_dns, sizeof dns) &&
+                 still_published(store, &dns)))) {
+      return;
+    }
     // Remembered only once the store has it, so a refused change is made again next time.
-    if (!publish(store, up ? &now : NULL)) {
+    if (!publish(store, up ? &now : NULL, &dns)) {
       CFRelease(store);
       store = NULL;
       have = -1;
       return;
     }
     last = now;
+    last_dns = dns;
     have = up;
-  });
+  };
+
+  dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, queue);
+  dispatch_source_set_event_handler(timer, sync_now);
   dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, 0), kRecheckSeconds * NSEC_PER_SEC,
                             NSEC_PER_SEC);
   dispatch_resume(timer);
+
+  // Also subscribe to NECP route/DNS notifications so network switches publish immediately.
+  int necp_fd = necp_open(0);
+  if (necp_fd >= 0) {
+    static uint8_t client_id[16];
+    uint8_t dummy = 0;
+    if (necp_client_action(necp_fd, 1 /* ADD */, client_id, sizeof client_id, &dummy, 1) == 0) {
+      dispatch_source_t necp_src =
+          dispatch_source_create(DISPATCH_SOURCE_TYPE_READ, (uintptr_t)necp_fd, 0, queue);
+      if (necp_src) {
+        dispatch_source_set_event_handler(necp_src, ^{
+          uint8_t buf[128];
+          while (necp_client_action(necp_fd, 16 /* COPY_UPDATED_RESULT */, client_id,
+                                    sizeof client_id, buf, sizeof buf) > 0) {
+          }
+          sync_now();
+        });
+        dispatch_resume(necp_src);
+      } else {
+        close(necp_fd);
+      }
+    } else {
+      close(necp_fd);
+    }
+  }
 }

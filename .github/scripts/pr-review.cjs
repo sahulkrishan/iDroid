@@ -7,6 +7,9 @@ const path = require('node:path');
 const SIGNATURE = '*iDroid Bot*';
 const VERSION = 2;
 const DEFAULT_MAX_REVIEWS = 5;
+const DEFAULT_MAX_ROUNDS = 5;
+const DEFAULT_MAX_STAGE12_REJECTIONS = 3;
+const DEFAULT_COOLDOWN_MINUTES = 30;
 const SEVERITIES = ['Blocker', 'Major', 'Minor', 'Nit'];
 const DECISIONS = ['pass', 'needs_changes', 'needs_clarification'];
 // Minor and Nit findings are advisory; only these keep a PR from passing.
@@ -20,6 +23,14 @@ const VERDICT_LABELS = {
     error: { name: 'codex-review:error', color: 'b60205', description: 'iDroid Bot: review run failed; re-run the workflow' },
 };
 const VERDICT_LABEL_NAMES = Object.values(VERDICT_LABELS).map(label => label.name);
+// Added alongside the latest verdict label when automatic re-reviews pause.
+const LIMIT_LABEL = {
+    name: 'codex-review:limit',
+    color: '5319e7',
+    description: 'iDroid Bot: automatic review paused after repeated rounds; needs maintainer or a fresh PR',
+};
+const LIMIT_MARKER = '<!-- idroid-pr-review:limit -->';
+const META_PATTERN = /<!-- idroid-pr-review-meta:(\{[^\n]*\}) -->/;
 
 function hash(value) {
     return createHash('sha256').update(JSON.stringify(value)).digest('hex');
@@ -46,14 +57,96 @@ function snapshotPull(pull) {
     };
 }
 
-function inputId(pull, digest) {
-    // A moving base tip alone does not invalidate a review of a fixed head.
-    // Retargeting the PR does: it changes the intended merge-base comparison.
-    return hash([pull.head_sha, pull.base_ref, pull.title, pull.body, digest]);
+function inputId(pull) {
+    // Exclude moving base_sha and prompt/script edits from the fingerprint so routine
+    // maintenance does not re-review every open PR; bump VERSION for an intentional sweep.
+    return hash([VERSION, pull.head_sha, pull.base_ref, pull.title, pull.body]);
+}
+
+function contextId(pull) {
+    return hash([pull.base_ref, pull.title, pull.body]).slice(0, 16);
+}
+
+// Hashes file headers, full hunk headers (including line positions), surrounding context
+// lines, and changed lines from a standard unified=3 diff (ignoring index blob SHAs) so
+// commit-message amends and rebases on unrelated base changes hash identically, while moved
+// edits—even between identical surrounding blocks—never collide. Returns null for binary
+// diffs so binary replacements are never falsely deduplicated.
+function diffDigest(diff) {
+    const kept = [];
+    let inHunks = false;
+    for (const line of String(diff || '').split('\n')) {
+        if (line.startsWith('diff --git ')) {
+            inHunks = false;
+            kept.push(line);
+        } else if (!inHunks) {
+            if (line.startsWith('Binary files ') || line.startsWith('GIT binary patch')) return null;
+            if (line.startsWith('@@ ')) {
+                inHunks = true;
+                kept.push(line);
+            } else if (line.startsWith('index ') || line.startsWith('similarity index ')
+                || line.startsWith('dissimilarity index ')) {
+                continue;
+            } else if (line.length > 0) {
+                kept.push(line);
+            }
+        } else if (line.startsWith('@@ ') || line.startsWith(' ') || line.startsWith('+')
+            || line.startsWith('-') || line.startsWith('\\')) {
+            kept.push(line);
+        }
+    }
+    return hash(kept.join('\n')).slice(0, 16);
 }
 
 function marker(id) {
     return `<!-- idroid-pr-review:v${VERSION}:${id} -->`;
+}
+
+function metaMarker(meta) {
+    return `<!-- idroid-pr-review-meta:${JSON.stringify(meta)} -->`;
+}
+
+function isLimitNotice(review) {
+    return (review?.body || '').includes(LIMIT_MARKER);
+}
+
+function parseStageFromBody(body, enLabel, zhLabel) {
+    const match = new RegExp(`\\*\\*(?:${enLabel}|${zhLabel})\\s*—\\s*([^*]+)\\*\\*`).exec(body || '');
+    if (!match) return null;
+    const text = match[1].trim();
+    if (text === 'Pass' || text === '通过') return 'pass';
+    if (text === 'Needs changes' || text === '需要调整') return 'needs_changes';
+    if (text === 'Needs clarification' || text === '需要澄清') return 'needs_clarification';
+    if (text === 'Needs evidence' || text === '需要补充验证') return 'needs_evidence';
+    if (text === 'Not reviewed' || text === '未评审') return 'not_reviewed';
+    return null;
+}
+
+function parseReviewMeta(review) {
+    const body = review?.body || '';
+    const match = META_PATTERN.exec(body);
+    if (match) {
+        try {
+            const parsed = JSON.parse(match[1]);
+            if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) return parsed;
+        } catch {
+            // Fall through to markdown header parsing.
+        }
+    }
+    const first = body.split('\n', 1)[0] || '';
+    let parsedVerdict = null;
+    if (first.includes('✅')) parsedVerdict = 'pass';
+    else if (first.includes('📷')) parsedVerdict = 'needs_evidence';
+    else if (first.includes('❓')) parsedVerdict = 'needs_clarification';
+    else if (first.includes('⚠️')) parsedVerdict = 'needs_changes';
+    return {
+        verdict: parsedVerdict,
+        req: parseStageFromBody(body, 'Requirement', '需求合理性'),
+        app: parseStageFromBody(body, 'Approach', '实现方向'),
+        base_ref: null,
+        ctx: null,
+        diff: null,
+    };
 }
 
 function botReviews(reviews, logins = '') {
@@ -63,6 +156,7 @@ function botReviews(reviews, logins = '') {
         && review.user?.type === 'Bot'
         && allowed.includes(review.user.login)
         && (review.body || '').includes(SIGNATURE)
+        && !isLimitNotice(review)
     ).sort((left, right) =>
         Date.parse(right.submitted_at || right.created_at || 0)
         - Date.parse(left.submitted_at || left.created_at || 0)
@@ -78,17 +172,37 @@ function hasReview(reviews, snapshot) {
     );
 }
 
+// For explicit manual retries (where an earlier review already carries the same input_id),
+// reject publication only if another bot review landed after preparation ran.
+function hasCompetingReview(reviews, snapshot) {
+    const prevId = snapshot.previous_review?.id ?? null;
+    const prevTs = snapshot.previous_review?.submitted_at
+        ? Date.parse(snapshot.previous_review.submitted_at) : null;
+    return reviews.some(review => {
+        if (prevId !== null && review.id === prevId) return false;
+        if (prevId !== null && typeof review.id === 'number') return review.id > prevId;
+        if (prevTs !== null) {
+            const ts = Date.parse(review.submitted_at || review.created_at || 0);
+            if (Number.isFinite(ts) && ts > prevTs) return true;
+        }
+        return prevId === null;
+    });
+}
+
 function isBotAuthor(user) {
     return user?.type === 'Bot' || Boolean(user?.login && user.login.endsWith('[bot]'));
 }
 
-function skipReason(pull, { skipErrorLabel = false } = {}) {
+function skipReason(pull, { skipErrorLabel = false, skipLimitLabel = false } = {}) {
     if (pull.state !== 'open') return 'PR is no longer open';
     if (pull.draft) return 'PR is a draft';
     if (isBotAuthor(pull.user)) return 'PR author is a bot';
     if (pull.labels?.some(label => label.name === 'bot-skip')) return 'PR has bot-skip label';
     if (skipErrorLabel && pull.labels?.some(label => label.name === VERDICT_LABELS.error.name)) {
         return `PR has ${VERDICT_LABELS.error.name} label`;
+    }
+    if (skipLimitLabel && pull.labels?.some(label => label.name === LIMIT_LABEL.name)) {
+        return `PR has ${LIMIT_LABEL.name} label`;
     }
     return null;
 }
@@ -107,6 +221,96 @@ function parsePositiveInt(value, fallback, label) {
     const parsed = parsePullNumber(value);
     if (!parsed) throw new Error(`Invalid ${label}`);
     return parsed;
+}
+
+function parseNonNegativeInt(value, fallback, label) {
+    if (value === undefined || value === null || String(value).trim() === '') return fallback;
+    const text = String(value).trim();
+    if (!/^\d+$/.test(text)) throw new Error(`Invalid ${label}`);
+    const parsed = Number(text);
+    if (!Number.isSafeInteger(parsed) || parsed < 0) throw new Error(`Invalid ${label}`);
+    return parsed;
+}
+
+function reviewLimits(env = process.env) {
+    return {
+        maxRounds: parseNonNegativeInt(env.MAX_REVIEW_ROUNDS, DEFAULT_MAX_ROUNDS, 'MAX_REVIEW_ROUNDS'),
+        maxStage12: parseNonNegativeInt(
+            env.MAX_STAGE12_REJECTIONS, DEFAULT_MAX_STAGE12_REJECTIONS, 'MAX_STAGE12_REJECTIONS',
+        ),
+        cooldownMinutes: parseNonNegativeInt(
+            env.REVIEW_COOLDOWN_MINUTES, DEFAULT_COOLDOWN_MINUTES, 'REVIEW_COOLDOWN_MINUTES',
+        ),
+    };
+}
+
+function isStage12Rejection(meta) {
+    return meta?.req === 'needs_changes' || meta?.app === 'needs_changes';
+}
+
+// Evaluates whether a list of reviews (newest first, each either a review object or { meta })
+// has reached an automatic pause threshold.
+function checkLimit(reviews, { maxRounds = DEFAULT_MAX_ROUNDS, maxStage12 = DEFAULT_MAX_STAGE12_REJECTIONS } = {}) {
+    const metas = reviews.map(item => (item && 'meta' in item ? item.meta : parseReviewMeta(item)));
+    let consecutiveStage12 = 0;
+    for (const meta of metas) {
+        if (isStage12Rejection(meta)) consecutiveStage12++;
+        else break;
+    }
+    if (maxStage12 > 0 && consecutiveStage12 >= maxStage12) {
+        return {
+            kind: 'stage12',
+            count: consecutiveStage12,
+            limit: maxStage12,
+            reason: `reached ${consecutiveStage12} consecutive requirement/approach rejections (limit ${maxStage12})`,
+        };
+    }
+    const nonPassCount = metas.filter(meta => meta?.verdict && meta.verdict !== 'pass').length;
+    if (maxRounds > 0 && nonPassCount >= maxRounds) {
+        return {
+            kind: 'rounds',
+            count: nonPassCount,
+            limit: maxRounds,
+            reason: `reached ${nonPassCount} non-passing automated reviews (limit ${maxRounds})`,
+        };
+    }
+    return null;
+}
+
+// Cooldown applies starting from the second follow-up (reviews.length >= 2) so the first
+// fix cycle stays immediate while rapid push loops are paced.
+function cooldownReason(reviews, cooldownMinutes, nowMs = Date.now()) {
+    if (!cooldownMinutes || reviews.length < 2) return null;
+    const latestTs = Date.parse(reviews[0].submitted_at || reviews[0].created_at || '');
+    if (!Number.isFinite(latestTs)) return null;
+    const remainingMs = cooldownMinutes * 60_000 - (nowMs - latestTs);
+    if (remainingMs <= 0) return null;
+    const remainingMin = Math.ceil(remainingMs / 60_000);
+    return `PR is in review cooldown (${remainingMin}m remaining)`;
+}
+
+function detectLanguage(pull, reviews = []) {
+    const latestBody = reviews[0]?.body || '';
+    if (latestBody.includes('评审模式:') || latestBody.includes('需求合理性')) return 'zh';
+    if (latestBody.includes('Review mode:') || latestBody.includes('Requirement —')) return 'en';
+    return /[\u4e00-\u9fff]/.test(`${pull?.title || ''}\n${pull?.body || ''}`) ? 'zh' : 'en';
+}
+
+function limitNoticeText(limit, language) {
+    if (language === 'zh') {
+        const detail = limit.kind === 'stage12'
+            ? `连续 ${limit.count} 轮在需求或实现方向阶段未通过（上限 ${limit.limit} 轮）`
+            : `已累计 ${limit.count} 轮未通过的自动评审（上限 ${limit.limit} 轮）`;
+        return `**⏸️ 自动评审已暂停（\`${LIMIT_LABEL.name}\`）**\n\n本 PR ${detail}，自动复评已停止。审查 Bot 基于 LLM，在多轮超长上下文下效果会退化，不适合继续来回拉锯。请先收敛改动或基于 \`main\` 重开一个干净的 PR；如果存在需要维护者拍板的需求或方向分歧，请简短说明分歧点并 \`@\` 维护者。维护者可通过手动运行 PR Review 工作流（填入 \`pr_number\`）再次触发评审。`;
+    }
+    const detail = limit.kind === 'stage12'
+        ? `${limit.count} consecutive requirement/approach rejections (limit ${limit.limit})`
+        : `${limit.count} non-passing automated review rounds (limit ${limit.limit})`;
+    return `**⏸️ Automatic reviews paused (\`${LIMIT_LABEL.name}\`)**\n\nThis PR reached ${detail}, so automatic follow-up reviews have stopped. Automated LLM reviews degrade on long back-and-forth threads. Please narrow the scope or open a clean PR against \`main\`, or briefly mention a maintainer if a scope or direction decision is needed. A maintainer can trigger another review manually via the PR Review workflow (\`pr_number\`).`;
+}
+
+function renderLimitNotice(limit, language) {
+    return `${limitNoticeText(limit, language)}\n\n${LIMIT_MARKER}\n${SIGNATURE}`;
 }
 
 function hasValidShas(pull) {
@@ -156,33 +360,138 @@ async function syncVerdictLabel(github, request, core, labels, verdictKey) {
     }
 }
 
-async function listBotReviews(github, request, env) {
-    return botReviews(await github.paginate(github.rest.pulls.listReviews, {
-        ...request,
-        per_page: 100,
-    }), env.REVIEW_BOT_LOGINS);
+async function syncPauseLabel(github, request, core, labels, present) {
+    const current = new Set((labels || []).map(label => typeof label === 'string' ? label : label.name));
+    const issue = { owner: request.owner, repo: request.repo, issue_number: request.pull_number };
+    try {
+        if (!present) {
+            if (!current.has(LIMIT_LABEL.name)) return;
+            try {
+                await github.rest.issues.removeLabel({ ...issue, name: LIMIT_LABEL.name });
+            } catch (error) {
+                if (error.status !== 404) throw error;
+            }
+            return;
+        }
+        if (current.has(LIMIT_LABEL.name)) return;
+        try {
+            await github.rest.issues.createLabel({ owner: request.owner, repo: request.repo, ...LIMIT_LABEL });
+        } catch (error) {
+            if (error.status !== 422) throw error;
+        }
+        await github.rest.issues.addLabels({ ...issue, labels: [LIMIT_LABEL.name] });
+    } catch (error) {
+        core.warning(`Could not update review limit label: ${error.message}`);
+    }
 }
 
-async function needsReview(github, repo, pull, digest, env, options = {}) {
-    const reason = skipReason(pull, options);
+async function listAllBotReviews(github, request, env) {
+    const allowed = (env.REVIEW_BOT_LOGINS || 'github-actions[bot]').split(',').map(login => login.trim()).filter(Boolean);
+    const all = await github.paginate(github.rest.pulls.listReviews, {
+        ...request,
+        per_page: 100,
+    });
+    return all.filter(review =>
+        review.state !== 'PENDING'
+        && review.user?.type === 'Bot'
+        && allowed.includes(review.user.login)
+        && (review.body || '').includes(SIGNATURE)
+    ).sort((left, right) =>
+        Date.parse(right.submitted_at || right.created_at || 0)
+        - Date.parse(left.submitted_at || left.created_at || 0)
+        || right.id - left.id
+    );
+}
+
+async function listBotReviews(github, request, env) {
+    return (await listAllBotReviews(github, request, env)).filter(review => !isLimitNotice(review));
+}
+
+async function fetchPullDiff(github, request, core) {
+    try {
+        const { data } = await github.rest.pulls.get({
+            ...request,
+            mediaType: { format: 'diff' },
+        });
+        return typeof data === 'string' ? data : null;
+    } catch (error) {
+        // GitHub returns 406 on oversized diffs; fall back conservatively without skipping.
+        core?.info?.(`Could not fetch PR diff for deduplication: ${error.message}`);
+        return null;
+    }
+}
+
+async function evaluateAutoSkip({ github, request, core, pull, snapshot, reviews, limits, nowMs, getPullDiff }) {
+    const latest = reviews[0];
+    if (!latest) return { skip: null, limit: null };
+    const latestMeta = parseReviewMeta(latest);
+    const sameHead = latest.commit_id === snapshot.pull.head_sha;
+    const targetChanged = Boolean(latestMeta.base_ref && latestMeta.base_ref !== snapshot.pull.base_ref);
+
+    if (latestMeta.verdict === 'pass' && !targetChanged) {
+        if (sameHead) return { skip: 'PR already passed review on this commit', limit: null };
+        if (latestMeta.diff) {
+            const diff = await getPullDiff(github, request, core);
+            if (diff !== null && diffDigest(diff) === latestMeta.diff) {
+                return { skip: 'PR already passed review with an identical diff', limit: null };
+            }
+        }
+    }
+
+    if (latestMeta.verdict !== 'pass' && !sameHead && latestMeta.diff
+        && latestMeta.ctx && latestMeta.ctx === contextId(snapshot.pull)) {
+        const diff = await getPullDiff(github, request, core);
+        if (diff !== null && diffDigest(diff) === latestMeta.diff) {
+            return { skip: 'PR diff and description are unchanged since the last review', limit: null };
+        }
+    }
+
+    const limit = checkLimit(reviews, limits);
+    if (limit) return { skip: null, limit };
+
+    const cooldown = cooldownReason(reviews, limits.cooldownMinutes, nowMs);
+    if (cooldown) return { skip: cooldown, limit: null };
+
+    return { skip: null, limit: null };
+}
+
+async function needsReview(github, repo, pull, env, options = {}) {
+    const manual = Boolean(options.manual);
+    const reason = skipReason(pull, {
+        skipErrorLabel: options.skipErrorLabel ?? !manual,
+        skipLimitLabel: options.skipLimitLabel ?? !manual,
+    });
     if (reason) return { eligible: false, reason };
     const snapshot = { pull: snapshotPull(pull) };
     if (!hasValidShas(snapshot.pull)) return { eligible: false, reason: 'invalid review commit SHA' };
-    snapshot.input_id = inputId(snapshot.pull, digest);
-    const reviews = await listBotReviews(github, { ...repo, pull_number: pull.number }, env);
-    if (hasReview(reviews, snapshot)) return { eligible: false, reason: 'these inputs have already been reviewed' };
+    snapshot.input_id = inputId(snapshot.pull);
+    const request = { ...repo, pull_number: pull.number };
+    const reviews = await listBotReviews(github, request, env);
+    if (!manual) {
+        if (hasReview(reviews, snapshot)) return { eligible: false, reason: 'these inputs have already been reviewed' };
+        const limits = reviewLimits(env);
+        const decision = await evaluateAutoSkip({
+            github, request, core: options.core, pull, snapshot, reviews, limits,
+            nowMs: options.nowMs ?? Date.now(),
+            getPullDiff: options.getPullDiff || fetchPullDiff,
+        });
+        if (decision.skip) return { eligible: false, reason: decision.skip };
+        // If a legacy PR hit the limit before getting codex-review:limit, select it once so
+        // prepareReview (which has write permission) can pause and label it without running Codex.
+    }
     return { eligible: true };
 }
 
-async function discoverReviews({ github, context, core, env = process.env }) {
-    const digest = policyDigest(env.GITHUB_WORKSPACE);
+async function discoverReviews({ github, context, core, env = process.env, nowMs, getPullDiff }) {
     const rawTarget = env.PR_NUMBER === undefined || env.PR_NUMBER === null ? '' : String(env.PR_NUMBER).trim();
 
     if (rawTarget) {
         const pullNumber = parsePullNumber(rawTarget);
         if (!pullNumber) throw new Error('Invalid PR number');
         const { data: pull } = await github.rest.pulls.get({ ...context.repo, pull_number: pullNumber });
-        const check = await needsReview(github, context.repo, pull, digest, env, { skipErrorLabel: false });
+        const check = await needsReview(github, context.repo, pull, env, {
+            manual: true, skipErrorLabel: false, skipLimitLabel: false, core, nowMs, getPullDiff,
+        });
         const prs = check.eligible ? [pull.number] : [];
         core.info(check.eligible
             ? `Selected PR #${pull.number} for manual review.`
@@ -207,7 +516,9 @@ async function discoverReviews({ github, context, core, env = process.env }) {
             core.info(`Reached sweep cap (${limit}); remaining open PRs will be checked on the next run.`);
             break;
         }
-        const check = await needsReview(github, context.repo, pull, digest, env, { skipErrorLabel: true });
+        const check = await needsReview(github, context.repo, pull, env, {
+            manual: false, skipErrorLabel: true, skipLimitLabel: true, core, nowMs, getPullDiff,
+        });
         if (check.eligible) {
             prs.push(pull.number);
             core.info(`Selected PR #${pull.number} for review.`);
@@ -221,13 +532,14 @@ async function discoverReviews({ github, context, core, env = process.env }) {
     return { prs, skipped };
 }
 
-async function prepareReview({ github, context, core, env = process.env }) {
+async function prepareReview({ github, context, core, env = process.env, nowMs, getPullDiff }) {
     core.setOutput('should_review', 'false');
     const request = requestContext(context, env);
     const { data: pull } = await github.rest.pulls.get(request);
-    // Another run's review of this pull request may have failed since the sweep selected
-    // it; only a run by hand for this pull request retries after codex-review:error.
-    const reason = skipReason(pull, { skipErrorLabel: env.RETRY_ERROR !== 'true' });
+    const manual = env.MANUAL_RUN === 'true' || env.RETRY_ERROR === 'true';
+    // Another run's review of this pull request may have failed or paused since the sweep
+    // selected it; only a run by hand for this pull request retries after error or limit.
+    const reason = skipReason(pull, { skipErrorLabel: !manual, skipLimitLabel: !manual });
     if (reason) return skip(core, reason);
 
     const digest = policyDigest(env.GITHUB_WORKSPACE);
@@ -236,11 +548,46 @@ async function prepareReview({ github, context, core, env = process.env }) {
         repository: `${request.owner}/${request.repo}`,
         pull: snapshotPull(pull),
         policy_digest: digest,
+        manual,
     };
     if (!hasValidShas(snapshot.pull)) throw new Error('Invalid review commit SHA');
-    snapshot.input_id = inputId(snapshot.pull, digest);
-    const reviews = await listBotReviews(github, request, env);
-    if (hasReview(reviews, snapshot)) return skip(core, 'these inputs have already been reviewed');
+    snapshot.input_id = inputId(snapshot.pull);
+    const allReviews = await listAllBotReviews(github, request, env);
+    const reviews = allReviews.filter(review => !isLimitNotice(review));
+
+    if (!manual) {
+        if (hasReview(reviews, snapshot)) return skip(core, 'these inputs have already been reviewed');
+        const limits = reviewLimits(env);
+        const decision = await evaluateAutoSkip({
+            github, request, core, pull, snapshot, reviews, limits,
+            nowMs: nowMs ?? Date.now(),
+            getPullDiff: getPullDiff || fetchPullDiff,
+        });
+        if (decision.skip) return skip(core, decision.skip);
+        if (decision.limit) {
+            const alreadyNotified = allReviews.some(
+                review => isLimitNotice(review) && review.commit_id === snapshot.pull.head_sha,
+            );
+            if (!alreadyNotified) {
+                const body = renderLimitNotice(decision.limit, detectLanguage(pull, reviews));
+                await github.rest.pulls.createReview({
+                    ...request,
+                    event: 'COMMENT',
+                    commit_id: snapshot.pull.head_sha,
+                    body,
+                    comments: [],
+                });
+            }
+            // Do not leave a stale pass label on a materially changed, unreviewed head.
+            if (pull.labels?.some(label => label.name === VERDICT_LABELS.pass.name)) {
+                await syncVerdictLabel(github, request, core, pull.labels, null);
+            }
+            await syncPauseLabel(github, request, core, pull.labels, true);
+            core.info(`Pausing automated reviews for PR #${request.pull_number}: ${decision.limit.reason}.`);
+            core.setOutput('skip_reason', decision.limit.reason);
+            return { skipped: true, limited: true, reason: decision.limit.reason };
+        }
+    }
 
     const latest = reviews[0];
     snapshot.mode = !latest ? 'initial'
@@ -249,6 +596,7 @@ async function prepareReview({ github, context, core, env = process.env }) {
     snapshot.previous_review = latest ? {
         id: latest.id,
         commit_id: latest.commit_id,
+        submitted_at: latest.submitted_at || latest.created_at || null,
         body: latest.body,
     } : null;
     // The previous verdict described other inputs; do not leave it standing
@@ -410,6 +758,16 @@ function readDiff(snapshot, workspace) {
     ], options);
 }
 
+// Standard 3-line context diff matching GitHub's diff API, used for diffDigest fingerprinting.
+function readContextDiff(snapshot, workspace) {
+    const options = { cwd: workspace, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 };
+    const base = execFileSync('git', ['merge-base', snapshot.pull.base_sha, snapshot.pull.head_sha], options).trim();
+    return execFileSync('git', [
+        '-c', 'core.quotePath=false', 'diff', '--no-ext-diff', '--no-textconv', '--no-color',
+        '--unified=3', '--find-renames', base, snapshot.pull.head_sha, '--',
+    ], options);
+}
+
 const LABELS = {
     en: {
         mode: 'Review mode', initial: 'initial', follow_up_context: 'follow-up after context changes',
@@ -439,7 +797,18 @@ const LABELS = {
     },
 };
 
-function renderReview(result, snapshot) {
+function buildMeta(result, snapshot, diffId = null) {
+    return {
+        verdict: verdict(result),
+        req: result.requirement.status,
+        app: result.approach.status,
+        base_ref: snapshot.pull.base_ref,
+        ctx: contextId(snapshot.pull),
+        diff: diffId,
+    };
+}
+
+function renderReview(result, snapshot, { diffId = null, limit = null } = {}) {
     const labels = LABELS[result.language];
     const counts = SEVERITIES
         .map(severity => [severity, result.code.findings.filter(finding => finding.severity === severity).length])
@@ -469,27 +838,36 @@ function renderReview(result, snapshot) {
     if (result.questions.length) parts.push(`**${labels.questions}**\n\n${result.questions.map(item => `- ${item}`).join('\n')}`);
     parts.push(`**${labels.testing}**`, labels.notRun);
     if (result.testing.length) parts.push(result.testing.map(item => `- ${item}`).join('\n'));
-    parts.push(`${marker(snapshot.input_id)}\n${SIGNATURE}`);
+    if (limit) parts.push(`---\n\n${limitNoticeText(limit, result.language)}`);
+    const meta = buildMeta(result, snapshot, diffId);
+    parts.push(`${metaMarker(meta)}\n${marker(snapshot.input_id)}\n${SIGNATURE}`);
     return { event: 'COMMENT', commit_id: snapshot.pull.head_sha, body: parts.join('\n\n'), comments };
 }
 
-async function publishReview({ github, context, core, env = process.env, getDiff = readDiff }) {
+async function publishReview({
+    github, context, core, env = process.env, getDiff = readDiff, getContextDiff = null,
+}) {
     core.setOutput('published', 'false');
     const request = requestContext(context, env);
     const snapshot = JSON.parse(fs.readFileSync(env.REVIEW_CONTEXT_PATH, 'utf8'));
     const digest = policyDigest(env.GITHUB_WORKSPACE);
     if (snapshot.version !== VERSION || snapshot.repository !== `${request.owner}/${request.repo}`
         || snapshot.pull?.number !== request.pull_number || snapshot.policy_digest !== digest
-        || inputId(snapshot.pull, digest) !== snapshot.input_id
+        || inputId(snapshot.pull) !== snapshot.input_id
+        || typeof snapshot.manual !== 'boolean'
         || !['initial', 'follow_up_context', 'follow_up_commits'].includes(snapshot.mode)) {
         throw new Error('Invalid or modified review context');
     }
     const staleReason = pull => skipReason(pull)
-        ?? (inputId(snapshotPull(pull), digest) !== snapshot.input_id ? 'PR inputs changed during review' : null);
+        ?? (inputId(snapshotPull(pull)) !== snapshot.input_id ? 'PR inputs changed during review' : null);
     const { data: live } = await github.rest.pulls.get(request);
     const reason = staleReason(live);
     if (reason) return skip(core, reason);
-    if (hasReview(await listBotReviews(github, request, env), snapshot)) {
+    const existingReviews = await listBotReviews(github, request, env);
+    const duplicate = snapshot.manual
+        ? hasCompetingReview(existingReviews, snapshot)
+        : hasReview(existingReviews, snapshot);
+    if (duplicate) {
         return skip(core, 'these inputs have already been reviewed');
     }
 
@@ -502,7 +880,20 @@ async function publishReview({ github, context, core, env = process.env, getDiff
             }
         }
     }
-    const payload = renderReview(result, snapshot);
+    const fingerprintReader = getContextDiff || (getDiff === readDiff ? readContextDiff : getDiff);
+    let diffId = null;
+    try {
+        diffId = diffDigest(fingerprintReader(snapshot, env.GITHUB_WORKSPACE));
+    } catch (error) {
+        core.warning(`Could not compute diff fingerprint: ${error.message}`);
+    }
+    const verdictKey = verdict(result);
+    const meta = buildMeta(result, snapshot, diffId);
+    const limits = reviewLimits(env);
+    const limit = verdictKey === 'pass'
+        ? null
+        : checkLimit([{ meta }, ...existingReviews], limits);
+    const payload = renderReview(result, snapshot, { diffId, limit });
     // Keep the final freshness check adjacent to the single atomic write.
     const { data: latest } = await github.rest.pulls.get(request);
     const latestReason = staleReason(latest);
@@ -510,9 +901,13 @@ async function publishReview({ github, context, core, env = process.env, getDiff
     const { data: review } = await github.rest.pulls.createReview({ ...request, ...payload });
     core.setOutput('published', 'true');
     core.setOutput('review_url', review.html_url);
-    const verdictKey = verdict(result);
     core.setOutput('verdict', verdictKey);
     await syncVerdictLabel(github, request, core, latest.labels, verdictKey);
+    if (limit) {
+        await syncPauseLabel(github, request, core, latest.labels, true);
+    } else if (verdictKey === 'pass') {
+        await syncPauseLabel(github, request, core, latest.labels, false);
+    }
     await core.summary.addRaw(payload.body).write();
     return review;
 }
@@ -523,7 +918,7 @@ async function markReviewError({ github, context, core, env = process.env }) {
     const request = requestContext(context, env);
     const snapshot = JSON.parse(fs.readFileSync(env.REVIEW_CONTEXT_PATH, 'utf8'));
     const { data: live } = await github.rest.pulls.get(request);
-    if (skipReason(live) || inputId(snapshotPull(live), snapshot.policy_digest) !== snapshot.input_id) {
+    if (skipReason(live) || inputId(snapshotPull(live)) !== snapshot.input_id) {
         return skip(core, 'PR inputs changed since the failed review');
     }
     await syncVerdictLabel(github, request, core, live.labels, 'error');
@@ -531,6 +926,8 @@ async function markReviewError({ github, context, core, env = process.env }) {
 }
 
 module.exports = {
-    VERDICT_LABELS, inputId, marker, botReviews, hasReview, discoverReviews, prepareReview, validateResult, verdict,
-    changedLines, readDiff, renderReview, publishReview, markReviewError,
+    VERDICT_LABELS, LIMIT_LABEL, LIMIT_MARKER, inputId, contextId, diffDigest, marker, metaMarker,
+    parseReviewMeta, botReviews, hasReview, hasCompetingReview, checkLimit, cooldownReason, renderLimitNotice,
+    discoverReviews, prepareReview, validateResult, verdict, changedLines, readDiff, readContextDiff,
+    renderReview, publishReview, markReviewError,
 };

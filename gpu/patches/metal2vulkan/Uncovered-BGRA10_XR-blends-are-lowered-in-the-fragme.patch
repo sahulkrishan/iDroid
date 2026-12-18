@@ -1,0 +1,507 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: zfgysyuef <aaaccc2001@outlook.com>
+Date: Tue, 15 Dec 2026 20:36:38 +0800
+Subject: [PATCH] Uncovered BGRA10_XR blends are lowered in the fragment shader
+
+Flutter Impeller renders wide-color views into 4x MSAA MTLPixelFormatBGRA10_XR
+attachments (backed by VK_FORMAT_R16G16B16A16_UNORM with swapped red and blue)
+using Porter-Duff and Modulate blends that fixed-function extended-range
+blending does not cover (such as DestinationAlpha, OneMinusDestinationAlpha,
+DestinationColor, SourceAlphaSaturated and ReverseSubtract). Previously
+shader_blend_supported excluded BGRA10_XR, causing those render pipelines to
+be refused with NotImplemented(Format) and crashing apps such as PiliPlus on
+launch.
+
+Extend shader-emulated extended-range blending to BGRA10_XR over subpass
+input attachments (noting UnorderedFetchWithinDraw without
+VK_EXT_rasterization_order_attachment_access) or coherent tile images
+(VK_EXT_shader_tile_image), evaluating both RGB and alpha blend equations
+(including SourceAlphaSaturated == 1 in the alpha term), encoding all four
+channels to 16-bit UNORM codes, and swapping red and blue across the
+identity-swizzled attachment view on both read and write.
+
+Also teach in-place [[color(n)]] framebuffer fetches to swap red and blue for
+BGRA10_XR when reading through an identity-swizzled input attachment or tile
+image, allow BGRA10_XR in-place emulation in the runtime render encoder, and
+check in_place_colors during multisampled pipeline linking so tile-image
+shader blends enforce matching sample counts. Bump SEMANTICS_VERSION 2486 ->
+2487.
+
+Upstream-Status: Pending
+Signed-off-by: Misaka-Zhao <129380099+Misaka-Zhao@users.noreply.github.com>
+Signed-off-by: weishu <twsxtd@gmail.com>
+---
+ .../src/render_encoder.rs                     |  21 +-
+ crates/metal2vulkan/src/cache/mod.rs          |   2 +-
+ .../metal2vulkan/src/lower/fragment/color.rs  |  22 +-
+ .../metal2vulkan/src/lower/fragment/input.rs  |  16 +-
+ crates/metal2vulkan/src/lower/fragment/mod.rs |  22 +-
+ .../src/lower/stage_io/color_write.rs         |   2 +-
+ .../lower/stage_io/extended_unorm_color.rs    |   6 +-
+ crates/metal2vulkan/src/lower/stage_io/mod.rs |   4 +-
+ .../src/pipeline/link/graphics.rs             |  13 +-
+ .../tests/engine_extended_range/targets.rs    | 206 ++++++++++++++++++
+ 10 files changed, 272 insertions(+), 42 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
+index e6d3575e7d11bbee72e631bc26ef190587e28f9f..2e2f4a7b1e6105eb7c35484211983ce5fd7a3911 100644
+--- a/crates/metal2vulkan-runtime/src/render_encoder.rs
++++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
+@@ -5897,19 +5897,18 @@ impl RenderCommandEncoder {
+             // Without the loop, a colour the pass renders as its own input attachment, which the
+             // function reads through that input where its word says so, is read in place: where
+             // its image holds the format itself, so the input, an attachment view, reads what the
+-            // element reads (or its alpha in red, which the read moves to alpha, or `BGR10_XR` /
+-            // `RGB10A8_2P_XR10`'s identity-ordered 10-bit UNORM codes, with `RGB10A8_2P_XR10`'s
+-            // alpha plane read from its own input attachment).
++            // element reads (or its alpha in red, which the read moves to alpha, or `BGR10_XR`,
++            // `BGRA10_XR` and `RGB10A8_2P_XR10`'s UNORM codes, with `BGRA10_XR`'s red and blue
++            // swapped in the shader and `RGB10A8_2P_XR10`'s alpha plane read from its own input
++            // attachment).
+             // A supported tile image can also supply the value without a layout change.
+             let held = target.texture.emulation();
+-            let pf = target.texture.descriptor().pixel_format;
+-            let in_place_emulation =
+-                matches!(held, FormatEmulation::Direct | FormatEmulation::AlphaInRed)
+-                    || (held == FormatEmulation::ExtendedRangeUnorm
+-                        && matches!(
+-                            pf,
+-                            crate::PixelFormat::BGR10XR | crate::PixelFormat::RGB10A82PXR10
+-                        ));
++            let in_place_emulation = matches!(
++                held,
++                FormatEmulation::Direct
++                    | FormatEmulation::AlphaInRed
++                    | FormatEmulation::ExtendedRangeUnorm
++            );
+             let in_place_pass = (self.own_inputs() && crate::render_pass::own_input(target))
+                 || (self.core.tile_image_color_read
+                     && target.stand_in.is_none()
+diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
+index a5d04d7dc6ccb48cef6530bff919c6db9980a353..64ca3a2ae9f571aa18ad02fe9c8a588bc879a56f 100644
+--- a/crates/metal2vulkan/src/cache/mod.rs
++++ b/crates/metal2vulkan/src/cache/mod.rs
+@@ -60,7 +60,7 @@ mod tests;
+ /// unchanged version, and its bless records the version. Independent of the crate's version and of
+ /// [`ARTIFACT_FORMAT_VERSION`]. The commit that bumps it says what changed; this comment keeps no
+ /// history.
+-pub const SEMANTICS_VERSION: u32 = 2486;
++pub const SEMANTICS_VERSION: u32 = 2487;
+ 
+ /// The byte-layout version of encoded artifacts (`CompiledFunction::to_bytes` and the
+ /// [`PipelineArtifact`] encodings). Every encoded artifact carries it, and a decode under another
+diff --git a/crates/metal2vulkan/src/lower/fragment/color.rs b/crates/metal2vulkan/src/lower/fragment/color.rs
+index 7ff3284cfb8eed586d7840bbc5397f746de2a180..38703a9c3104cf9923050c2687d9e0c6933678fc 100644
+--- a/crates/metal2vulkan/src/lower/fragment/color.rs
++++ b/crates/metal2vulkan/src/lower/fragment/color.rs
+@@ -238,11 +238,19 @@ pub(super) fn select_param(cx: &mut SelectCx<'_>, b: &ParamBinding) -> Result<Co
+         // A two-plane colour can read in place only when its alpha is an input too.
+         // With the feedback loop the alpha comes from the second-plane array instead.
+         if !class.arrayed && (!plane || plane_input.is_some()) && class.sampled_type == input {
+-            let alpha_in_red = cx.inputs.alpha_in_red_colors.contains(&color);
+-            cx.families
+-                .fragment
+-                .in_place_colors
+-                .insert(color, alpha_in_red);
++            let swizzle = if cx.inputs.alpha_in_red_colors.contains(&color) {
++                super::InPlaceSwizzle::AlphaInRed
++            } else if cx
++                .inputs
++                .extended_unorm_colors
++                .get(&color)
++                .is_some_and(|e| e.pixel_format == crate::metal::PixelFormat::BGRA10XR)
++            {
++                super::InPlaceSwizzle::SwapRb
++            } else {
++                super::InPlaceSwizzle::Identity
++            };
++            cx.families.fragment.in_place_colors.insert(color, swizzle);
+             cx.families.fragment.inputs.insert(color, input);
+         }
+     }
+@@ -550,7 +558,7 @@ pub(super) fn input_texel<'c>(
+     else {
+         return Err(cx.fail(format!("fetched color {color} is not planned")));
+     };
+-    let Some(&alpha_in_red) = cx.plan.families.fragment.in_place_colors.get(&color) else {
++    let Some(&swizzle) = cx.plan.families.fragment.in_place_colors.get(&color) else {
+         return pushed_texel(cx, fb, color, class);
+     };
+     let texels = class.sampled_type;
+@@ -561,7 +569,7 @@ pub(super) fn input_texel<'c>(
+             cx, fb, color, class,
+         )?]))
+     });
+-    super::input::color_texel(cx, fb, (color, word), (alpha_in_red, signed), pushed)
++    super::input::color_texel(cx, fb, (color, word), (swizzle, signed), pushed)
+ }
+ 
+ /// The texel of color `color` read through the sampled-texture array's element the consumer pushes
+diff --git a/crates/metal2vulkan/src/lower/fragment/input.rs b/crates/metal2vulkan/src/lower/fragment/input.rs
+index 4c4c3ba1d75efe36d63cbc6745906b2c21f662ca..7233bae7711c34e8678b0f0b4562d423a530126b 100644
+--- a/crates/metal2vulkan/src/lower/fragment/input.rs
++++ b/crates/metal2vulkan/src/lower/fragment/input.rs
+@@ -168,14 +168,15 @@ pub(crate) fn kept_texel<'c>(
+ }
+ 
+ /// A `[[color(color)]]` read's texel, in place where `word` (its pushed word) says so: color
+-/// `color`'s input attachment's texel ([`texel`]), where `alpha_in_red` as Metal's `(0, 0, 0, a)`
+-/// of an `A8Unorm` attachment whose image holds alpha in red, its signed texel's bits as `uint`s
+-/// where `signed`; else `pushed`'s texel, the element's read as without it.
++/// `color`'s input attachment's texel ([`texel`]), remapped to Metal's channel order by `swizzle`
++/// (`AlphaInRed` for `A8Unorm` in `R8_UNORM`, `SwapRb` for `BGRA10_XR` in `R16G16B16A16_UNORM`),
++/// its signed texel's bits as `uint`s where `signed`; else `pushed`'s texel, the element's read as
++/// without it.
+ pub(crate) fn color_texel<'c>(
+     cx: &mut EmitCx<'c>,
+     fb: &mut FunctionBuilder<'_>,
+     (color, word): (u32, SValue),
+-    (alpha_in_red, signed): (bool, bool),
++    (swizzle, signed): (super::InPlaceSwizzle, bool),
+     pushed: ArmFn<'_, EmitCx<'c>>,
+ ) -> BResult<SValue> {
+     let set = in_place(fb, word)?;
+@@ -185,8 +186,9 @@ pub(crate) fn color_texel<'c>(
+             true => uint_bits(fb, t)?,
+             false => t,
+         };
+-        let t = match alpha_in_red {
+-            true => {
++        let t = match swizzle {
++            super::InPlaceSwizzle::Identity => t,
++            super::InPlaceSwizzle::AlphaInRed => {
+                 let f32_ = fb.module().ty(SType::Float { width: 32 })?;
+                 let zero = fb.module().constant(Constant::Null { ty: f32_ })?;
+                 let zero = fb.module().const_value(zero)?;
+@@ -194,7 +196,7 @@ pub(crate) fn color_texel<'c>(
+                 let vec4 = fb.module().ty(SType::Vector { elem: f32_, len: 4 })?;
+                 fb.composite_construct(vec4, &[zero, zero, zero, a])?
+             }
+-            false => t,
++            super::InPlaceSwizzle::SwapRb => fb.vector_shuffle(t, t, &[2, 1, 0, 3])?,
+         };
+         Ok(ArmEnd::FallThrough(vec![t]))
+     });
+diff --git a/crates/metal2vulkan/src/lower/fragment/mod.rs b/crates/metal2vulkan/src/lower/fragment/mod.rs
+index d16d301ad77e1015c6eed6b2da208338f3a65438..92f523f19dfcc696c367467c684f9488197342c2 100644
+--- a/crates/metal2vulkan/src/lower/fragment/mod.rs
++++ b/crates/metal2vulkan/src/lower/fragment/mod.rs
+@@ -145,6 +145,18 @@ impl FamilyStrategy for FragmentStrategy {
+     }
+ }
+ 
++/// Channel remapping applied when a color attachment is read in place through its identity-swizzled
++/// input attachment or tile image (`FragmentPlan::in_place_colors`, `input::color_texel`).
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum InPlaceSwizzle {
++    /// Image channels match Metal's RGBA order.
++    Identity,
++    /// `A8Unorm` held in `R8_UNORM`: move image red to alpha `(0, 0, 0, r)`.
++    AlphaInRed,
++    /// `BGRA10_XR` held in `R16G16B16A16_UNORM`: swap red and blue `[2, 1, 0, 3]`.
++    SwapRb,
++}
++
+ /// The fragment family's part of the per-function plan (`select::FamilyPlans`).
+ #[derive(Clone, Debug, Default, PartialEq, Eq)]
+ pub struct FragmentPlan {
+@@ -176,12 +188,10 @@ pub struct FragmentPlan {
+     /// plane (`RGB10A8_2P_XR10`), through the second-plane array's element the consumer pushes
+     /// for each (`PushField::FetchedPlane`), whose array the texture family declares.
+     pub plane_fetches: BTreeSet<u32>,
+-    /// The colors of `texture_fetches` the function reads in place through their input
+-    /// attachments where bit 31 of the pushed word is set (`LoweringInputs::input_attachments`,
+-    /// `color`), each with whether its image holds an `A8Unorm` attachment's alpha in red
+-    /// (`LoweringInputs::alpha_in_red_colors`), which the read moves to alpha itself, as the
+-    /// element's view's components do.
+-    pub in_place_colors: BTreeMap<u32, bool>,
++    /// The colors the function reads in place through their input attachments or tile images
++    /// (`LoweringInputs::input_attachments`, `color`, `extended_unorm_color`), each with the
++    /// channel remapping needed from the identity-swizzled attachment view to Metal's RGBA order.
++    pub in_place_colors: BTreeMap<u32, InPlaceSwizzle>,
+     /// Every input attachment the function declares, by color, with its image's numeric class:
+     /// those of `in_place_colors` and those its in-place texture slots may read
+     /// (`TexturePlan::in_place`), whose variables the texture family declares (`input`).
+diff --git a/crates/metal2vulkan/src/lower/stage_io/color_write.rs b/crates/metal2vulkan/src/lower/stage_io/color_write.rs
+index 1e997461b2c2bc6f9574a0551d5d3b465a8953a2..6fdfb2926bf5016e6f27f7474e65bcb3b230d599 100644
+--- a/crates/metal2vulkan/src/lower/stage_io/color_write.rs
++++ b/crates/metal2vulkan/src/lower/stage_io/color_write.rs
+@@ -90,7 +90,7 @@ pub(crate) fn plan(
+             .fragment
+             .in_place_colors
+             .entry(color)
+-            .or_insert(false);
++            .or_insert(crate::lower::fragment::InPlaceSwizzle::Identity);
+         cx.facts
+             .insert(crate::pipeline::facts::RuntimeFact::FramebufferFetch { color });
+         crate::lower::fragment::fetch::plan_sample(cx)?;
+diff --git a/crates/metal2vulkan/src/lower/stage_io/extended_unorm_color.rs b/crates/metal2vulkan/src/lower/stage_io/extended_unorm_color.rs
+index 8555fde64b5019e1b25442dfe69f0cb15adef1f2..038b7ca414951b539d23d05a15e69e4cb9c247ab 100644
+--- a/crates/metal2vulkan/src/lower/stage_io/extended_unorm_color.rs
++++ b/crates/metal2vulkan/src/lower/stage_io/extended_unorm_color.rs
+@@ -190,7 +190,11 @@ fn plan_shader_blend(
+     if let Some(slot) = plane_input {
+         cx.families.fragment.inputs.insert(slot, SampledType::Float);
+     }
+-    cx.families.fragment.in_place_colors.insert(color, false);
++    let swizzle = match e.pixel_format == PixelFormat::BGRA10XR {
++        true => crate::lower::fragment::InPlaceSwizzle::SwapRb,
++        false => crate::lower::fragment::InPlaceSwizzle::Identity,
++    };
++    cx.families.fragment.in_place_colors.insert(color, swizzle);
+     cx.facts.insert(RuntimeFact::FramebufferFetch { color });
+     crate::lower::fragment::fetch::plan_sample(cx)?;
+     cx.precision.insert(PrecisionNote::ExtendedRangeFetch);
+diff --git a/crates/metal2vulkan/src/lower/stage_io/mod.rs b/crates/metal2vulkan/src/lower/stage_io/mod.rs
+index eba19855df8d0a553931d334043a85df43ef237f..777d185d9777ee97b739632098d9ad6bb4ffecf7 100644
+--- a/crates/metal2vulkan/src/lower/stage_io/mod.rs
++++ b/crates/metal2vulkan/src/lower/stage_io/mod.rs
+@@ -431,8 +431,8 @@ pub struct StageIoPlan {
+     /// output each return stores as the codes' fractions, or the corrected source of their blend
+     /// (`extended_unorm_color::encode`).
+     pub extended_unorm: BTreeMap<u32, crate::pipeline::lower_inputs::ExtendedUnormColor>,
+-    /// The `RGB10A8_2P_XR10` and `BGR10_XR` attachments whose RGB blend is computed in the
+-    /// fragment shader over ordered in-place input attachment reads
++    /// The `RGB10A8_2P_XR10`, `BGR10_XR` and `BGRA10_XR` attachments whose blend is computed in
++    /// the fragment shader over in-place input attachment or coherent tile image reads
+     /// (`extended_unorm_color::ShaderBlend`), leaving Vulkan's color-plane blend off.
+     pub extended_unorm_shader_blends: BTreeMap<u32, extended_unorm_color::ShaderBlend>,
+     /// The word attachments whose `float` or `half` output each return stores as the word Metal
+diff --git a/crates/metal2vulkan/src/pipeline/link/graphics.rs b/crates/metal2vulkan/src/pipeline/link/graphics.rs
+index 9f16f9ee1c8f7b04ddbce9bd120ce0a0497403a6..cdce9a104077b6da957bd81d986080acd4d9072a 100644
+--- a/crates/metal2vulkan/src/pipeline/link/graphics.rs
++++ b/crates/metal2vulkan/src/pipeline/link/graphics.rs
+@@ -733,12 +733,13 @@ pub fn graphics_state(
+     };
+     let textured = textured_fetches(r, fs)?;
+     let reads_input = fs.is_some_and(|f| {
+-        f.descriptors.iter().any(|d| {
+-            matches!(
+-                d.slot.kind,
+-                crate::pipeline::sym::ResourceKind::InputAttachment(_)
+-            )
+-        })
++        !f.in_place_colors.is_empty()
++            || f.descriptors.iter().any(|d| {
++                matches!(
++                    d.slot.kind,
++                    crate::pipeline::sym::ResourceKind::InputAttachment(_)
++                )
++            })
+     });
+     let rasterization_samples = samples(r.raster_sample_count)?;
+     // A fetched attachment or input attachment is read at the invocation's own
+diff --git a/crates/metal2vulkan/src/tests/engine_extended_range/targets.rs b/crates/metal2vulkan/src/tests/engine_extended_range/targets.rs
+index bd1a3e82894b11ee3d28db13937d0d9bf464e8cc..3edba802600d1807d5877bb4b89d4e6975156c9a 100644
+--- a/crates/metal2vulkan/src/tests/engine_extended_range/targets.rs
++++ b/crates/metal2vulkan/src/tests/engine_extended_range/targets.rs
+@@ -2185,3 +2185,209 @@ fn bgra10_xr_shader_blend_source_alpha_saturated_uses_one_in_alpha_lane() {
+     let one = lower_alpha(BlendFactor::One);
+     assert_eq!(sat, one, "SourceAlphaSaturated in alpha lane must lower identically to One");
+ }
++
++/// Uncovered `BGRA10_XR` blends (such as Porter-Duff `DestinationOver`, `SourceIn`, `SourceATop`,
++/// `Modulate`, `ReverseSubtract`, and blends whose RGB is fixed-function-covered while alpha is
++/// not) lower both RGB and alpha equations in the fragment shader over subpass input attachments
++/// (noting `UnorderedFetchWithinDraw` without rasterization-order access) or coherent tile images,
++/// for single-sample and multisampled (4x MSAA) pipelines alike, swapping R/B across the
++/// identity-swizzled `R16G16B16A16_UNORM` attachment view.
++#[test]
++fn bgra10xr_uncovered_blends_lower_in_shader() {
++    use crate::device::{Device, VkExtension, VkFeature};
++    use crate::metal::{BlendFactor as F, BlendOperation as O};
++    use crate::pipeline::artifact::PrecisionNote;
++    use crate::pipeline::sym::{PushField, ResourceKind};
++    use vk::ColorComponentFlags as C;
++
++    let Some(bc) = fixture() else { return };
++    let ordered = venue("lavapipe");
++    let unordered = venue("moltenvk-m3");
++    let v_ordered = compile(&bc, "rt6_fill_vertex", &ordered).expect("vertex");
++    let v_unordered = compile(&bc, "rt6_fill_vertex", &unordered).expect("vertex");
++
++    let cases = [
++        (
++            "destination-over",
++            (F::OneMinusDestinationAlpha, F::One, O::Add),
++            (F::OneMinusDestinationAlpha, F::One, O::Add),
++        ),
++        (
++            "source-in",
++            (F::DestinationAlpha, F::Zero, O::Add),
++            (F::DestinationAlpha, F::Zero, O::Add),
++        ),
++        (
++            "source-atop",
++            (F::DestinationAlpha, F::OneMinusSourceAlpha, O::Add),
++            (F::DestinationAlpha, F::OneMinusSourceAlpha, O::Add),
++        ),
++        (
++            "modulate",
++            (F::DestinationColor, F::Zero, O::Add),
++            (F::DestinationColor, F::Zero, O::Add),
++        ),
++        (
++            "reverse-subtract",
++            (F::One, F::One, O::ReverseSubtract),
++            (F::One, F::One, O::ReverseSubtract),
++        ),
++        (
++            "source-alpha-saturated",
++            (F::SourceAlphaSaturated, F::One, O::Add),
++            (F::SourceAlphaSaturated, F::One, O::Add),
++        ),
++        (
++            "alpha-only-uncovered",
++            (F::One, F::OneMinusSourceAlpha, O::Add),
++            (F::OneMinusDestinationAlpha, F::One, O::Add),
++        ),
++    ];
++
++    for (name, (s_rgb, d_rgb, op_rgb), (s_a, d_a, op_a)) in cases {
++        for samples in [1u32, 4] {
++            let mut r = pipeline_of(PixelFormat::BGRA10XR, ColorWriteMask::ALL, true);
++            r.raster_sample_count = samples;
++            let c = r.color_attachments[0].as_mut().unwrap();
++            c.source_rgb_blend_factor = s_rgb;
++            c.destination_rgb_blend_factor = d_rgb;
++            c.rgb_blend_operation = op_rgb;
++            c.source_alpha_blend_factor = s_a;
++            c.destination_alpha_blend_factor = d_a;
++            c.alpha_blend_operation = op_a;
++
++            let mut inputs = fragment_inputs(&r, &ordered);
++            inputs.multisampled = samples > 1;
++            inputs.input_attachments = crate::pipeline::color_writes::input_attachments(
++                &r.color_attachments,
++                false,
++                &ordered,
++            );
++            let f = compile_with(&bc, "rt6_fill_rgba32float", &ordered, &inputs)
++                .unwrap_or_else(|e| panic!("bgra10 ordered {name} x{samples}: {e}"));
++            assert_eq!(f.interface.in_place_colors, [0u32], "{name} x{samples}");
++            assert!(
++                !f.interface
++                    .push
++                    .fields
++                    .iter()
++                    .any(|p| matches!(p.field, PushField::FetchedColor { .. })),
++                "{name} x{samples}: reads via input attachment"
++            );
++            assert!(
++                f.precision.contains(&PrecisionNote::ExtendedRangeFetch)
++                    && f.precision.contains(&PrecisionNote::ExtendedRangeBlend)
++                    && !f.precision.contains(&PrecisionNote::UnorderedFetchWithinDraw),
++                "{name} x{samples}"
++            );
++            let l = link(&[&v_ordered, &f], &render(&r), &ordered)
++                .unwrap_or_else(|e| panic!("bgra10 ordered {name} x{samples} link: {e}"));
++            let s0 = l.graphics.as_ref().expect("graphics").color_attachments[0].expect("color 0");
++            assert_eq!(s0.format, vk::Format::R16G16B16A16_UNORM);
++            assert_eq!(s0.write_mask, C::R | C::G | C::B | C::A);
++            assert!(s0.blend.is_none(), "{name} x{samples}: shader-blended");
++            for s in [&*v_ordered, &*f] {
++                let w = relocate(s, &l.table).expect("relocate");
++                check_words_valid(&w, &s.requirements, &ordered)
++                    .unwrap_or_else(|e| panic!("bgra10 {name} x{samples} L3: {e}"));
++            }
++        }
++
++        // Bare (no input_attachments) on ordered profile: refused.
++        let mut r = pipeline_of(PixelFormat::BGRA10XR, ColorWriteMask::ALL, true);
++        let c = r.color_attachments[0].as_mut().unwrap();
++        c.source_rgb_blend_factor = s_rgb;
++        c.destination_rgb_blend_factor = d_rgb;
++        c.rgb_blend_operation = op_rgb;
++        c.source_alpha_blend_factor = s_a;
++        c.destination_alpha_blend_factor = d_a;
++        c.alpha_blend_operation = op_a;
++
++        let bare_inputs = fragment_inputs(&r, &ordered);
++        let e = compile_with(&bc, "rt6_fill_rgba32float", &ordered, &bare_inputs)
++            .expect_err("bgra10 bare must refuse");
++        assert!(is_format_refusal(&e), "bgra10 bare {name}: {e:?}");
++
++        // With input_attachments on unordered profile: succeeds with UnorderedFetchWithinDraw.
++        let mut u_inputs = fragment_inputs(&r, &unordered);
++        u_inputs.input_attachments = crate::pipeline::color_writes::input_attachments(
++            &r.color_attachments,
++            false,
++            &unordered,
++        );
++        let uf = compile_with(&bc, "rt6_fill_rgba32float", &unordered, &u_inputs)
++            .unwrap_or_else(|e| panic!("bgra10 unordered {name}: {e}"));
++        assert_eq!(uf.interface.in_place_colors, [0u32], "bgra10 unordered {name}");
++        assert!(
++            uf.precision.contains(&PrecisionNote::ExtendedRangeFetch)
++                && uf.precision.contains(&PrecisionNote::ExtendedRangeBlend)
++                && uf.precision.contains(&PrecisionNote::UnorderedFetchWithinDraw),
++            "bgra10 unordered {name}"
++        );
++        let ul = link(&[&v_unordered, &uf], &render(&r), &unordered)
++            .unwrap_or_else(|e| panic!("bgra10 unordered {name} link: {e}"));
++        let s0 = ul.graphics.as_ref().expect("graphics").color_attachments[0].expect("color 0");
++        assert_eq!(s0.format, vk::Format::R16G16B16A16_UNORM);
++        assert_eq!(s0.write_mask, C::R | C::G | C::B | C::A);
++        assert!(s0.blend.is_none(), "bgra10 unordered {name}: shader-blended");
++        for s in [&*v_unordered, &*uf] {
++            let w = relocate(s, &ul.table).expect("relocate");
++            check_words_valid(&w, &s.requirements, &unordered)
++                .unwrap_or_else(|e| panic!("bgra10 unordered {name} L3: {e}"));
++        }
++
++        // Bare or tile-image on unordered profile: refused.
++        let bare_u = fragment_inputs(&r, &unordered);
++        let e = compile_with(&bc, "rt6_fill_rgba32float", &unordered, &bare_u)
++            .expect_err("bgra10 unordered bare must refuse");
++        assert!(is_format_refusal(&e), "bgra10 unordered bare {name}: {e:?}");
++
++        let mut tile_u = u_inputs.clone();
++        tile_u.tile_image_attachments = true;
++        let e = compile_with(&bc, "rt6_fill_rgba32float", &unordered, &tile_u)
++            .expect_err("bgra10 unordered tile-image must refuse");
++        assert!(
++            is_format_refusal(&e),
++            "bgra10 unordered tile-image {name}: {e:?}"
++        );
++    }
++
++    // Coherent tile image path (4x MSAA): lowers without subpass descriptors and links cleanly.
++    let mut desc = crate::pipeline::testing::description("lavapipe").expect("profile");
++    desc.features
++        .remove(&VkFeature::RasterizationOrderColorAttachmentAccess);
++    desc.extensions.insert(VkExtension::ExtShaderTileImage);
++    desc.features
++        .insert(VkFeature::ShaderTileImageColorReadAccess);
++    let device = Device::from_queries(desc).expect("tile image device");
++    let p = device.profile();
++    let mut r = pipeline_of(PixelFormat::BGRA10XR, ColorWriteMask::ALL, true);
++    r.raster_sample_count = 4;
++    let c = r.color_attachments[0].as_mut().unwrap();
++    c.source_rgb_blend_factor = F::DestinationAlpha;
++    c.destination_rgb_blend_factor = F::Zero;
++    c.source_alpha_blend_factor = F::DestinationAlpha;
++    c.destination_alpha_blend_factor = F::Zero;
++    let mut inputs = fragment_inputs(&r, p);
++    inputs.multisampled = true;
++    inputs.input_attachments =
++        crate::pipeline::color_writes::input_attachments(&r.color_attachments, false, p);
++    inputs.tile_image_attachments = true;
++    let v = compile(&bc, "rt6_fill_vertex", p).expect("vertex");
++    let f = compile_with(&bc, "rt6_fill_rgba32float", p, &inputs).expect("tile blend");
++    assert!(!f
++        .interface
++        .descriptors
++        .iter()
++        .any(|d| matches!(d.slot.kind, ResourceKind::InputAttachment(_))));
++    assert!(!f
++        .precision
++        .contains(&PrecisionNote::UnorderedFetchWithinDraw));
++    let linked = link(&[&v, &f], &render(&r), p).expect("tile link");
++    assert!(linked.graphics.as_ref().unwrap().color_attachments[0]
++        .unwrap()
++        .blend
++        .is_none());
++    let words = relocate(&f, &linked.table).expect("relocate");
++    check_words_valid(&words, &f.requirements, p).expect("valid SPIR-V");
++}

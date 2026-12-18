@@ -1,0 +1,4 @@
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<resources>
+    <string name="update_rate_limited">GitHub ya respondió a todas las comprobaciones que permite por hora desde esta red (muchas personas pueden compartir la misma dirección, como en una VPN). Inténtalo más tarde.</string>
+</resources>

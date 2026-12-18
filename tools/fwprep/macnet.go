@@ -26,7 +26,7 @@ const (
 )
 
 // macIPv4 is the Android default network's IPv4 address, as the app's NetworkLink writes it
-// beside the root before every boot (network-v4: address, mask, gateway, has-default, each 4
+// beside the root before every boot (network-v4: address, mask, gateway, flags (bit 0: has-default), each 4
 // bytes in network order), and its DNS servers (network-dns, one per line).
 type macIPv4 struct {
 	addr, mask, router net.IP
@@ -58,7 +58,7 @@ func readMacIPv4(home string, ipv4Source func() net.IP) (*macIPv4, error) {
 	}
 	var candidates []macIPv4
 	for ; len(raw) >= 16; raw = raw[16:] {
-		if binary.BigEndian.Uint32(raw[12:16]) == 0 {
+		if binary.BigEndian.Uint32(raw[12:16])&1 == 0 {
 			continue // an address with no default route reaches no Internet
 		}
 		addr := net.IP(append([]byte(nil), raw[0:4]...))

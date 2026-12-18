@@ -9,6 +9,8 @@
   <key>com.apple.springboard.deliveropenurlusingworkspace</key><true/>
   <!-- Sync iOS orientation lock with Android (AXSpringBoardServer setOrientationLocked:). -->
   <key>com.apple.accessibility.physicalinteraction.client</key><true/>
+  <!-- Let BluetoothManager turn off the guest when Android cannot share the radio. -->
+  <key>com.apple.bluetooth.system</key><true/>
   <key>platform-application</key><true/>
   <key>com.apple.private.security.no-sandbox</key><true/>
   <key>com.apple.private.security.container-manager</key><true/>

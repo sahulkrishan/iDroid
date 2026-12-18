@@ -1,5 +1,18 @@
 <!-- SPDX-License-Identifier: GPL-3.0-or-later -->
 <resources>
+    <string name="settings_mac_mouse">Touch as mouse</string>
+    <string name="settings_mac_mouse_detail">In Touch as mouse, tap to click or slide to drag. Tap with two fingers to right-click or slide them to scroll. Hold the pointer button on the key bar to choose a mode.</string>
+    <string name="mac_command_key">Command and Mac shortcuts</string>
+    <string name="mac_shortcut_undo">Undo</string>
+    <string name="mac_shortcut_redo">Redo</string>
+    <string name="mac_shortcut_find">Find</string>
+    <string name="mac_shortcut_save">Save</string>
+    <string name="mac_shortcut_full_screen">Full Screen</string>
+    <string name="mac_unicode_input">Type with the Android input method. Temporarily use Unicode Hex Input on the Mac.</string>
+    <string name="mac_unicode_unavailable">Unicode input is unavailable. Sign in to the Mac and try again.</string>
+    <string name="mac_unicode_modifier">Nothing sent. Release the modifier keys before entering text.</string>
+    <string name="mac_unicode_unsupported">Nothing sent. This text contains unsupported characters. Use Clipboard to copy it to the Mac.</string>
+    <string name="mac_unicode_retry">Text not sent. Wait for typing to finish, then try up to 256 characters at a time.</string>
     <string name="mac_desktop_title">Desktop on a computer</string>
     <string name="mac_desktop_summary_off">Use macOS full-screen on a computer via scrcpy or external display</string>
     <string name="mac_desktop_summary_on">Ready · %1$s</string>
@@ -65,6 +78,28 @@
     <string name="mac_desktop_mode_mirror_sdk_desc">Compatible screen mirroring with SDK input for Android 8.0–9</string>
     <string name="mac_desktop_mode_external">External Display / DeX</string>
     <string name="mac_desktop_mode_external_desc">Direct USB-C HDMI/DP, DeX, or developer desktop display without scrcpy</string>
+
+    <string name="mac_desktop_video_codec">Video codec</string>
+    <string name="mac_desktop_video_codec_h265">H.265 (HEVC)</string>
+    <string name="mac_desktop_video_codec_h265_desc">Higher compression efficiency for sharper text and gradients (recommended when supported)</string>
+    <string name="mac_desktop_video_codec_h264">H.264 (AVC)</string>
+    <string name="mac_desktop_video_codec_h264_desc">Broadest encoder compatibility for older devices</string>
+    <string name="mac_desktop_video_codec_av1">AV1</string>
+    <string name="mac_desktop_video_codec_av1_desc">Highest compression efficiency on devices with a hardware AV1 encoder</string>
+
+    <string name="mac_desktop_video_bitrate">Video bit rate</string>
+    <string name="mac_desktop_video_bitrate_24">24 Mbps</string>
+    <string name="mac_desktop_video_bitrate_24_desc">Lower bandwidth — good for wireless ADB</string>
+    <string name="mac_desktop_video_bitrate_40">40 Mbps</string>
+    <string name="mac_desktop_video_bitrate_40_desc">Balanced detail and color clarity (recommended)</string>
+    <string name="mac_desktop_video_bitrate_60">60 Mbps</string>
+    <string name="mac_desktop_video_bitrate_60_desc">High quality for QHD / WQXGA over USB</string>
+    <string name="mac_desktop_video_bitrate_80">80 Mbps</string>
+    <string name="mac_desktop_video_bitrate_80_desc">Maximum fidelity over USB</string>
+
+    <string name="mac_desktop_full_range_color">Full-range BT.709 color</string>
+    <string name="mac_desktop_full_range_color_on">Requests full 0–255 BT.709 output to reduce washed-out colors (color-range=1, color-standard=1)</string>
+    <string name="mac_desktop_full_range_color_off">Uses the encoder\'s default color range and matrix</string>
 
     <string name="mac_desktop_swap_alt_cmd">Swap Alt ↔ Cmd</string>
     <string name="mac_desktop_swap_alt_cmd_on">Alt acts as Command (⌘) and Meta/Win acts as Option (⌥) — handy on Windows/Linux keyboards</string>

@@ -9,6 +9,7 @@ the modification time, with bytes after it: r=0 errno=0
 after the one with bytes after it: access 1700000100.123456789 modification 1700000350.000000007
 creation, modification, access, Finder info, mode, flags: r=0 errno=0
 times after the six: access 1700000500.000000000 modification 1700000400.000000000
+creation after the six: stat 1600000000.000000000 getattrlist 1600000000.000000000
 mode and flags after the six: mode 640 flags 0x8000
 a mode with the type's bits: r=0 errno=0
 no flags: r=0 errno=0
@@ -118,4 +119,36 @@ beneath, through a link inside: r=0 errno=0
 beneath, out and back: r=-1 errno=107
 beneath, the directory above: r=-1 errno=107
 beneath, from the root: r=-1 errno=107
+the creation time of a file to unlink: r=0 errno=0
+fstat of the unlinked file: creation 1500000000.000000007
+the creation time of a directory: r=0 errno=0
+a directory's O_SYMLINK descriptor, not followed: fgetattrlist 1500000000.000000007 fstat 1500000000.000000007
+the creation time of a file to clone: r=0 errno=0
+clonefile of a directory: r=0 errno=0
+the clone of a directory: creation 1500000000.000000007
+the clone of a file in it: creation 1500000000.000000009
+clonefile of a file never stamped: r=0 errno=0
+the clone of a file never stamped: the source's creation time
+a creation time to move back: r=0 errno=0
+an earlier modification time: r=0 errno=0
+after an earlier modification time: creation 1500000000.000000000
+a creation time and an earlier modification time: r=0 errno=0
+after both: creation 1650000000.000000000
+a later modification time: r=0 errno=0
+after a later modification time: creation 1650000000.000000000
+utimes, earlier: r=0 errno=0
+after utimes, earlier: creation 1300000000.000000000
+futimes, earlier: r=0 errno=0
+after futimes, earlier: creation 1200000000.000000000
+futimens, earlier: r=0 errno=0
+after futimens, earlier: creation 1100000000.000000003
+a creation time ahead: r=0 errno=0
+after utimes of the current time: the modification time
+an earlier modification time of a new file: r=0 errno=0
+a new file after an earlier modification time: creation 1500000000.000000000
+a record lock, seen by another process: exit 0
+a record lock after futimes: exit 0
+a record lock after futimens: exit 0
+the creation time of a link: r=0 errno=0
+a link's creation time: kept
 end: reached

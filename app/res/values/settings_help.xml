@@ -3,6 +3,7 @@
     <string name="settings_advanced_graphics">Advanced graphics</string>
     <string name="settings_developer_diagnostics">Developer diagnostics</string>
     <string name="settings_help_button">Help for %1$s</string>
+    <string name="settings_mac_resolution_help">Caps the macOS render resolution on this device\'s built-in screen while keeping its aspect ratio. External monitors and Desktop on a computer are unaffected. Lowering it reduces GPU and memory load on high-resolution tablets and mid-range GPUs. Changes take effect the next time macOS starts.</string>
     <string name="settings_refresh_help">Auto follows the refresh rate Android allows. A 60 Hz or 30 Hz limit can save power but may make motion less smooth. Changes take effect the next time the guest starts.</string>
     <string name="settings_turnip_help">This setting only applies when iDroid uses the Turnip graphics driver. If you see black dots or distorted graphics, choose Safe (No UBWC) and restart the guest.</string>
     <string name="settings_logs_help">Tap Share logs to create a ZIP file on this device and choose where to share it. The file may contain device details, file names and crash reports. Check for personal information before posting it publicly. The ZIP may include the last 64 KiB of the previous boot log.</string>

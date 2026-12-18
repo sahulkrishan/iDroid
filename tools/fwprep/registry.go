@@ -5,6 +5,7 @@ package main
 import (
 	"bytes"
 	"encoding/binary"
+	"errors"
 	"flag"
 	"fmt"
 	"hash/fnv"
@@ -375,6 +376,10 @@ func cameraServices(id *ids) []*regNode {
 }
 
 func buildRegistry(dt *dtNode, camera bool) *regNode {
+	return buildRegistryWithIdentity(dt, camera, nil)
+}
+
+func buildRegistryWithIdentity(dt *dtNode, camera bool, devID *deviceIdentity) *regNode {
 	id := &ids{0x100000100}
 	deviceFills, deviceAdded = nil, phoneAdded
 	m, _ := dt.prop("model")
@@ -384,6 +389,9 @@ func buildRegistry(dt *dtNode, camera bool) *regNode {
 	}
 	if strings.HasPrefix(cstr(m), "iPad") {
 		deviceFills, deviceAdded = padFills, padAdded()
+	}
+	if devID != nil {
+		deviceFills = applyIdentityFills(deviceFills, devID)
 	}
 	tree := dtToNodes(dt, id)
 	// Only services the kernel implements (or that are harmless when present) are published:
@@ -469,7 +477,7 @@ func buildRegistry(dt *dtNode, camera bool) *regNode {
 	if !watch {
 		services = append(services, stylusService(id))
 		services = append(services, motionServices(id)...)
-		services = append(services, ringerService(id))
+		services = append(services, ringerService(id), keyboardService(id), gamepadService(id), mouseService(id))
 	}
 
 	services = append(services, batteryService(id))
@@ -536,10 +544,19 @@ func buildRegistry(dt *dtNode, camera bool) *regNode {
 	if c, ok := dt.prop("compatible"); ok && len(c) > 1 {
 		compatible, board = c, cstr(c)
 	}
+	platformSerial := cstr(fills["serial-number"])
+	if s, ok := deviceFills["serial-number"]; ok {
+		platformSerial = cstr(s)
+	}
+	platformUUID := "6B0E3C9A-1D27-4F2A-9C11-D27A00000001"
+	if devID != nil {
+		platformSerial = devID.Serial
+		platformUUID = devID.UUID
+	}
 	platform := &regNode{name: board, class: "AppleARMPE",
 		chain: []string{"AppleARMPE", "IOPlatformExpert", "IOService", "IORegistryEntry", "OSObject"}, planes: 1, id: id.take(),
-		props: vDict{{"IOPlatformSerialNumber", vStr("F2LXJ0NN0D27")},
-			{"IOPlatformUUID", vStr("6B0E3C9A-1D27-4F2A-9C11-D27A00000001")},
+		props: vDict{{"IOPlatformSerialNumber", vStr(platformSerial)},
+			{"IOPlatformUUID", vStr(platformUUID)},
 			{"model", vData(model)}, {"compatible", vData(compatible)},
 			{"IOPolledInterface", vStr("")}},
 		children: services}
@@ -684,6 +701,72 @@ func ringerService(id *ids) *regNode {
 	return hidService(id, "ringer", "Ringer", 0x0B, 0x01, nil)
 }
 
+// Template for each external keyboard slot (iokit.cpp, add_devices). A keyboard
+// service that says it is enabled by an event (as a Smart
+// Keyboard's does) has backboardd read KeyboardEnabled whenever it sends a Keyboard Power key,
+// and iOS keeps its software keyboard to the times it is off. The kernel answers for the
+// property and sends the key when the host's keyboards come and go.
+func keyboardService(id *ids) *regNode {
+	return hidService(id, "keyboard", "Keyboard", 0x01, 0x06, vDict{
+		{"Built-In", vBool(false)}, {"Transport", vStr("USB")}, {"CountryCode", vNum(0)}, {"StandardType", vNum(0)},
+		{"KeyboardEnabledByEvent", vBool(true)}, {"KeyboardEnabled", vBool(false)},
+		{"KeyboardEnabledEvent", vDict{{"EventType", vNum(3)}, {"UsagePage", vNum(0x07)}, {"Usage", vNum(0x66)}}}})
+}
+
+// The host's game controller, as an extended MFi gamepad: GameController takes a HID service
+// for one by these properties (the ones the MFi personality and IOHIDEventDriver give a
+// gamepad) and its elements, which have to be those of a gamepad with two sticks: the
+// generic desktop's X, Y, Z and Rz and directional pad, the first ten buttons (A, B, X, Y,
+// L1, R1, L2, R2, the sticks' buttons) and the consumer page's Home, Menu (AC Exit),
+// Options (AC Properties) and Share (Record). These are keys on the gamepad itself,
+// not on the phone's consumer-control service. One template for all controller slots.
+func gamepadService(id *ids) *regNode {
+	element := func(page, usage uint64) value {
+		return vDict{{"UsagePage", vNum(page)}, {"Usage", vNum(usage)}}
+	}
+	elements := vArray{}
+	for _, u := range []uint64{0x30, 0x31, 0x32, 0x35, 0x90, 0x91, 0x92, 0x93} {
+		elements = append(elements, element(0x01, u))
+	}
+	for u := uint64(1); u <= 10; u++ {
+		elements = append(elements, element(0x09, u))
+	}
+	keys := vArray{}
+	for _, u := range []uint64{0x223, 0x204, 0x209, 0xb2} {
+		keys = append(keys, element(0x0C, u))
+	}
+	return hidService(id, "gamepad", "Game Controller", 0x01, 0x05, vDict{
+		{"Built-In", vBool(false)}, {"Transport", vStr("Bluetooth")}, {"Authenticated", vBool(true)},
+		{"GameControllerSupport", vBool(true)}, {"GameControllerCategory", vStr("mfi")}, {"GameControllerType", vNum(1)},
+		{"Keyboard", vDict{{"Elements", keys}}},
+		{"GameControllerPointer", vDict{{"Elements", elements}}}})
+}
+
+// Template for each external mouse. The Mouse application collection contains a
+// physical Pointer collection. Wheel and AC Pan are elements, not usage pairs.
+func mouseService(id *ids) *regNode {
+	element := func(page, usage uint64, relative bool) value {
+		return vDict{{"UsagePage", vNum(page)}, {"Usage", vNum(usage)}, {"IsRelative", vBool(relative)}}
+	}
+	pointer := vArray{element(1, 0x30, true), element(1, 0x31, true)} // X, Y
+	for button := uint64(1); button <= 8; button++ {
+		pointer = append(pointer, element(9, button, false))
+	}
+	scroll := vArray{element(1, 0x38, true), element(0x0C, 0x238, true)}
+	return hidService(id, "mouse", "Mouse", 1, 2, vDict{
+		{"Built-In", vBool(false)}, {"Transport", vStr("USB")},
+		{"DeviceUsagePairs", vArray{
+			vDict{{"DeviceUsagePage", vNum(1)}, {"DeviceUsage", vNum(2)}},
+			vDict{{"DeviceUsagePage", vNum(1)}, {"DeviceUsage", vNum(1)}}}},
+		{"RelativePointer", vDict{{"Elements", pointer}}}, {"Scroll", vDict{{"Elements", scroll}}},
+		{"SupportedHIDEventMask", vNum(1<<17 | 1<<6)}, // pointer and scroll
+		{"HIDPointerButtonCount", vU32(8)},
+		{"HIDPointerAccelerationType", vStr("HIDMouseAcceleration")},
+		{"HIDScrollAccelerationType", vStr("HIDMouseScrollAcceleration")},
+		// IOHIDEventService's default resolutions in 16.16 fixed point.
+		{"HIDPointerResolution", vU32(400 << 16)}, {"HIDScrollResolution", vU32(9 << 16)}})
+}
+
 func (s *ser) bytes(b []byte) {
 	s.out = append(s.out, b...)
 	for len(s.out)%4 != 0 {
@@ -783,7 +866,7 @@ func makeRegistry(devicetree, out string, camera bool) error {
 
 // Bump whenever what buildRegistry makes changes: a root made before is made again at its
 // next boot (refreshRegistry).
-const registryVersion = "8\n"
+const registryVersion = "13\n"
 
 // The same for what buildRegistry makes of a watch's tree alone, so that a change there makes
 // the watches' registries again and leaves the phones' (which keep no tree to make one from
@@ -794,7 +877,7 @@ const watchRegistryVersion = "3.2\n"
 const macRegistryVersion = "mac-5\n"
 
 // And of an iPad's tree.
-const padRegistryVersion = "2\n"
+const padRegistryVersion = "pad-4\n"
 
 // stampFor is the version a registry made from this tree is stamped with.
 func stampFor(dt *dtNode) string {
@@ -820,7 +903,7 @@ const (
 // refreshRegistry makes the root's registry again when an older fwprep made it, or when
 // registry.bin is missing or corrupt (e.g. zero-filled after a host crash while its tiny
 // stamp survived): from the kept device tree, from a downloaded tree, or by updating the
-// battery service in place.
+// synthetic services in place.
 func refreshRegistry(root, tree string) (bool, error) {
 	dir := filepath.Join(root, registryDir)
 	stamp, err := os.ReadFile(filepath.Join(dir, registryStamp))
@@ -834,7 +917,7 @@ func refreshRegistry(root, tree string) (bool, error) {
 		if regOK && string(stamp) == stampFor(dt) {
 			return false, nil
 		}
-		return true, writeRegistry(dir, dt, nil)
+		return true, writeRegistry(root, dir, dt, nil)
 	}
 	if regOK && err == nil && string(stamp) == registryVersion {
 		return false, nil
@@ -849,7 +932,7 @@ func refreshRegistry(root, tree string) (bool, error) {
 		return false, fmt.Errorf("registry.bin is missing or invalid (%w) and no device tree is available", regErr)
 	}
 	switch string(stamp) {
-	case "", "1\n", "2\n", "3\n", "4\n", "5\n", "6\n", "7\n":
+	case "", "1\n", "2\n", "3\n", "4\n", "5\n", "6\n", "7\n", "8\n", "9\n", "10\n", "11\n", "12\n":
 		return true, migrateRegistry(dir)
 	default:
 		return false, fmt.Errorf("cannot migrate registry version %q without its device tree", stamp)
@@ -867,10 +950,10 @@ func installRegistry(root, tree string) error {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
-	return writeRegistry(dir, dt, raw)
+	return writeRegistry(root, dir, dt, raw)
 }
 
-func writeRegistry(dir string, dt *dtNode, keepTree []byte) error {
+func writeRegistry(root, dir string, dt *dtNode, keepTree []byte) error {
 	if keepTree != nil {
 		if err := writeFileAtomic(filepath.Join(dir, registryTree), keepTree); err != nil {
 			return err
@@ -879,11 +962,15 @@ func writeRegistry(dir string, dt *dtNode, keepTree []byte) error {
 	if err := writeIdentity(dir, dt); err != nil {
 		return err
 	}
+	devID, err := loadDeviceIdentity(root)
+	if err != nil && !errors.Is(err, errMalformedDeviceIdentity) {
+		return fmt.Errorf("device identity: %w", err)
+	}
 	var reg *regNode
 	if isMacTree(dt) {
-		reg = buildMacRegistry(dt)
+		reg = buildMacRegistryWithIdentity(dt, devID)
 	} else {
-		reg = buildRegistry(dt, false)
+		reg = buildRegistryWithIdentity(dt, false, devID)
 	}
 	return writeRegistryAndStamp(dir, nodeValue(reg), stampFor(dt))
 }

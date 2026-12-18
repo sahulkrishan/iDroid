@@ -1,0 +1,7 @@
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<resources>
+    <string name="panel_brightness">Brillo de iDroid</string>
+    <string name="panel_brightness_follow">Seguir el brillo del sistema</string>
+    <string name="panel_guest">Usar el brillo del sistema invitado</string>
+    <string name="panel_guest_detail">Usa el control deslizante del Centro de control en lugar de los ajustes de arriba mientras el sistema invitado está en ejecución. Solo afecta a esta ventana.</string>
+</resources>

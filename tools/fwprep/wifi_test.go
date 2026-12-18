@@ -197,3 +197,167 @@ func TestSyncWifiServiceAddIdempotentAndRemove(t *testing.T) {
 		t.Fatalf("ServiceOrder after remove = %#v, want [%s]", order, existingID)
 	}
 }
+
+func TestSyncWifiServiceMirrorsPrimaryProxy(t *testing.T) {
+	root := t.TempDir()
+	path := filepath.Join(root, scPrefsRelPath)
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	const existingID = "E40D1108-3E5F-47E8-B96A-BCFCB75DAF61"
+	const setID = "E1FC4270-9AAB-4A24-91C3-8A29BE0824D2"
+	proxy := map[string]any{
+		"HTTPEnable":  uint64(1),
+		"HTTPProxy":   "192.0.2.10",
+		"HTTPPort":    uint64(8089),
+		"HTTPSEnable": uint64(1),
+		"HTTPSProxy":  "192.0.2.10",
+		"HTTPSPort":   uint64(8089),
+	}
+	initial := map[string]any{
+		"CurrentSet": "/Sets/" + setID,
+		"NetworkServices": map[string]any{
+			existingID: map[string]any{
+				"Interface": map[string]any{"DeviceName": "en0", "Hardware": "AirPort", "Type": "Ethernet"},
+				"Proxies":   proxy,
+			},
+		},
+		"Sets": map[string]any{
+			setID: map[string]any{
+				"Network": map[string]any{
+					"Global":  map[string]any{"IPv4": map[string]any{"ServiceOrder": []any{existingID}}},
+					"Service": map[string]any{existingID: map[string]any{"__LINK__": "/NetworkServices/" + existingID}},
+				},
+			},
+		},
+	}
+	if err := writePlist(path, initial); err != nil {
+		t.Fatal(err)
+	}
+	readDoc := func() map[string]any {
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		doc := map[string]any{}
+		if _, err := plist.Unmarshal(raw, &doc); err != nil {
+			t.Fatal(err)
+		}
+		return doc
+	}
+
+	if err := syncWifiService(root, true); err != nil {
+		t.Fatalf("enable failed: %v", err)
+	}
+	doc := readDoc()
+	services := doc["NetworkServices"].(map[string]any)
+	dev := services[wifiServiceID].(map[string]any)
+	existing := services[existingID].(map[string]any)
+	if !reflect.DeepEqual(dev["Proxies"], existing["Proxies"]) {
+		t.Fatalf("dev proxies = %#v, want %#v", dev["Proxies"], existing["Proxies"])
+	}
+	order := doc["Sets"].(map[string]any)[setID].(map[string]any)["Network"].(map[string]any)["Global"].(map[string]any)["IPv4"].(map[string]any)["ServiceOrder"].([]any)
+	if !reflect.DeepEqual(order, []any{wifiServiceID, existingID}) {
+		t.Fatalf("ServiceOrder = %#v", order)
+	}
+
+	// Settings writes to the real Wi-Fi service, so its new value must replace
+	// a stale value on dev.idroid.en0.
+	dev["Proxies"].(map[string]any)["HTTPProxy"] = "127.0.0.1"
+	existing["Proxies"].(map[string]any)["HTTPProxy"] = "192.0.2.20"
+	if err := writePlist(path, doc); err != nil {
+		t.Fatal(err)
+	}
+	if err := syncWifiService(root, true); err != nil {
+		t.Fatal(err)
+	}
+	doc = readDoc()
+	dev = doc["NetworkServices"].(map[string]any)[wifiServiceID].(map[string]any)
+	if got := dev["Proxies"].(map[string]any)["HTTPProxy"]; got != "192.0.2.20" {
+		t.Fatalf("proxy did not mirror real service: %v", got)
+	}
+
+	// Clearing the proxy leaves a disabled Proxies dictionary on the real
+	// service; iDroid's service must mirror that instead of keeping the proxy.
+	existing = doc["NetworkServices"].(map[string]any)[existingID].(map[string]any)
+	existing["Proxies"] = map[string]any{"ExceptionsList": []any{"*.local"}, "FTPPassive": uint64(1)}
+	if err := writePlist(path, doc); err != nil {
+		t.Fatal(err)
+	}
+	if err := syncWifiService(root, true); err != nil {
+		t.Fatal(err)
+	}
+	doc = readDoc()
+	dev = doc["NetworkServices"].(map[string]any)[wifiServiceID].(map[string]any)
+	gotProxies := dev["Proxies"].(map[string]any)
+	if _, enabled := gotProxies["HTTPEnable"]; enabled {
+		t.Fatalf("disabled proxy stayed enabled: %#v", gotProxies)
+	}
+	if gotProxies["FTPPassive"] != uint64(1) {
+		t.Fatalf("disabled proxy dict did not mirror: %#v", gotProxies)
+	}
+}
+
+func TestSyncWifiServiceSkipsMissingAndNonEn0Services(t *testing.T) {
+	root := t.TempDir()
+	path := filepath.Join(root, scPrefsRelPath)
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	const (
+		otherID = "B9E1B4B0-1A2B-4C3D-8E4F-111111111111"
+		en0ID   = "C0E2B5C1-2B3C-4D4E-9F50-222222222222"
+		setID   = "D1F3C6D2-3C4D-4E5F-A061-333333333333"
+		missing = "00000000-0000-0000-0000-000000000000"
+	)
+	initial := map[string]any{
+		"CurrentSet": "/Sets/" + setID,
+		"NetworkServices": map[string]any{
+			otherID: map[string]any{
+				"Interface": map[string]any{"DeviceName": "en1", "Hardware": "AirPort", "Type": "Ethernet"},
+				"Proxies":   map[string]any{"HTTPEnable": uint64(1), "HTTPProxy": "192.0.2.30", "HTTPPort": uint64(8089)},
+			},
+			en0ID: map[string]any{
+				"Interface": map[string]any{"DeviceName": "en0", "Hardware": "AirPort", "Type": "Ethernet"},
+				"Proxies":   map[string]any{"HTTPEnable": uint64(1), "HTTPProxy": "192.0.2.40", "HTTPPort": uint64(8089)},
+			},
+		},
+		"Sets": map[string]any{
+			setID: map[string]any{
+				"Network": map[string]any{
+					"Global": map[string]any{
+						"IPv4": map[string]any{"ServiceOrder": []any{missing, otherID, en0ID}},
+					},
+					"Service": map[string]any{
+						otherID: map[string]any{"__LINK__": "/NetworkServices/" + otherID},
+						en0ID:   map[string]any{"__LINK__": "/NetworkServices/" + en0ID},
+					},
+				},
+			},
+		},
+	}
+	if err := writePlist(path, initial); err != nil {
+		t.Fatal(err)
+	}
+	if err := syncWifiService(root, true); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	doc := map[string]any{}
+	if _, err := plist.Unmarshal(raw, &doc); err != nil {
+		t.Fatal(err)
+	}
+	dev := doc["NetworkServices"].(map[string]any)[wifiServiceID].(map[string]any)
+	got := dev["Proxies"].(map[string]any)["HTTPProxy"]
+	if got != "192.0.2.40" {
+		t.Fatalf("mirrored proxy = %v, want en0 service proxy 192.0.2.40", got)
+	}
+	order := doc["Sets"].(map[string]any)[setID].(map[string]any)["Network"].(map[string]any)["Global"].(map[string]any)["IPv4"].(map[string]any)["ServiceOrder"].([]any)
+	want := []any{wifiServiceID, missing, otherID, en0ID}
+	if !reflect.DeepEqual(order, want) {
+		t.Fatalf("ServiceOrder = %#v, want %#v", order, want)
+	}
+}

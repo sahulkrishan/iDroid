@@ -1,0 +1,10 @@
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<resources>
+    <string name="clip_send">إرسال نص إلى iOS</string>
+    <string name="clip_get">نسخ نص من iOS</string>
+    <string name="clip_ok">نُسخ النص</string>
+    <string name="clip_failed">لا يوجد نص أو الحافظة غير متاحة</string>
+    <string name="clip_long">النص يتجاوز 4087 بايت بترميز UTF-8</string>
+    <string name="clip_title">الحافظة</string>
+    <string name="clip_detail">نقل نص عادي عبر iDroid Assistant</string>
+</resources>

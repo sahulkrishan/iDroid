@@ -120,6 +120,8 @@
 
     <!-- Settings, about, licenses, updates (upstream 0.2+). -->
     <string name="settings_title">설정</string>
+    <string name="settings_search_hint">설정 검색</string>
+    <string name="settings_search_empty">검색 결과가 없습니다</string>
     <string name="settings_version">버전 %1$s</string>
     <string name="settings_update">업데이트 확인</string>
     <string name="settings_feedback">문제 신고</string>
@@ -132,7 +134,6 @@
     <string name="logs_text_detail">ZIP 업로드에 실패하면 기기 정보와 로그 일부를 확인하세요. 공유하기 전에 개인 정보를 삭제하세요.</string>
     <string name="logs_collecting">로그를 모으는 중…</string>
     <string name="logs_failed">로그를 모을 수 없습니다: %1$s</string>
-    <string name="settings_about">정보</string>
     <string name="settings_licenses">라이선스</string>
     <string name="about_body">iDroid는 Android 앱 안에서, 이 기기의 프로세서로 직접, iPhone의 시스템인 iOS를 실행합니다.</string>
     <string name="about_site">웹사이트</string>
@@ -188,7 +189,7 @@
     <string name="install_corrupt_local">로컬 IPSW가 무결성 검사에 실패했습니다. 새 IPSW를 선택하거나 펌웨어를 내려받으세요.</string>
 
     <!-- The notice about a slow device, and macOS's first start. -->
-    <string name="first_boot_body_mac">macOS를 처음 시작하면 LoginWindow로 부팅하고 데스크톱 세션을 만듭니다. <b>약 1분</b> 걸립니다. 이후 시작은 더 빠릅니다.\n\n• LoginWindow에서 계정 <b>darwin</b>, 초기 암호 <b>darwin</b>으로 로그인하세요.\n• 오른쪽 아래의 떠 있는 <b>⌨</b> 버튼을 탭하면 Android 키보드와 Mac 보조 키 막대가 열립니다.\n• 화면은 상대 좌표 트랙패드처럼 동작합니다. 한 손가락으로 포인터를 움직이고, 탭하여 클릭하고, 0.5초 동안 가만히 누른 뒤 밀어서 제목 막대로 창을 옮기며, 두 손가락으로 오른쪽 클릭이나 스크롤을 합니다.\n• iDroid를 열어 두고 화면을 켜 두세요. 프로세서를 많이 사용하므로 충전기에 연결하는 것이 좋습니다.</string>
+    <string name="first_boot_body_mac">macOS를 처음 시작하면 LoginWindow로 부팅하고 데스크톱 세션을 만듭니다. <b>약 1분</b> 걸립니다. 이후 시작은 더 빠릅니다.\n\n• LoginWindow에서 계정 <b>darwin</b>, 초기 암호 <b>darwin</b>으로 로그인하세요.\n• 기본적으로 화면을 직접 터치해 조작합니다. 화면 상단 중앙의 작은 손잡이를 아래로 당기거나 탭해 Mac 제어 막대를 열면 직접 터치와 <b>트랙패드</b> 모드 간에 전환할 수 있습니다. 트랙패드에서는 한 손가락으로 포인터를 움직이고, 탭하여 클릭하거나 0.5초간 누른 뒤 움직여 드래그합니다. 두 손가락으로 탭하면 오른쪽 클릭, 밀면 스크롤이 됩니다.\n• 상단 막대나 오른쪽 아래의 떠 있는 <b>⌨</b> 버튼으로 Android 키보드와 Mac 보조 키를 열 수 있습니다. 떠 있는 버튼은 설정에서 숨길 수 있습니다.\n• iDroid를 열어 두고 화면을 켜 두세요. 프로세서를 많이 사용하므로 충전기에 연결하는 것이 좋습니다.</string>
 
     <!-- IPA files and iDroid Assistant. -->
     <string name="ipa_pick">IPA 설치</string>
@@ -221,6 +222,11 @@
     <string name="settings_beta">베타 빌드</string>
     <string name="settings_beta_detail">코드가 바뀔 때마다 만들어지는 최신 빌드도 안내받기</string>
     <string name="settings_beta_note">베타 빌드는 테스트 없이 게시됩니다. 이 옵션을 꺼도 다음 릴리스까지는 설치된 베타가 그대로 유지됩니다. Android는 새 버전 위에 이전 버전을 설치하지 않습니다.</string>
+    <string name="settings_appearance">화면 모양</string>
+    <string name="settings_theme">테마</string>
+    <string name="theme_system">시스템 설정 따르기</string>
+    <string name="theme_light">라이트 모드</string>
+    <string name="theme_dark">다크 모드</string>
     <string name="settings_device">기기</string>
     <string name="settings_device_current">지금 실행 중</string>
     <string name="settings_device_switch">%1$s(으)로 전환할까요?</string>
@@ -233,6 +239,7 @@
     <string name="location_denied">허용 안 됨. 지도에서 내 위치를 사용하려면 여기를 탭한 후 권한 → 위치에서 iDroid 사용 중에만 허용하세요.</string>
     <string name="settings_camera">iPhone 카메라</string>
     <string name="settings_camera_detail">카메라가 필요 없으면 꺼서 메모리와 GPU 사용량을 줄이세요. iOS를 다음에 시작할 때 적용됩니다.</string>
+    <string name="bluetooth_permission_off">iOS에서 Bluetooth 기기를 찾으려면 Android의 iDroid 앱 권한에서 ‘근처 기기’를 허용한 다음 iOS에서 Bluetooth를 다시 켜세요.</string>
     <string name="camera_permission_off">Android의 iDroid 앱 설정에서 카메라 권한을 허용하세요.</string>
     <string name="camera_wide">초광각 우선 사용</string>
     <string name="camera_wide_detail">다음에 iPhone 후면 카메라를 열 때 가장 넓은 화각을 사용합니다. iOS 확대 표시에는 변화가 없습니다.</string>
@@ -241,6 +248,11 @@
     <string name="stop_on_remove">최근 앱에서 지우면 iOS 종료</string>
     <string name="stop_on_remove_detail">Android 최근 앱에서 iPhone을 지우면 세션이 종료되고 저장하지 않은 내용이 사라질 수 있습니다. 홈으로 이동하면 계속 실행됩니다.</string>
     <string name="settings_pip_off">Android에서 홈으로 갈 때 %1$s 화면을 백그라운드로 보내기</string>
+    <string name="settings_island">상단 컷아웃</string>
+    <string name="settings_island_off">끔</string>
+    <string name="settings_island_island">다이내믹 아일랜드</string>
+    <string name="settings_island_notch">노치</string>
+    <string name="settings_island_note">시각적 효과만: 패널 위에 노치 또는 Dynamic Island를 그립니다. 게스트의 안전 영역과 아일랜드 상호작용은 변경되지 않습니다.</string>
     <string name="settings_watch_charger">충전기에 올려 둔 시계</string>
     <string name="settings_watch_charger_on">이 휴대전화와 함께 충전하며, 가만히 두면 침대 머리맡 모드를 표시합니다</string>
     <string name="settings_watch_charger_off">손목에 착용한 상태로, 자체 배터리로 작동</string>
@@ -299,6 +311,8 @@
     <string name="running_channel">시스템 실행 중</string>
     <string name="running_title">iOS가 실행 중입니다</string>
     <string name="running_text">알림과 타이머가 계속 작동하도록 백그라운드에서 실행합니다.</string>
+    <string name="settings_sileo">Sileo 및 rootless 부트스트랩</string>
+    <string name="settings_sileo_detail">Procursus CLI 도구, dpkg/apt 및 Sileo를 다운로드하여 /var/jb 아래에 설치</string>
     <string name="folder_choose">폴더 선택</string>
     <string name="folder_detail">iOS 앱이 읽기 전용으로 접근할 폴더를 선택한 다음, iOS의 iDroid Assistant에서 연결하세요. 다운로드한 사본은 iOS에 남습니다.</string>
     <string name="folder_failed">이 폴더에 대한 읽기 권한을 유지할 수 없습니다</string>
@@ -313,6 +327,7 @@
     <string name="settings_gpu_driver_auto">자동</string>
     <string name="settings_gpu_driver_system">시스템</string>
     <string name="settings_gpu_driver_turnip">Turnip</string>
+    <string name="settings_gpu_driver_panvk">PanVK</string>
     <string name="settings_mac_keyboard_button">떠 있는 키보드 버튼</string>
     <string name="settings_mac_keyboard_button_detail">오른쪽 아래 모서리에 ⌨ 버튼을 표시합니다. 상단 막대에서도 키보드를 계속 열 수 있습니다.</string>
     <string name="settings_shutdown_all">모든 인스턴스 끄기</string>
@@ -320,4 +335,85 @@
     <string name="settings_shutdown_all_confirm">모든 인스턴스를 끌까요?</string>
     <string name="settings_shutdown_all_confirm_detail">실행 중인 모든 iDroid 시스템이 멈추고 앱이 닫힙니다. 설치된 앱과 데이터는 유지됩니다.</string>
     <string name="settings_shutdown_all_detail">실행 중인 모든 iDroid 시스템을 멈추고 앱을 닫아 메모리를 확보합니다</string>
+    <string name="settings_sileo_confirm">Sileo를 활성화할까요?</string>
+    <string name="settings_sileo_enable">활성화</string>
+    <string name="settings_sileo_warning">학습용으로만 사용하세요. Sileo는 기본적으로 꺼져 있습니다. Sileo와 Procursus 부트스트랩은 iDroid의 일부가 아닙니다. 활성화하면 각 프로젝트(github.com/Sileo 및 apt.procurs.us)에서 다운로드하며(약 23 MB, 각자의 라이선스로 제공), 다음 부팅 때 설치합니다. 다시 활성화하면 기존 환경을 사용하며 삭제한 패키지는 복원하지 않습니다. 패키지는 스크립트를 실행하고 게스트 파일을 변경할 수 있으므로 신뢰할 수 있는 패키지만 설치하세요.\n\n트윅 주입에는 별도 설정을 켜고 주입기를 설치해야 합니다. Sileo를 꺼도 설치된 패키지와 아이콘은 유지됩니다.</string>
+    <string name="settings_sileo_downloading">Sileo와 Procursus 부트스트랩 다운로드 중… %1$d%%</string>
+    <string name="settings_sileo_download_failed">Sileo와 Procursus 부트스트랩을 다운로드할 수 없습니다. Sileo는 꺼진 상태로 유지됩니다.\n\n%1$s</string>
+    <string name="settings_tweaks">트윅 주입 활성화</string>
+    <string name="settings_tweaks_detail">다음 부팅 시 설치된 트윅을 SpringBoard, 게스트 앱 및 트윅이 지정한 시스템 데몬에 로드</string>
+    <string name="settings_tweaks_confirm">트윅 주입을 활성화할까요?</string>
+    <string name="settings_tweaks_enable">주입 활성화</string>
+    <string name="settings_tweaks_warning">기본적으로 꺼져 있습니다. 이 설정은 다음 부팅부터 적용되며 호환되는 주입기와 트윅이 설치된 경우에만 트윅을 로드합니다. 트윅은 SpringBoard, 게스트 앱 및 트윅이 지정한 시스템 데몬 안에서 실행되어 게스트 데이터를 읽거나 변경할 수 있으며, 충돌이나 부팅 실패를 일으킬 수 있습니다. 이 iOS 버전과 호환되는 신뢰할 수 있는 트윅만 설치하세요.\n\nSpringBoard가 반복해서 충돌하면 iDroid는 트윅 없이 시작을 시도하고 안전 모드 알림을 표시합니다. 하지만 모든 오류에서 복구되는 것은 아닙니다. 복구하려면 이 스위치를 끄고 게스트 시스템을 재시작한 뒤 Sileo에서 문제가 된 트윅을 제거하세요. 스위치를 꺼도 패키지가 삭제되거나 변경 사항이 되돌려지지 않습니다.</string>
+    <string name="safemode_channel">안전 모드 알림</string>
+    <string name="safemode_title">안전 모드로 부팅됨</string>
+    <string name="safemode_body_culprit">트윅을 켠 상태에서 SpringBoard가 반복적으로 충돌하여 트윅을 일시적으로 비활성화했습니다.\n\n의심되는 트윅: %1$s\n\nSileo를 열어 해당 트윅을 제거하세요.</string>
+    <string name="safemode_body_loaded">트윅을 켠 상태에서 SpringBoard가 반복적으로 충돌하여 트윅을 일시적으로 비활성화했습니다.\n\n로드된 트윅: %1$s\n\nSileo를 열어 호환되지 않는 트윅을 제거하세요.</string>
+    <string name="safemode_body_unknown">트윅을 켠 상태에서 SpringBoard가 반복적으로 충돌하여 트윅을 일시적으로 비활성화했습니다.\n\nSileo를 열어 최근 설치한 트윅을 제거하세요.</string>
+    <string name="staging_clean">완료되지 않은 설치 지우기</string>
+    <string name="staging_title">%1$s의 완료되지 않은 설치를 지울까요?</string>
+    <string name="staging_detail">압축 해제된 임시 파일만 삭제합니다. 다운로드를 이어서 하거나 로컬 IPSW를 다시 사용할 수 있습니다. 설치된 시스템과 데이터는 유지됩니다.</string>
+    <string name="staging_working">임시 설치 파일을 지우는 중…</string>
+    <string name="staging_cleared">임시 설치 파일을 지웠습니다.</string>
+    <string name="staging_changed">선택한 기기 또는 설치가 바뀌었습니다. 아무것도 삭제하지 않았습니다.</string>
+    <string name="staging_failed">일부 임시 파일이 남아 있습니다. 다시 지워 보세요.</string>
+    <string name="settings_language">언어</string>
+    <string name="settings_language_app">앱 언어</string>
+    <string name="settings_language_system">시스템 기본값</string>
+    <string name="settings_language_note">iDroid 인터페이스가 이 언어를 사용합니다.</string>
+    <string name="settings_language_guest">게스트 시스템 언어</string>
+    <string name="settings_language_guest_system">Android 따르기</string>
+    <string name="settings_language_guest_note">게스트 시스템은 다음 부팅 때 이 언어를 사용합니다.</string>
+    <string name="settings_cat_display">디스플레이 및 그래픽</string>
+    <string name="settings_cat_controls">탐색 및 입력</string>
+    <string name="settings_cat_apps">앱 및 파일</string>
+    <string name="settings_cat_hardware">하드웨어 및 권한</string>
+    <string name="settings_cat_support">피드백 및 진단</string>
+    <string name="settings_cat_about">정보 및 업데이트</string>
+    <string name="settings_advanced">고급</string>
+    <string name="settings_download_connections">펌웨어 다운로드 연결 수</string>
+    <string name="settings_download_connections_help">Apple 서버는 연결마다 속도를 제한하므로 펌웨어를 여러 구간으로 나눠 동시에 받습니다. 네트워크가 병렬 다운로드를 차단하거나 느리게 하면 연결을 1개로 설정하세요. 연결이 적으면 CPU, 메모리, 배터리를 덜 쓰지만 다운로드가 느려질 수 있습니다. 변경 사항은 다음 다운로드를 시작할 때 적용됩니다. 다운로드 중이라면 일시 정지 후 계속하세요.</string>
+    <string name="settings_download_connections_one">연결 1개</string>
+    <string name="settings_download_connections_many">연결 %1$d개</string>
+    <string name="settings_status_room">Android 상태 표시줄 스와이프 공간 확보</string>
+    <string name="settings_status_room_on">상단에 띠를 남겨 두어, iOS 상단 가장자리의 스와이프와 탭을 Android가 가져갈 가능성을 줄입니다</string>
+    <string name="settings_status_room_off">화면이 상단 가장자리까지 닿으며, 이 부분의 스와이프와 탭은 Android 상태 표시줄이 가져갈 수 있습니다</string>
+    <string name="settings_audio_effects">시스템 오디오 효과</string>
+    <string name="settings_audio_effects_on">게스트 오디오를 일반 믹서로 보내 기기의 시스템 효과(지원되는 기기와 이어폰이라면 예: Dolby Atmos / 공간 음향)를 적용할 수 있게 합니다. 음질이 좋아질 수 있습니다. 햅틱 동기화 문제가 보이면 끄세요.</string>
+    <string name="settings_audio_effects_off">저지연 경로(기본값), 벨소리와 진동을 동기화된 상태로 유지합니다</string>
+    <string name="settings_serial">일련번호</string>
+    <string name="settings_serial_default">%1$s(기본값)</string>
+    <string name="settings_serial_detail">%1$s(설정 › 일반 › 정보)에 보고됩니다. 영문자와 숫자만 사용하며, 비워 두면 기본값(%2$s)이 쓰입니다. %1$s를 다시 시작해야 적용됩니다.</string>
+    <string name="settings_serial_random">무작위</string>
+    <string name="settings_serial_invalid">ASCII 영문자 또는 숫자 1–32자를 사용하세요.</string>
+    <string name="settings_serial_saved">일련번호를 저장했습니다. 적용하려면 %1$s를 다시 시작하세요.</string>
+    <string name="settings_serial_failed">일련번호를 저장할 수 없습니다: %1$s</string>
+    <string name="settings_serial_restart">%1$s를 지금 다시 시작할까요?</string>
+    <string name="settings_serial_restart_detail">새 일련번호는 다음 부팅부터 적용됩니다. %1$s를 다시 시작하면 실행 중인 세션이 꺼집니다.</string>
+    <string name="settings_serial_restart_now">다시 시작</string>
+    <string name="settings_mac_top_handle">상단 바로가기 당김 손잡이</string>
+    <string name="settings_mac_top_handle_detail">메뉴 막대 상단 가운데에 바로가기 막대의 당김 손잡이를 표시합니다. 이 손잡이와 떠 있는 키보드 버튼을 둘 다 숨기면, 화면 키보드를 열려면 설정에서 하나를 다시 켜야 합니다.</string>
+    <string name="settings_performance">성능 오버레이</string>
+    <string name="settings_performance_detail">전달된 프레임 속도, 화면 주사율, 게스트 목표값</string>
+    <string name="boot_preparing">iOS 준비 중 · %1$d초</string>
+    <string name="boot_panel">패널을 기다리는 중 · %1$d초</string>
+    <string name="boot_frame">화면을 기다리는 중 · %1$d초</string>
+    <string name="boot_home">홈 신호를 기다리는 중 · %1$d초</string>
+    <string name="boot_help">%1$s\n진단 보기</string>
+    <string name="boot_wait">계속 기다리기</string>
+    <string name="boot_hide">팁 숨기기</string>
+    <string name="boot_restart">iOS 다시 시작</string>
+    <string name="boot_confirm">처음 시작에는 몇 분이 걸릴 수 있습니다. 강제로 다시 시작하면 저장되지 않은 작업을 잃을 수 있습니다. 이번 부팅 요약은 부팅 및 디스플레이 진단에 로컬로 저장됩니다.</string>
+    <string name="boot_previous">마지막 다시 시작 이전</string>
+    <string name="settings_privilege">권한 브리지(Shizuku / Root)</string>
+    <string name="settings_privilege_help">Shizuku 또는 Direct Root를 통해 제한 없는 Wi-Fi 검색과 권한이 필요한 Wi-Fi 상태 조회를 사용하는 선택 기능입니다. 끄거나 사용할 수 없으면 표준 Android SDK API가 계속 사용됩니다.</string>
+    <string name="settings_priv_mode_off">끄기(표준 Android SDK)</string>
+    <string name="settings_priv_mode_auto">자동(Shizuku 또는 Direct Root)</string>
+    <string name="settings_priv_mode_shizuku">Shizuku만</string>
+    <string name="settings_priv_mode_root">Direct Root만</string>
+    <string name="settings_priv_status_off">끔 · 표준 Android SDK</string>
+    <string name="settings_priv_status_root">사용 중(Direct Root)</string>
+    <string name="settings_priv_status_shizuku_root">사용 중(Shizuku Root)</string>
+    <string name="settings_priv_status_shizuku_adb">사용 중(Shizuku ADB)</string>
+    <string name="settings_priv_status_waiting">%1$s · 탭하여 연결하거나 모드 변경</string>
 </resources>

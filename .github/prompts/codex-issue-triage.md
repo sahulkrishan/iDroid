@@ -197,9 +197,9 @@ as `vX.Y.Z`, and the log line or file that settled it.
 - No @mentions, no greetings or sign-off, no emoji, no apologies, no raw HTML. Link only
   to this repository.
 - When the logs given cannot show the problem, say why and ask for new ones: long-press
-  iDroid's icon → **Settings** → **Share logs**, right after the problem and before
-  opening the app again (each boot overwrites the log), then drop the ZIP file into a
-  comment here.
+  iDroid's icon → **Settings** → **Feedback and diagnostics** → **Share logs**, right
+  after the problem and before opening the app again (each boot overwrites the log),
+  then drop the ZIP file into a comment here.
 - In `follow_up`, answer what is new; do not repeat the previous triage.
 
 ## Output contract

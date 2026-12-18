@@ -29,12 +29,12 @@ final class GuestFiles {
 
     private GuestFiles() { }
 
-    static void install(Context c, File root, boolean enableCamera) {
+    static void install(Context c, File root, boolean enableCamera, boolean enableSileo) {
         Device device = Device.current(c);
         if (device == Device.MAC) {
             copyCached(c, "assets/audio-mac/iDroidAudio.driver/", new File(root, "Library/Audio/Plug-Ins/HAL/iDroidAudio.driver"));
             copyCached(c, "assets/daemons-mac/", new File(root, "usr/libexec"));
-            daemonJobs(c, root);
+            daemonJobs(c, root, false);
             timeZone(root, device);
             registry(c, root);
             return;
@@ -42,19 +42,33 @@ final class GuestFiles {
         if (!device.ios()) {  // the daemons and the driver are built for iOS
             // fwprep's part of an update all the same: its daemon lists and the cache's code
             // patches for a root an older build prepared (iDroid's own jobs it leaves out there).
-            daemonJobs(c, root);
+            daemonJobs(c, root, false);
             registry(c, root);
             return;
         }
         if (device == Device.PHONE) MicLink.prepare(c, root.getParentFile());
         copyCached(c, "assets/audio/iDroidAudio.driver/", new File(root, "Library/Audio/Plug-Ins/HAL/iDroidAudio.driver"));
         copyCached(c, "assets/daemons/", new File(root, "usr/libexec"));
-        daemonJobs(c, root);
+        copyCached(c, "assets/gamepad/", new File(root, "System/Library/HIDPlugins/ServiceFilters"));
+        // With the launch daemons of the bootstrap's packages where that setting is on: a
+        // boot without it (off, or a safe boot) runs none of them.
+        daemonJobs(c, root, enableSileo && SileoBootstrap.isInstalled(root));
         new File(root, "private/var/mobile/Library/TCC").mkdirs();
         shallowFramebuffer(root);
         timeZone(root, device);
         registry(c, root);
         if (enableCamera) camera(c, root);
+        File downloads = SileoDownload.dir(root.getParentFile());
+        try {
+            File fwprep = new File(c.getApplicationInfo().nativeLibraryDir, "libfwprep.so");
+            SileoBootstrap.installOrRefresh(enableSileo ? SileoDownload.archive(fwprep, downloads) : null,
+                    root, enableSileo, GuestFiles::setGuestMode);
+            if (SileoBootstrap.isInstalled(root)) SileoDownload.clear(downloads);
+        } catch (IOException e) {
+            Log.w(TAG, "cannot prepare rootless bootstrap", e);
+            // Not to be tried again at every boot: Settings shows it off and downloads again.
+            if (!SileoBootstrap.isInstalled(root)) SileoDownload.reject(downloads);
+        }
     }
 
     private static void camera(Context c, File root) {
@@ -81,7 +95,7 @@ final class GuestFiles {
                     new File(staging, "ISP.mediacapture").getPath(), inventory.getPath())
                     .redirectErrorStream(true)
                     .redirectOutput(new File(c.getFilesDir(), "fwprep-camera.log")).start();
-            if (!p.waitFor(30, java.util.concurrent.TimeUnit.SECONDS)) {
+            if (!BootWait.exited(p, 30)) {
                 p.destroyForcibly();
                 Log.w(TAG, "Camera preparation timed out");
             } else if (p.exitValue() != 0) Log.w(TAG, "Camera preparation failed (files/fwprep-camera.log)");
@@ -148,7 +162,7 @@ final class GuestFiles {
                     .redirectErrorStream(true)
                     .redirectOutput(new File(root.getParentFile(), "fwprep-registry.log"))
                     .start();
-            if (!p.waitFor(30, java.util.concurrent.TimeUnit.SECONDS)) p.destroy();
+            if (!BootWait.exited(p, 30)) p.destroy();
             else if (p.exitValue() != 0) Log.w(TAG, "fwprep registry failed (files/fwprep-registry.log)");
         } catch (IOException e) {
             Log.w(TAG, "cannot make the registry again", e);
@@ -191,7 +205,7 @@ final class GuestFiles {
      * a root needs (an older prune version, a missing stamp, iDroid's jobs, the guest daemons
      * present) and changes nothing where it is current, so it runs before every boot.
      */
-    private static void daemonJobs(Context c, File root) {
+    private static void daemonJobs(Context c, File root, boolean packages) {
         if (!new File(root, "System/Library/xpc/launchd.plist").exists()
                 && !new File(root, "System/Library/xpc/launchd.plist.orig").exists()) return;
         try {
@@ -200,16 +214,45 @@ final class GuestFiles {
                 Log.w(TAG, "no fwprep in this build: cannot register guest daemons");
                 return;
             }
-            Process p = new ProcessBuilder(fwprep.getPath(), "job", "-root", root.getPath())
+            java.util.List<String> command = new java.util.ArrayList<>(
+                    java.util.Arrays.asList(fwprep.getPath(), "job", "-root", root.getPath()));
+            if (packages) command.add("-packages");
+            Process p = new ProcessBuilder(command)
                     .redirectErrorStream(true)
                     .redirectOutput(new File(root.getParentFile(), "fwprep-job.log"))
                     .start();
-            if (!p.waitFor(30, java.util.concurrent.TimeUnit.SECONDS)) p.destroy();
+            if (!BootWait.exited(p, 30)) p.destroy();
             else if (p.exitValue() != 0) Log.w(TAG, "fwprep job failed (files/fwprep-job.log)");
         } catch (IOException e) {
             Log.w(TAG, "cannot register guest daemons", e);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
+        }
+    }
+
+    /**
+     * Applies host owner-writable permissions while persisting restrictive guest modes (e.g. 0440
+     * read-only configuration files) in user.idroid.mode, matching kernel/darwin.cpp.
+     */
+    static void setGuestMode(File f, int mode, boolean directory) throws IOException {
+        int guestPerms = mode & 07777;
+        int hostPerms = (guestPerms & 0777) | (directory ? 0700 : 0600);
+        chmod(f, hostPerms);
+        try {
+            if (guestPerms != hostPerms) {
+                byte[] raw = new byte[] {
+                    (byte) (guestPerms & 0xff),
+                    (byte) ((guestPerms >> 8) & 0xff),
+                };
+                android.system.Os.setxattr(f.getPath(), "user.idroid.mode", raw, 0);
+            } else {
+                try {
+                    android.system.Os.removexattr(f.getPath(), "user.idroid.mode");
+                } catch (android.system.ErrnoException ignored) {
+                }
+            }
+        } catch (android.system.ErrnoException e) {
+            throw new IOException("setxattr user.idroid.mode " + Integer.toOctalString(guestPerms) + " " + f, e);
         }
     }
 

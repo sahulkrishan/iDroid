@@ -1,0 +1,9 @@
+two units: events 1 error 22 clear 0 oneshot 1
+mixed clock units: events 1 error 22 clear 0 oneshot 1
+negative delay: events 1 error 0 clear 1 oneshot 1
+zero delay: events 1 error 0 clear 1 oneshot 1
+past absolute date: events 1 error 0 clear 1 oneshot 1
+interval: events 1 error 0 clear 1 oneshot 0
+receipt: events 1 flags 4041 data 0
+no event buffer: return -1 errno 22
+end: reached

@@ -1,27 +1,34 @@
 # Reviews every pull request with Codex, in three stages (requirement, approach, code), and
 # publishes one advisory review signed "iDroid Bot" with a verdict label (codex-review:pass,
 # :changes, :clarify, :evidence when all that is missing is a device run or a screenshot, or
-# :error when the run itself failed). The rules it reviews by are
-# .github/prompts/codex-pr-review.md; .github/scripts/pr-review.cjs finds the pull requests,
-# checks the model's answer and publishes it.
+# :error when the run itself failed), plus codex-review:limit when automatic follow-ups pause.
+# The rules it reviews by are .github/prompts/codex-pr-review.md; .github/scripts/pr-review.cjs
+# finds the pull requests, checks the model's answer and publishes it.
 #
 # A pull request is reviewed again when its commits, title, description or target branch
-# change, or when the prompt or the script does. Drafts, bots' pull requests and those
-# labelled bot-skip are left alone. After codex-review:error nothing retries by itself: take
-# the label off (the next sweep picks it up) or run this workflow by hand with the number.
+# change, except: an already-passed pull request is only re-reviewed when its target branch or
+# normalized diff actually changes; an unchanged diff with unchanged title/description is
+# skipped; follow-up rounds from the second follow-up onward wait for a cooldown; and automatic
+# follow-ups pause with codex-review:limit after repeated non-passing rounds or consecutive
+# requirement/approach rejections. Drafts, bots' pull requests and those labelled bot-skip are
+# left alone. After codex-review:error nothing retries by itself (take the label off or run
+# this workflow by hand with the number); after codex-review:limit run this workflow by hand
+# with the number to trigger another review.
 #
 # pull_request_target does not work in this repository, so sweeps find the pull requests
 # that need a review. A pull request's APK run starts one when it is requested (the review
 # need not wait for the build); the hourly sweep (GitHub may run it later than that) is for
 # what that misses: a pull request without an APK run (only documentation or the site
 # changed, or a fork's run still waits for approval), one whose title, description or target
-# changed, one left over by a sweep that reached its cap. A sweep runs the default
+# changed, one left over by a sweep that reached its cap or cooldown. A sweep runs the default
 # branch's code with the secrets, so nothing here checks out or runs a pull request's code:
 # its commits are only fetched and read.
 #
 # Needs the secret OPENAI_API_KEY (and OPENAI_BASE_URL, the Responses endpoint, when it is
 # not OpenAI's own). Variables, all optional: OPENAI_MODEL (a secret of that name is read
-# too), OPENAI_EFFORT, CODEX_MAX_REVIEWS_PER_SWEEP (5), REVIEW_BOT_LOGINS (github-actions[bot]).
+# too), OPENAI_EFFORT, CODEX_MAX_REVIEWS_PER_SWEEP (5), CODEX_MAX_REVIEW_ROUNDS (5),
+# CODEX_MAX_STAGE12_REJECTIONS (3), CODEX_REVIEW_COOLDOWN_MINUTES (30),
+# REVIEW_BOT_LOGINS (github-actions[bot]).
 name: PR Review
 
 on:
@@ -33,7 +40,7 @@ on:
   workflow_dispatch:
     inputs:
       pr_number:
-        description: 'Optional PR number to review immediately (also retries codex-review:error)'
+        description: 'Optional PR number to review immediately (also overrides codex-review:error, codex-review:limit and cooldown)'
         required: false
         type: string
 
@@ -74,6 +81,9 @@ jobs:
         env:
           REVIEW_BOT_LOGINS: ${{ vars.REVIEW_BOT_LOGINS }}
           MAX_REVIEWS_PER_SWEEP: ${{ vars.CODEX_MAX_REVIEWS_PER_SWEEP }}
+          MAX_REVIEW_ROUNDS: ${{ vars.CODEX_MAX_REVIEW_ROUNDS }}
+          MAX_STAGE12_REJECTIONS: ${{ vars.CODEX_MAX_STAGE12_REJECTIONS }}
+          REVIEW_COOLDOWN_MINUTES: ${{ vars.CODEX_REVIEW_COOLDOWN_MINUTES }}
           PR_NUMBER: ${{ inputs.pr_number || '' }}
         with:
           script: |
@@ -119,9 +129,13 @@ jobs:
         env:
           REVIEW_BOT_LOGINS: ${{ vars.REVIEW_BOT_LOGINS }}
           PR_NUMBER: ${{ matrix.pr_number }}
+          MAX_REVIEW_ROUNDS: ${{ vars.CODEX_MAX_REVIEW_ROUNDS }}
+          MAX_STAGE12_REJECTIONS: ${{ vars.CODEX_MAX_STAGE12_REJECTIONS }}
+          REVIEW_COOLDOWN_MINUTES: ${{ vars.CODEX_REVIEW_COOLDOWN_MINUTES }}
           # A sweep may have selected this pull request before another run's review of it
-          # failed; only a run by hand for it goes on after codex-review:error.
+          # failed or paused; only a run by hand for it overrides error, limit or cooldown.
           RETRY_ERROR: ${{ inputs.pr_number && 'true' || 'false' }}
+          MANUAL_RUN: ${{ inputs.pr_number && 'true' || 'false' }}
         with:
           script: |
             const { prepareReview } = require('./.github/scripts/pr-review.cjs');
@@ -162,6 +176,8 @@ jobs:
         env:
           REVIEW_BOT_LOGINS: ${{ vars.REVIEW_BOT_LOGINS }}
           PR_NUMBER: ${{ matrix.pr_number }}
+          MAX_REVIEW_ROUNDS: ${{ vars.CODEX_MAX_REVIEW_ROUNDS }}
+          MAX_STAGE12_REJECTIONS: ${{ vars.CODEX_MAX_STAGE12_REJECTIONS }}
           REVIEW_CONTEXT_PATH: ${{ steps.prepare.outputs.context_path }}
           REVIEW_RESULT: ${{ steps.run_codex.outputs.final-message }}
         with:

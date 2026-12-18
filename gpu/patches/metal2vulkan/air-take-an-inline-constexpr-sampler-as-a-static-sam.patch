@@ -1,0 +1,373 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: nitestarzz <22902272+nitestarzz@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 07:45:57 +0800
+Subject: [PATCH] air: take an inline constexpr sampler as a static sampler
+
+Some iOS apps (TikTok, Douyin video shaders) pass a constexpr sampler
+only as a call argument, written as `inttoptr (i64 0x8000000000000AC9 to
+ptr addrspace(2))` and not as a global listed in !air.sampler_states.
+The translator refused it with HandleAsPointer, so the pipeline failed.
+Before the rest of canonicalization, turn each such argument into the
+address of an `air.inline_sampler.<hex>` constant global and list the
+global as a static sampler of the entry. A word that does not decode as a
+sampler state is left as written.
+The scan of the call arguments now ticks the meter per instruction, finds the first-use order in one pass and charges its temporary maps to the ledger.
+
+Return the first-use vector's temporary element charge after consuming it.
+Meter::reserve charges one ConstId per queued element, not Vec capacity.
+Keep the caller's nonzero ledger balanced across repeated rejected-word
+traversals; persistent sampler allocations and terminal-error policy stay
+unchanged.
+
+Correction: FengQiuFQ, Next #228 follow-up 9c1ef0ea90cf5f295d10e422183beafbfa276a1c.
+
+Upstream-Status: Pending
+Signed-off-by: nitestarzz <22902272+nitestarzz@users.noreply.github.com>
+Signed-off-by: FengQiuFQ <251616687+FengQiuFQ@users.noreply.github.com>
+---
+ .../src/canon/inline_sampler.rs               | 300 ++++++++++++++++++
+ crates/metal2vulkan-air/src/canon/mod.rs      |  10 +-
+ 2 files changed, 309 insertions(+), 1 deletion(-)
+ create mode 100644 crates/metal2vulkan-air/src/canon/inline_sampler.rs
+
+diff --git a/crates/metal2vulkan-air/src/canon/inline_sampler.rs b/crates/metal2vulkan-air/src/canon/inline_sampler.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..61b68f6afaed76a471f8bec11ade5b993a486d3d
+--- /dev/null
++++ b/crates/metal2vulkan-air/src/canon/inline_sampler.rs
+@@ -0,0 +1,300 @@
++// SPDX-License-Identifier: GPL-2.0-or-later OR LGPL-3.0-or-later
++//! Inline constexpr samplers made globals before anything reads them.
++//!
++//! Metal's frontend writes a `constexpr sampler` as a constant global listed in
++//! `!air.sampler_states`, except where a function's only use of it is a call's argument: there
++//! (the video-frame shaders of iOS apps) it passes the sampler's state word itself as a constant
++//! pointer, `inttoptr (i64 -9223372036854773175 to ptr addrspace(2))`, bit 63 set as in every
++//! one-word sampler state. Each such argument of a call becomes the address of a constant global
++//! holding the same word, one global per distinct word, and the global a static sampler of the
++//! entry, so everything after this sees only the listed form. A word that does not decode as a
++//! sampler state is left as written, for the later stages to refuse as before.
++
++use std::collections::btree_map::Entry;
++use std::collections::BTreeMap;
++
++use crate::abi::{SamplerState, StaticSampler};
++use crate::budget::Meter;
++use crate::error::Error;
++use crate::ir::{
++    AddrSpace, CastOp, Const, ConstExpr, ConstId, Constant, Global, GlobalId, InstKind, Linkage,
++    ModuleParts, Type, Value,
++};
++
++/// Ledger bytes charged for one entry of a temporary map (a key, a value and the node's overhead).
++const ENTRY_BYTES: usize = 64;
++
++/// The bit a one-word sampler state sets and a decoded one ignores.
++const ONE_WORD: u64 = 1 << 63;
++
++/// Replace each call argument that is an inline sampler state word by the address of a global
++/// holding it, and return the static samplers those globals are, in the order of first use.
++pub(super) fn globalize(
++    parts: &mut ModuleParts,
++    m: &mut Meter,
++) -> Result<Vec<StaticSampler>, Error> {
++    // The call arguments to rewrite: each distinct constant is decoded once, and those that carry a
++    // sampler word are listed in the order of first use. The temporaries are charged to the ledger
++    // as they grow, and every instruction walked is a poll point.
++    let mut words: BTreeMap<ConstId, Option<u64>> = BTreeMap::new();
++    let mut order: Vec<ConstId> = Vec::new();
++    let mut charged = 0usize;
++    for f in parts.funcs.values() {
++        m.tick(1)?;
++        for inst in f.body.iter().flat_map(|b| b.insts.values()) {
++            m.tick(1)?;
++            let InstKind::Call(call) = &inst.kind else {
++                continue;
++            };
++            for arg in call.args.iter() {
++                let Value::Const(c) = arg else {
++                    continue;
++                };
++                if let Entry::Vacant(slot) = words.entry(*c) {
++                    m.charge(ENTRY_BYTES)?;
++                    charged += ENTRY_BYTES;
++                    let w = word(parts, *c);
++                    slot.insert(w);
++                    if w.is_some() {
++                        m.reserve(&mut order, 1)?;
++                        order.push(*c);
++                    }
++                }
++            }
++        }
++    }
++    if order.is_empty() {
++        m.release(charged);
++        return Ok(Vec::new());
++    }
++    // One global per distinct word, made in the order the arguments are met. Each of the maps
++    // below holds at most one entry per constant in `order`.
++    let i64t = parts.types.intern(Type::Int(64), m)?;
++    let mut globals: BTreeMap<u64, (GlobalId, SamplerState)> = BTreeMap::new();
++    let mut found = Vec::new();
++    let mut replace: BTreeMap<ConstId, ConstId> = BTreeMap::new();
++    // reserve() charges one ConstId per push, independent of Vec capacity.
++    let order_bytes = std::mem::size_of_val(order.as_slice());
++    for c in order {
++        m.tick(1)?;
++        m.charge(2 * ENTRY_BYTES)?;
++        charged += 2 * ENTRY_BYTES;
++        let Some(w) = words.get(&c).copied().flatten() else {
++            continue;
++        };
++        let Some(state) = SamplerState::from_words([w & !ONE_WORD, 0]) else {
++            continue;
++        };
++        let (global, _) = match globals.get(&w) {
++            Some(g) => *g,
++            None => {
++                let init = parts.consts.intern(
++                    Constant {
++                        ty: i64t,
++                        value: Const::Int(w),
++                    },
++                    m,
++                )?;
++                let name = parts
++                    .symbols
++                    .intern(format!("air.inline_sampler.{w:016x}").as_bytes(), m)?;
++                let global = parts.globals.push(
++                    Global {
++                        name,
++                        value_ty: i64t,
++                        space: AddrSpace::Constant,
++                        constant: true,
++                        init: Some(init),
++                        externally_initialized: false,
++                        thread_local: false,
++                        visibility: Default::default(),
++                        unnamed_addr: Default::default(),
++                        linkage: Linkage::Internal,
++                        align: None,
++                        section: None,
++                    },
++                    m,
++                )?;
++                globals.insert(w, (global, state));
++                found.push(StaticSampler { global, state });
++                (global, state)
++            }
++        };
++        let ty = parts
++            .consts
++            .get(c)
++            .map(|k| k.ty)
++            .ok_or_else(|| super::rewrite::invariant("a constant out of range"))?;
++        let addr = parts.consts.intern(
++            Constant {
++                ty,
++                value: Const::GlobalAddr(global),
++            },
++            m,
++        )?;
++        replace.insert(c, addr);
++    }
++    m.release(order_bytes);
++    for f in parts.funcs.values_mut() {
++        let Some(body) = f.body.as_mut() else {
++            continue;
++        };
++        for inst in body.insts.values_mut() {
++            m.tick(1)?;
++            if let InstKind::Call(call) = &mut inst.kind {
++                for arg in call.args.iter_mut() {
++                    if let Value::Const(c) = arg {
++                        if let Some(&to) = replace.get(c) {
++                            *c = to;
++                        }
++                    }
++                }
++            }
++        }
++    }
++    m.release(charged);
++    Ok(found)
++}
++
++/// The state word of constant `c` when it is `inttoptr (i64 w to ptr addrspace(2))` with bit 63
++/// of `w` set.
++fn word(parts: &ModuleParts, c: ConstId) -> Option<u64> {
++    let k = parts.consts.get(c)?;
++    if !matches!(
++        parts.types.get(k.ty),
++        Some(Type::Ptr {
++            space: AddrSpace::Constant
++        })
++    ) {
++        return None;
++    }
++    let Const::Expr(ConstExpr::Cast {
++        op: CastOp::IntToPtr,
++        ops: [from],
++    }) = &k.value
++    else {
++        return None;
++    };
++    let from = parts.consts.get(*from)?;
++    match (parts.types.get(from.ty), &from.value) {
++        (Some(Type::Int(64)), Const::Int(w)) if w & ONE_WORD != 0 => Some(*w),
++        _ => None,
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::abi::{AddressMode, Filter, MipFilter};
++    use crate::budget::Budget;
++
++    /// `k` calls `use(ptr addrspace(2) inttoptr (i64 w to ptr addrspace(2)))` twice, and `use`
++    /// with `other` once.
++    fn module(w: u64, other: u64) -> ModuleParts {
++        use crate::ir::build::ModuleBuilder;
++        use crate::ir::{Call, Callee, FastMath, TailKind};
++        let mut m = ModuleBuilder::new();
++        let void = m.void();
++        let i64t = m.int(64);
++        let cst = m.ptr(AddrSpace::Constant);
++        let use_ty = m.fn_ty(void, &[cst]);
++        let decl = m.declare("use", use_ty);
++        let kernel_ty = m.fn_ty(void, &[]);
++        let sampler = |m: &mut ModuleBuilder, w: u64| {
++            let word = m.constant(i64t, Const::Int(w));
++            Value::Const(m.constant(
++                cst,
++                Const::Expr(ConstExpr::Cast {
++                    op: CastOp::IntToPtr,
++                    ops: [word],
++                }),
++            ))
++        };
++        let args = [
++            sampler(&mut m, w),
++            sampler(&mut m, w),
++            sampler(&mut m, other),
++        ];
++        let mut f = m.define("k", kernel_ty);
++        for a in args {
++            f.push_void(InstKind::Call(Box::new(Call {
++                callee: Callee::Direct(decl),
++                args: Box::new([a]),
++                fmf: FastMath::NONE,
++                tail: TailKind::None,
++                attrs: None,
++                range: None,
++            })));
++        }
++        f.ret(None);
++        f.finish();
++        m.finish_parts().unwrap()
++    }
++
++    fn arguments(parts: &ModuleParts) -> Vec<Value> {
++        parts
++            .funcs
++            .values()
++            .filter_map(|f| f.body.as_ref())
++            .flat_map(|b| b.insts.values())
++            .filter_map(|i| match &i.kind {
++                InstKind::Call(c) => c.args.first().copied(),
++                _ => None,
++            })
++            .collect()
++    }
++
++    /// Two arguments of one inline word share a global; a word that is no sampler state stays.
++    #[test]
++    fn an_inline_sampler_word_becomes_a_listed_global() {
++        let mut parts = module(0x8000_0000_0000_0AC9, 0x8000_0000_0000_0007);
++        let mut m = Meter::new(&Budget::default());
++        let found = globalize(&mut parts, &mut m).unwrap();
++        // 0x...07 sets address mode 7, which decodes to nothing: left as written.
++        assert_eq!(found.len(), 1);
++        let g = found[0].global;
++        assert_eq!(found[0].state.mag_filter, Filter::Linear);
++        let global = parts.globals.get(g).unwrap();
++        assert!(global.constant && global.space == AddrSpace::Constant);
++        let args = arguments(&parts);
++        let addr = |v: Value| match v {
++            Value::Const(c) => parts.consts.get(c).map(|k| k.value.clone()),
++            _ => None,
++        };
++        assert_eq!(addr(args[0]), Some(Const::GlobalAddr(g)));
++        assert_eq!(addr(args[1]), Some(Const::GlobalAddr(g)));
++        assert!(matches!(addr(args[2]), Some(Const::Expr(_))));
++    }
++
++    #[test]
++    fn rejected_words_leave_the_temporary_ledger_unchanged() {
++        let invalid = 0x8000_0000_0000_0007;
++        let mut parts = module(invalid, invalid);
++        let mut m = Meter::new(&Budget::default());
++        m.charge(512).unwrap();
++        for _ in 0..2 {
++            assert!(globalize(&mut parts, &mut m).unwrap().is_empty());
++            assert_eq!(m.ledger(), 512);
++        }
++    }
++
++    /// A word without bit 63 is a pointer, not a state.
++    #[test]
++    fn a_pointer_constant_is_left_alone() {
++        let mut parts = module(0x0AC9, 0x0AC9);
++        let mut m = Meter::new(&Budget::default());
++        assert!(globalize(&mut parts, &mut m).unwrap().is_empty());
++    }
++
++    /// The word of the video-frame shaders' inline sampler: clamp to edge, linear, no mips.
++    #[test]
++    fn the_video_frame_sampler_word_decodes() {
++        let state = SamplerState::from_words([0x8000_0000_0000_0AC9 & !ONE_WORD, 0])
++            .expect("a sampler state");
++        assert_eq!(state.address_s, AddressMode::ClampToEdge);
++        assert_eq!(state.address_t, AddressMode::ClampToEdge);
++        assert_eq!(state.mag_filter, Filter::Linear);
++        assert_eq!(state.min_filter, Filter::Linear);
++        assert_eq!(state.mip_filter, MipFilter::None);
++    }
++}
+diff --git a/crates/metal2vulkan-air/src/canon/mod.rs b/crates/metal2vulkan-air/src/canon/mod.rs
+index 66f049cc9a49ac35f162b27d080ad8b6f6d2598b..a07d6d39f2c6262176df1645983152fc3379f121 100644
+--- a/crates/metal2vulkan-air/src/canon/mod.rs
++++ b/crates/metal2vulkan-air/src/canon/mod.rs
+@@ -133,6 +133,7 @@ mod generic;
+ mod global_binding;
+ mod global_builtin;
+ mod inline;
++mod inline_sampler;
+ mod interface;
+ mod legacy_matrix;
+ mod link;
+@@ -505,6 +506,8 @@ pub fn specialize_dynamic(
+         abi.reaches_function_tables(ep),
+         m,
+     )?;
++    // A sampler a call takes as its state word becomes a listed constexpr sampler.
++    let inline_samplers = inline_sampler::globalize(&mut parts, m)?;
+     fc::bind(
+         &parts.types,
+         &mut parts.consts,
+@@ -867,7 +870,12 @@ pub fn specialize_dynamic(
+     let kept = |&StaticSampler { global, state }: &StaticSampler| {
+         Some((pruned.gmap.get(global.index()).copied().flatten()?, state))
+     };
+-    let mut static_samplers: Vec<_> = abi.static_samplers.iter().filter_map(kept).collect();
++    let mut static_samplers: Vec<_> = abi
++        .static_samplers
++        .iter()
++        .chain(&inline_samplers)
++        .filter_map(kept)
++        .collect();
+     // A function a table can hold is numbered whole, what the entry reaches of it or not; a
+     // private function's or a library symbol's as far as the entry reaches it, as the stage's
+     // own (Metal numbers none of a private function whose call a function constant removed).

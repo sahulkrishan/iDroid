@@ -1,0 +1,7 @@
+first data: offset 0 errno 0
+inside data: offset 2 errno 0
+implicit hole: offset 4 errno 0
+current offset: offset 4 errno 0
+data beyond end: offset -1 errno 6
+hole beyond end: offset -1 errno 6
+end: reached

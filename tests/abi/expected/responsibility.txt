@@ -1,0 +1,6 @@
+self: 0 errno 0
+self responsible: a process
+self unique id: set
+missing pid: -1 errno 3
+no request: -1 errno 14
+end: reached

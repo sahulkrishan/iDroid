@@ -68,7 +68,7 @@ const FIELDS = {
 // The reply to a report without logs. Its author cannot reopen what the bot closed, so the
 // reply says what does: a comment (or an edit) with the logs.
 function noLogsReply(repository, closed) {
-    const reply = `This report has no logs, and without them we can hardly tell what went wrong. Right after the problem, before opening the app again: long-press iDroid's icon → **Settings** → **Share logs**, and drop the ZIP file into a comment here.
+    const reply = `This report has no logs, and without them we can hardly tell what went wrong. Right after the problem, before opening the app again: long-press iDroid's icon → **Settings** → **Feedback and diagnostics** → **Share logs**, and drop the ZIP file into a comment here.
 
 Questions and ideas go to [Discussions](https://github.com/${repository}/discussions); most stuck first boots are answered in the [known issues](https://github.com/${repository}/blob/main/KNOWN-ISSUES.md).`;
     return closed ? `${reply}\n\nClosing until the logs are here: reply with them, and it is reopened and looked at.` : reply;
@@ -1047,8 +1047,8 @@ function staleDays(env) {
 }
 
 const STALE_TEXT = {
-    en: (days, closed) => `This has waited ${days} days for what was asked above.${closed ? ' Closing it until that is here: reply with it (for a failure, a fresh ZIP from long-press iDroid\'s icon → **Settings** → **Share logs**), and it is reopened.' : ''}`,
-    zh: (days, closed) => `这里等上面所问的内容已经 ${days} 天了。${closed ? '先关闭，等补充之后再看：请直接在这里回复（如果是故障，请长按 iDroid 图标 → **设置** → **分享日志**，附上新的 ZIP），回复后会重新打开。' : ''}`,
+    en: (days, closed) => `This has waited ${days} days for what was asked above.${closed ? ' Closing it until that is here: reply with it (for a failure, a fresh ZIP from long-press iDroid\'s icon → **Settings** → **Feedback and diagnostics** → **Share logs**), and it is reopened.' : ''}`,
+    zh: (days, closed) => `这里等上面所问的内容已经 ${days} 天了。${closed ? '先关闭，等补充之后再看：请直接在这里回复（如果是故障，请长按 iDroid 图标 → **设置** → **反馈与诊断** → **分享日志**，附上新的 ZIP），回复后会重新打开。' : ''}`,
 };
 
 // The comments that ask the reporter for something: the bot's triages and the project's own.

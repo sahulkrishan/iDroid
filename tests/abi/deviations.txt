@@ -17,5 +17,8 @@ setattrlist | beneath, through a link inside | r=-1 errno=45 | as above
 setattrlist | beneath, out and back | r=-1 errno=45 | as above: refused, with ENOTSUP where XNU says ENOTCAPABLE
 setattrlist | beneath, the directory above | r=-1 errno=45 | as above
 setattrlist | beneath, from the root | r=-1 errno=45 | as above
+setattrlist | a link's creation time | not kept | the creation time is kept in a user.* xattr (kernel/darwin.h set_guest_crtime), which Linux allows on regular files and directories only: setting a link's is accepted, and it keeps reporting its change time
 memory_entry_ownership | sub-entry of tagged, tag media | kr=0 | an entry made of part of another names the other's object here, as one made of part of its mapping does: ikernel cannot tell them from the object's own entry, and with no ledgers, giving away pages it should refuse to counts nothing
 memory_entry_ownership | region over half a tagged mapping, tag media | kr=0 | as above
+taskselfrefs | mod_refs -1 until refused | 0 | ikernel's task_self_trap adds no reference to the task's own name, as XNU's does, so dropping its last one is kept as a no-op instead of refused (KERN_INVALID_CAPABILITY): dyld drops one at every start
+taskselfrefs | deallocate | 0 | as for mod_refs: the last reference of the task's own name stays, silently

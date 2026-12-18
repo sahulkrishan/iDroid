@@ -1,0 +1,113 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?=E8=8C=97=E8=8F=A1?= <zheyzxm@gmail.com>
+Date: Tue, 15 Dec 2026 22:13:07 +0900
+Subject: [PATCH] A pass moves the placed textures it renders into in its first
+ barrier
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+A heap texture that a write of an alias left stale moves from undefined
+before its next use (`crate::alias`). For the textures a render pass renders
+into, the move was a barrier of its own before the pass's, from every command
+to every command, so the pass's vertex work waited for every fragment before
+it however narrow its own barrier was, and the pass paid for two.
+
+The moves now go in the pass's first barrier and reach what it reaches:
+nothing else in the pass reads what it renders into before it renders. Where
+that barrier moves an attachment out of its home layout, which the move from
+undefined ends in, the moves stay in a barrier of their own before it.
+
+With the change before it, the GPU cycles of a recorded iOS session go from
+1863 to 1710 million on a Mali-G925 (medians of 4 replays each, interleaved),
+and its busy time from 2409 to 2211 ms. Of 41 pictures taken across it, every
+pixel is as before.
+
+Upstream-Status: Pending
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: 茗菡 <zheyzxm@gmail.com>
+---
+ crates/metal2vulkan-runtime/src/command.rs    | 17 +++++++++++----
+ .../src/render_encoder.rs                     | 21 ++++++++++++++++---
+ 2 files changed, 31 insertions(+), 7 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/command.rs b/crates/metal2vulkan-runtime/src/command.rs
+index c423cc84fc2cea08c5a61c6c834dcc7eea2e4117..ad2fbf54acbd78872a385fb8d7b3bc22df233057 100644
+--- a/crates/metal2vulkan-runtime/src/command.rs
++++ b/crates/metal2vulkan-runtime/src/command.rs
+@@ -1952,12 +1952,21 @@ impl Building {
+         &mut self,
+         uses: impl Iterator<Item = (Option<&'a Arc<Placement>>, Access)>,
+     ) -> Result<(), Error> {
++        let moves = self.pass_places(uses)?;
++        self.record_moves(&moves)
++    }
++
++    /// As [`places`](Self::places), but the moves are the caller's to record before its command: a
++    /// render pass's of what it renders into, which go in its first barrier.
++    pub(crate) fn pass_places<'a>(
++        &mut self,
++        uses: impl Iterator<Item = (Option<&'a Arc<Placement>>, Access)>,
++    ) -> Result<Vec<vk::ImageMemoryBarrier2<'static>>, Error> {
+         let uses = crate::alias::uses(uses);
+-        if uses.is_empty() {
+-            return Ok(());
++        match uses.is_empty() {
++            true => Ok(Vec::new()),
++            false => self.aliases(&uses, false),
+         }
+-        let moves = self.aliases(&uses, false)?;
+-        self.record_moves(&moves)
+     }
+ 
+     /// Records `moves` ([`aliases`](Self::aliases)) before the next command, outside a rendering.
+diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
+index 5b9a19b12be3b7bf5b03acfa7364aa31e7f8dc41..e5a3b1785086c4b5e555802b652a57532177446b 100644
+--- a/crates/metal2vulkan-runtime/src/render_encoder.rs
++++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
+@@ -1411,12 +1411,17 @@ fn begin(
+         unsafe { building.lend_buffer(buffer) }
+     });
+     // Heap textures it renders into that an alias's write left stale move from undefined first
+-    // (`crate::alias`).
++    // (`crate::alias`): in the pass's first barrier, or, where that one moves attachments out of
++    // the layout these come home to, in one before it.
++    let mut unaliased = Vec::new();
+     if building.aliased() {
+         let places = (pass.targets().map(|t| &t.texture))
+             .chain(resolves().map(|r| &r.texture))
+             .map(|texture| (TextureObject::object(texture).placement(), Access::Write));
+-        building.places(places)?;
++        unaliased = building.pass_places(places)?;
++        if pass.targets().any(|t| t.moves()) || resolves().any(|r| r.moves()) {
++            building.record_moves(&std::mem::take(&mut unaliased))?;
++        }
+     }
+     // Of the copies in the begin records, those into an image its load writes whole, counted
+     // (`Metrics::over_copies_before_clears`): none, `Reached::Whole` taking none.
+@@ -1523,6 +1528,15 @@ fn begin(
+     building.overs_after(overs_after(), false);
+     building.count(Metric::Passes);
+     let earlier = [memory_barrier(reach)];
++    // What the pass renders into is its attachments' alone in it, so these reach no more of it
++    // than the rest of the barrier does.
++    for _ in &unaliased {
++        building.count(Metric::HeapMoves);
++    }
++    away.extend(unaliased.into_iter().map(|m| {
++        m.dst_stage_mask(earlier[0].dst_stage_mask)
++            .dst_access_mask(earlier[0].dst_access_mask)
++    }));
+     let device = &core.device;
+     // A pass that opens its command buffer and moves no attachment needs no first barrier: each
+     // earlier command buffer on the queue ended with one that orders it before every later
+@@ -1530,7 +1544,8 @@ fn begin(
+     if !(opens && away.is_empty()) {
+         // SAFETY: the command buffer records outside any render pass and keeps each attachment's
+         // texture until it retires; each attachment is in its home layout between commands,
+-        // which the barrier moves to the layout the pass names.
++        // which the barrier moves to the layout the pass names, or leaves it in as it moves the
++        // image from undefined.
+         unsafe {
+             device.cmd_pipeline_barrier2(
+                 command,

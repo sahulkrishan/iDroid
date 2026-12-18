@@ -1,0 +1,20 @@
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<resources>
+    <string name="files_root_files">على iPhone الخاص بي</string>
+    <string name="files_root_files_summary">مساحة تخزين تطبيق «الملفات» في iOS</string>
+    <string name="files_root_mobile">مجلد مستخدم iOS</string>
+    <string name="files_root_mobile_summary">جميع بيانات مستخدم iOS: عدّلها بحذر</string>
+    <string name="send_target">إرسال إلى iOS</string>
+    <string name="send_no_files_app">افتح تطبيق «الملفات» في iOS مرة واحدة أولًا، ثم أعد الإرسال.</string>
+    <string name="send_folder">من Android</string>
+    <plurals name="send_files_done">
+        <item quantity="zero">الملفات المضافة: %1$d من %2$d في «على iPhone الخاص بي › من Android»</item>
+        <item quantity="one">الملفات المضافة: %1$d من %2$d في «على iPhone الخاص بي › من Android»</item>
+        <item quantity="two">الملفات المضافة: %1$d من %2$d في «على iPhone الخاص بي › من Android»</item>
+        <item quantity="few">الملفات المضافة: %1$d من %2$d في «على iPhone الخاص بي › من Android»</item>
+        <item quantity="many">الملفات المضافة: %1$d من %2$d في «على iPhone الخاص بي › من Android»</item>
+        <item quantity="other">الملفات المضافة: %1$d من %2$d في «على iPhone الخاص بي › من Android»</item>
+    </plurals>
+    <string name="send_to_android_channel">ملفات من iOS</string>
+    <string name="send_to_android_received">استُلم من iOS (Download/iOS)</string>
+</resources>

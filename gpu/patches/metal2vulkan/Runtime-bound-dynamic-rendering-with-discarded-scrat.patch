@@ -1,0 +1,145 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Everett <everettjf@live.com>
+Date: Wed, 16 Dec 2026 20:11:49 -0800
+Subject: [PATCH] Runtime: bound dynamic rendering with discarded scratch
+ colours
+
+Reuse the scissor union for single-sample colour-only dynamic rendering when each retained target loads its previous contents. Restore full coverage for an interruption, late store or inline fallback. Keep render pass objects unchanged.
+
+Check the selected rectangle and fallback for colour clears and stores in the memoryless test on Pixel 10 Pro.
+
+Upstream-Status: Pending
+Signed-off-by: Everett <everettjf@live.com>
+---
+ crates/metal2vulkan-runtime/src/pass.rs       | 43 ++++++++++++++++---
+ .../src/tests/memoryless.rs                   | 28 ++++++++++++
+ 2 files changed, 66 insertions(+), 5 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/pass.rs b/crates/metal2vulkan-runtime/src/pass.rs
+index d86a73b500dc9861902ca86f71f56b6d8269ed9f..27d18b0ff71a59a5f32f2d4bc60c8ebde7e43c0d 100644
+--- a/crates/metal2vulkan-runtime/src/pass.rs
++++ b/crates/metal2vulkan-runtime/src/pass.rs
+@@ -487,7 +487,8 @@ pub struct RenderPassDescriptor {
+     pub sample_positions: Vec<crate::SamplePosition>,
+     /// No Metal counterpart: optional Vulkan `renderArea` hint (`[x, y, width, height]`) when the
+     /// caller knows every draw in the pass is clipped within this rectangle. Applied only when
+-    /// load/store semantics preserve pixels outside the rectangle (every color attachment loads,
++    /// load/store semantics preserve pixels outside the rectangle (every color loads or is
++    /// memoryless scratch discarded at the end of single-sample dynamic rendering,
+     /// any depth/stencil attachment loads or has `StoreAction::DontCare`, no resolves, no YCbCr or
+     /// stand-in copies). `None` renders the full pass reach.
+     pub render_area_hint: Option<[u32; 4]>,
+@@ -1366,6 +1367,23 @@ impl Pass {
+         mask
+     }
+ 
++    // A scratch clear may be clipped only if it will actually be discarded.
++    // On an interruption, late store or inline fallback, the clear must cover
++    // the full attachment so that resumed draws can read it anywhere.
++    pub(crate) fn dynamic_area(&self, discard: DiscardMask) -> vk::Rect2D {
++        if self.discard.colors & !discard.colors != 0 {
++            vk::Rect2D {
++                offset: vk::Offset2D::default(),
++                extent: vk::Extent2D {
++                    width: self.reach[0],
++                    height: self.reach[1],
++                },
++            }
++        } else {
++            self.render_area
++        }
++    }
++
+     unsafe fn begin_dynamic(
+         &self,
+         device: &ash::Device,
+@@ -1404,7 +1422,7 @@ impl Pass {
+             }
+         });
+         let area = align_render_area(
+-            self.render_area,
++            self.dynamic_area(discard),
+             vk::Extent2D {
+                 width: REACH,
+                 height: REACH,
+@@ -1935,15 +1953,31 @@ impl Pass {
+                 height: pass.reach[1],
+             },
+         };
++        pass.discard = discardable(&pass, d);
+         if let Some([hx, hy, hw, hh]) = d.render_area_hint {
+             let mut has_target = false;
+             let mut safe = !pass.resolving;
+             if safe {
+-                for t in pass.colors.iter().flatten().chain(pass.planes.iter()) {
++                // Only dynamic rendering can recheck the selected store ops
++                // below. A nonempty discard mask already excludes extra planes,
++                // layered targets, copies and visibility queries.
++                let scratch = core.feedback_loop
++                    && pass.samples == vk::SampleCountFlags::TYPE_1
++                    && pass.depth.is_none()
++                    && pass.stencil.is_none();
++                for (i, t) in pass
++                    .colors
++                    .iter()
++                    .map(Option::as_ref)
++                    .chain(pass.planes.iter().map(Some))
++                    .enumerate()
++                {
++                    let Some(t) = t else { continue };
+                     has_target = true;
+                     if t.ycbcr.is_some()
+                         || t.stand_in.is_some()
+-                        || t.load != vk::AttachmentLoadOp::LOAD
++                        || (t.load != vk::AttachmentLoadOp::LOAD
++                            && !(scratch && pass.discard.color(i)))
+                     {
+                         safe = false;
+                         break;
+@@ -2000,7 +2034,6 @@ impl Pass {
+             pass.depth.is_some(),
+         )?;
+         pass.input_layouts(core.feedback_loop);
+-        pass.discard = discardable(&pass, d);
+         Ok(pass)
+     }
+ 
+diff --git a/crates/metal2vulkan-runtime/src/tests/memoryless.rs b/crates/metal2vulkan-runtime/src/tests/memoryless.rs
+index 061b212c7e04034ec5864e81313a5f09803fcb00..82ac424f280cfe2a8d8c06150dbe6c0fd9cba3f5 100644
+--- a/crates/metal2vulkan-runtime/src/tests/memoryless.rs
++++ b/crates/metal2vulkan-runtime/src/tests/memoryless.rs
+@@ -128,6 +128,34 @@ mod on_device {
+             pass.color_attachments[0].texture = Some(output.clone());
+             pass.color_attachments[1].texture = Some(scratch);
+             pass.color_attachments[1].store_action = StoreAction::DontCare;
++            if device.core().feedback_loop {
++                let mut clipped = pass.clone();
++                clipped.render_area_hint = Some([1, 2, 3, 4]);
++                clipped.color_attachments[0].load_action = LoadAction::Load;
++                let check = |desc: &RenderPassDescriptor| {
++                    crate::pass::Pass::check(device.core(), desc).unwrap()
++                };
++                let p = check(&clipped);
++                let area = p.dynamic_area(p.discard);
++                assert_eq!(
++                    (
++                        area.offset.x,
++                        area.offset.y,
++                        area.extent.width,
++                        area.extent.height
++                    ),
++                    (1, 2, 3, 4)
++                );
++                let full = p.dynamic_area(crate::pass::DiscardMask::EMPTY);
++                assert_eq!((full.extent.width, full.extent.height), (SIDE, SIDE));
++                clipped.color_attachments[0].load_action = LoadAction::Clear;
++                let clear = check(&clipped);
++                assert!(clear.dynamic_area(clear.discard) == full);
++                clipped.color_attachments[0].load_action = LoadAction::Load;
++                clipped.color_attachments[1].store_action = StoreAction::Store;
++                let store = check(&clipped);
++                assert!(store.dynamic_area(store.discard) == full);
++            }
+             let mut buffers = Buffers::new(&device);
+             let positions = buffers.of(&device, &floats(&[-1.0, -1.0, 3.0, -1.0, -1.0, 3.0]));
+             let colors = buffers.of(&device, &floats(&[0.0; 12]));

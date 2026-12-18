@@ -1,0 +1,16 @@
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<!-- Three sliders: Navigation and input. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp" android:height="24dp"
+    android:viewportWidth="24" android:viewportHeight="24">
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#FFFFFFFF"
+        android:strokeWidth="2"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:pathData="M4,7h5M11,7h9M4,12h10M16,12h4M4,17h2M8,17h12" />
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M10,5.5a1.5,1.5 0 1,0 0,3a1.5,1.5 0 0,0 0,-3zM16,10.5a1.5,1.5 0 1,0 0,3a1.5,1.5 0 0,0 0,-3zM8,15.5a1.5,1.5 0 1,0 0,3a1.5,1.5 0 0,0 0,-3z" />
+</vector>

@@ -1,0 +1,106 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Lancy <i@lancy.me>
+Date: Thu, 17 Dec 2026 07:04:44 +0000
+Subject: [PATCH] bundle: accept the camera's viewport transform selector
+
+Forward the enabled transform over the existing wire. The host refuses a disabled transform, so log that unsupported mode at the encoder instead of losing the command buffer. Cover both calls in the command graph test and give its texture fixture a format for the blit path.
+
+Upstream-Status: Pending
+Signed-off-by: Lancy <i@lancy.me>
+---
+ guest/bundle/src/RgfxCommandObjects.mm  | 14 ++++++++++++--
+ guest/bundle/tests/protocol_members.txt |  2 +-
+ guest/bundle/tests/shell_tests.mm       | 14 ++++++++++++++
+ 3 files changed, 27 insertions(+), 3 deletions(-)
+
+diff --git a/guest/bundle/src/RgfxCommandObjects.mm b/guest/bundle/src/RgfxCommandObjects.mm
+index b912eefce9d4e0984ca1022aad92f861f6b89323..0c4d7b17662cea34ef756c080a9acb4edf1decfd 100644
+--- a/guest/bundle/src/RgfxCommandObjects.mm
++++ b/guest/bundle/src/RgfxCommandObjects.mm
+@@ -37,8 +37,8 @@
+  * conditionals and loops (encodeStartIf/While/Else/DoWhile), its compressed-texture flush and
+  * computeDispatchThreadsIndirect, and the blit fill-texture, fill-buffer-pattern4 and
+  * invalidate-compressed ops each have an RgfxEncoder op, which the host decodes. These classes
+- * send three of them: line width, provoking vertex and primitive restart. They send none of the
+- * rest: the depth/stencil "cleared" hints do nothing, as Metal's base encoders do; tile
++ * send line width, provoking vertex, primitive restart and the enabled viewport transform.
++ * For the rest, the depth/stencil "cleared" hints do nothing, as Metal's base encoders do; tile
+  * dispatches over a region, vertex-amplification modes and GPU-side control flow are refused and
+  * logged (RgfxUnsupported.h); the blit fills and the invalidations raise an unrecognized
+  * selector, as Metal's x86 encoders do; and the others are absent, as from the x86 Macs'
+@@ -4527,6 +4527,16 @@ - (void)setDepthStencilState:(id<MTLDepthStencilState>)depthStencilState
+ {
+ 	_enc->renderSetDepthStencilState(rgfxNamed(_enc, depthStencilState));
+ }
++// cameracaptured sends this SPI on iOS (#2825). The Vulkan host accepts the
++// normal transform only. Sending NO would refuse the entire command buffer.
++- (void)setViewportTransformEnabled:(BOOL)enabled
++{
++	if (enabled)
++		_enc->renderSetViewportTransformEnabled(true);
++	else
++		RGFX_UNSUPPORTED("disabling the viewport transform");
++}
++
+ - (void)setViewport:(MTLViewport)viewport
+ {
+ 	_enc->renderSetViewport(viewport.originX, viewport.originY, viewport.width, viewport.height,
+diff --git a/guest/bundle/tests/protocol_members.txt b/guest/bundle/tests/protocol_members.txt
+index 2b431c5012ca7ca1cfff19b9a4e00c0184156536..69123c8e77281035c07d91cce0a932535be59e27 100644
+--- a/guest/bundle/tests/protocol_members.txt
++++ b/guest/bundle/tests/protocol_members.txt
+@@ -1811,7 +1811,7 @@ setTransformFeedbackState: absent %spi-neither
+ setTriangleFrontFillMode:backFillMode: absent %spi-neither
+ setVertexAmplificationMode:value: unsupported a vertex amplification mode
+ setVertexSamplerState:lodMinClamp:lodMaxClamp:lodBias:atIndex: absent %spi-neither
+-setViewportTransformEnabled: absent %spi-neither
++setViewportTransformEnabled: partial disabling the viewport transform
+ useResidencySet: partial %x86-residency
+ useResidencySets:count: partial %x86-residency
+ useResourceGroup:usage:stages: absent %spi-neither
+diff --git a/guest/bundle/tests/shell_tests.mm b/guest/bundle/tests/shell_tests.mm
+index d80584fcbd34497bb417efdf2dc2858a485b150a..ff863adbfdf84218ae271d15e187117780330aec 100644
+--- a/guest/bundle/tests/shell_tests.mm
++++ b/guest/bundle/tests/shell_tests.mm
+@@ -121,6 +121,7 @@ @interface TestHandle : RgfxResource <MTLBuffer, MTLTexture, MTLRenderPipelineSt
+ @end
+ 
+ @implementation TestHandle
++- (MTLPixelFormat)pixelFormat { return MTLPixelFormatBGRA8Unorm; }
+ @end
+ 
+ // MTLLibrarySPI's form of newFunctionWithName:constantValues:error:, which macOS 13's Maps
+@@ -12235,6 +12236,12 @@ RgfxRingWriter submitWriter(submit.base(), submit.dataSize, /*ring_id*/ 1, TestR
+ 	CHECK(renc.device == nil);
+ 	[renc setRenderPipelineState:handle(7)];
+ 	[renc setVertexBuffer:handle(10) offset:16 atIndex:0];
++	SEL transform = NSSelectorFromString(@"setViewportTransformEnabled:");
++	CHECK([renc respondsToSelector:transform]);
++	auto setTransform = (void (*)(id, SEL, BOOL))objc_msgSend;
++	setTransform(renc, transform, NO);
++	CHECK(RgfxUnsupportedWasLogged([renc class], transform));
++	setTransform(renc, transform, YES);
+ 	[renc setViewport:(MTLViewport){ 0.0, 0.0, 1920.0, 1080.0, 0.0, 1.0 }];
+ 	{
+ 		id<MTLBuffer> bufs[2] = { handle(10), handle(11) };
+@@ -12304,6 +12311,7 @@ RgfxRingWriter submitWriter(submit.base(), submit.dataSize, /*ring_id*/ 1, TestR
+ 		RGFX_OP_ENCODER_BEGIN_RENDER,
+ 		RGFX_OP_RENDER_SET_RENDER_PIPELINE_STATE,
+ 		RGFX_OP_RENDER_SET_VERTEX_BUFFER,
++		RGFX_OP_RENDER_SET_VIEWPORT_TRANSFORM_ENABLED,
+ 		RGFX_OP_RENDER_SET_VIEWPORT,
+ 		RGFX_OP_RENDER_SET_VERTEX_BUFFERS,
+ 		RGFX_OP_RENDER_SET_FRAGMENT_TEXTURE,
+@@ -12346,6 +12354,12 @@ RgfxRingWriter submitWriter(submit.base(), submit.dataSize, /*ring_id*/ 1, TestR
+ 		CHECK(walk.next(&tag, &len, &body, &body_len));
+ 		CHECK(i < want_n);
+ 		CHECK(tag == want[i]);
++		if (tag == RGFX_OP_RENDER_SET_VIEWPORT_TRANSFORM_ENABLED) {
++			RgfxOpSetViewportTransformEnabled op = {};
++			CHECK(body_len >= sizeof(op));
++			std::memcpy(&op, body, sizeof(op));
++			CHECK(op.enabled == 1);
++		}
+ 
+ 		if (opGroup(tag) == RGFX_OP_GROUP_FRAMING) {
+ 			if (tag == RGFX_OP_ENCODER_BEGIN_RENDER) {

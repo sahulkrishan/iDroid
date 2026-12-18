@@ -1,0 +1,8 @@
+read only: result -1 errno 1
+unaligned: result -1 errno 22
+negative: result -1 errno 22
+empty: result 0 errno 0
+middle: result 0 errno 0
+past end: result 0 errno 0
+contents: size 49152 position 49152 only middle zero 1
+end: reached

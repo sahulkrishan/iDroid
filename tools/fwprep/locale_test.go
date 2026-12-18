@@ -132,3 +132,48 @@ func TestApplyLocaleUndecodableKept(t *testing.T) {
 		t.Errorf("file changed: %q", raw)
 	}
 }
+
+func TestApplyReduceTransparency(t *testing.T) {
+	root := t.TempDir()
+	ax := filepath.Join(root, "private/var/mobile/Library/Preferences/com.apple.Accessibility.plist")
+	apply := func(v string) {
+		t.Helper()
+		if err := applyLocale(root, localeSettings{ReduceTransparency: v}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// A first boot on the GPU leaves iOS's own choice alone.
+	if err := os.MkdirAll(filepath.Dir(ax), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := writePlist(ax, map[string]any{"EnhancedBackgroundContrastEnabled": true}); err != nil {
+		t.Fatal(err)
+	}
+	apply("no")
+	if doc := readDict(t, ax); doc["EnhancedBackgroundContrastEnabled"] != true {
+		t.Fatalf("iOS's choice overwritten: %#v", doc)
+	}
+	// On the CPU it is turned on, once: turned off in iOS, it stays off.
+	if err := writePlist(ax, map[string]any{}); err != nil {
+		t.Fatal(err)
+	}
+	apply("yes")
+	if doc := readDict(t, ax); doc["EnhancedBackgroundContrastEnabled"] != true {
+		t.Fatalf("not turned on: %#v", doc)
+	}
+	if err := writePlist(ax, map[string]any{"EnhancedBackgroundContrastEnabled": false}); err != nil {
+		t.Fatal(err)
+	}
+	apply("yes")
+	if doc := readDict(t, ax); doc["EnhancedBackgroundContrastEnabled"] != false {
+		t.Fatalf("iOS's choice overwritten: %#v", doc)
+	}
+	// Back on the GPU, what the CPU turned on is undone.
+	if err := writePlist(ax, map[string]any{"EnhancedBackgroundContrastEnabled": true}); err != nil {
+		t.Fatal(err)
+	}
+	apply("no")
+	if doc := readDict(t, ax); doc["EnhancedBackgroundContrastEnabled"] != false {
+		t.Fatalf("not undone: %#v", doc)
+	}
+}

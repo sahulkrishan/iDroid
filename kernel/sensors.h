@@ -11,6 +11,8 @@
 #pragma once
 #include <cstdint>
 
+namespace idroid { struct ThreadHost; }
+
 namespace idroid::sensors {
 
 // A location fix (36 bytes), as the battery link carries it after its magic ('IDLC'), with
@@ -48,9 +50,9 @@ void report_location(const Report& r);
 // before the first.
 bool location(Fix* out, uint32_t* generation, int64_t* age_ms);
 
-// Blocks on futex until fix_generation != seen_generation (or timeout_ms >= 0 expires),
-// then copies out the latest fix (0% idle CPU, sub-millisecond delivery).
+// Wait for a newer fix or this reader's interruption. A finite timeout
+// retains its original deadline across unrelated readers' signal wakes.
 bool wait_location(uint32_t seen_generation, int timeout_ms, Fix* out, uint32_t* generation,
-                   int64_t* age_ms);
+                   int64_t* age_ms, ThreadHost* th = nullptr);
 
 }  // namespace idroid::sensors

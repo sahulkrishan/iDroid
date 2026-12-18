@@ -3,84 +3,45 @@
 package dev.idroid.panel;
 
 import java.nio.ByteBuffer;
-import java.nio.ByteOrder;
-import java.util.ArrayDeque;
 
-/**
- * Priority-ordered outgoing queue and wire framer for PanelLink.
- *
- * Touch, pointer, key, and orientation events are queued ahead of high-rate motion sensor
- * samples, and TIME packets are emitted strictly in wire order when draining so priority
- * reordering can never misassociate a timestamp with the wrong event.
- */
+/** PanelLink holds its lock through selection and removal of a batch. */
 final class PanelOutbox {
-    static final int TIME = 0x4D544449;  // 'IDTM'
-    static final int TIME_SIZE = 20;
-    static final int MAX_SENSOR_BACKLOG = 8;
+    enum Text {
+        NONE, CHORD, KEY;
 
-    static final class Event {
-        final boolean hasTime;
-        final long nanos;
-        final byte[] payload;
-
-        Event(boolean hasTime, long nanos, byte[] payload) {
-            this.hasTime = hasTime;
-            this.nanos = nanos;
-            this.payload = payload;
+        int delayFrom(Text previous) {
+            if (this == NONE && previous == NONE) return 0;
+            // Bound traffic into the Mac's 64 KiB HID queue. WebKit handles
+            // normal keys (including Tab and Return) and text input through
+            // different paths. Allow for a selection change in either direction.
+            return this == CHORD && previous == CHORD ? 28 : 120;
         }
     }
 
-    private final ArrayDeque<Event> inputQueue = new ArrayDeque<>();
-    private final ArrayDeque<Event> sensorQueue = new ArrayDeque<>();
-    private long sentTime;
+    final PanelOutput input = new PanelOutput();
+    private final PanelOutput motion = new PanelOutput();
+    private int samples;
 
-    void enqueueInput(boolean hasTime, long nanos, byte[] payload) {
-        inputQueue.addLast(new Event(hasTime, nanos, payload));
+    boolean full() { return samples >= 9; }
+    boolean isEmpty() { return input.size() == 0 && samples == 0; }
+
+    ByteBuffer sensor(long nanos, int magic) {
+        // Input can overtake this batch, so its first sample needs its own TIME.
+        if (samples++ == 0) motion.requireTime();
+        return motion.sample(nanos, magic);
     }
 
-    boolean enqueueSensor(long nanos, byte[] payload) {
-        if (sensorQueue.size() > MAX_SENSOR_BACKLOG) return false;
-        sensorQueue.addLast(new Event(true, nanos, payload));
-        return true;
-    }
-
-    boolean isEmpty() {
-        return inputQueue.isEmpty() && sensorQueue.isEmpty();
+    PanelOutput next() {
+        if (input.size() != 0) return input;
+        // Nine samples including their TIME records fit in one 1024-byte batch.
+        samples = 0;
+        input.requireTime();
+        return motion;
     }
 
     void reset() {
-        inputQueue.clear();
-        sensorQueue.clear();
-        sentTime = 0;
-    }
-
-    /**
-     * Drains one priority-ordered batch (input before sensors) into `batch`, framing any
-     * required TIME packets in the exact order events will be written to the socket.
-     *
-     * Requires `batch.length` to be at least `TIME_SIZE + max_payload_size` (68 bytes).
-     */
-    int drainBatch(byte[] batch) {
-        ArrayDeque<Event> q = !inputQueue.isEmpty() ? inputQueue : sensorQueue;
-        int len = 0;
-        while (!q.isEmpty()) {
-            Event next = q.peekFirst();
-            boolean emitTime = next.hasTime && next.nanos != sentTime;
-            int need = (emitTime ? TIME_SIZE : 0) + next.payload.length;
-            if (len > 0 && len + need > batch.length) break;
-            if (need > batch.length) {
-                throw new IllegalArgumentException("batch buffer too small: " + batch.length + " < " + need);
-            }
-            q.pollFirst();
-            if (emitTime) {
-                ByteBuffer.wrap(batch, len, TIME_SIZE).order(ByteOrder.LITTLE_ENDIAN)
-                        .putInt(TIME).putLong(next.nanos).putLong(0);
-                len += TIME_SIZE;
-                sentTime = next.nanos;
-            }
-            System.arraycopy(next.payload, 0, batch, len, next.payload.length);
-            len += next.payload.length;
-        }
-        return len;
+        input.clear();
+        motion.clear();
+        samples = 0;
     }
 }

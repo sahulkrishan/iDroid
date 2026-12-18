@@ -1,0 +1,98 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: khang <pk.duykhang@gmail.com>
+Date: Thu, 17 Dec 2026 20:11:21 +0700
+Subject: [PATCH] bundle: forward setAlphaTestReferenceValue: on render encoder
+
+cameracaptured sends -[RgfxRenderCommandEncoder setAlphaTestReferenceValue:] on iOS, which raised NSInvalidArgumentException because the ObjC selector was not exposed even though RgfxEncoder::renderSetAlphaTestReferenceValue, the RGFX_OP_RENDER_SET_ALPHA_TEST_REFERENCE_VALUE wire op, decoder dispatch, and metal2vulkan-runtime alpha-test reference tracking already exist.
+
+Expose setAlphaTestReferenceValue: on RgfxRenderCommandEncoder forwarding the float to renderSetAlphaTestReferenceValue, mark setAlphaTestReferenceValue: implemented in protocol_members.txt, and cover respondsToSelector: plus wire serialization in test_command_graph().
+
+Upstream-Status: Pending
+Signed-off-by: khang <pk.duykhang@gmail.com>
+---
+ guest/bundle/src/RgfxCommandObjects.mm  | 11 +++++++++--
+ guest/bundle/tests/protocol_members.txt |  2 +-
+ guest/bundle/tests/shell_tests.mm       | 14 ++++++++++++++
+ 3 files changed, 24 insertions(+), 3 deletions(-)
+
+diff --git a/guest/bundle/src/RgfxCommandObjects.mm b/guest/bundle/src/RgfxCommandObjects.mm
+index 0c4d7b17662cea34ef756c080a9acb4edf1decfd..91d7805cf4cbdf2eb9f47da24dd1d31a575abfb4 100644
+--- a/guest/bundle/src/RgfxCommandObjects.mm
++++ b/guest/bundle/src/RgfxCommandObjects.mm
+@@ -37,8 +37,8 @@
+  * conditionals and loops (encodeStartIf/While/Else/DoWhile), its compressed-texture flush and
+  * computeDispatchThreadsIndirect, and the blit fill-texture, fill-buffer-pattern4 and
+  * invalidate-compressed ops each have an RgfxEncoder op, which the host decodes. These classes
+- * send line width, provoking vertex, primitive restart and the enabled viewport transform.
+- * For the rest, the depth/stencil "cleared" hints do nothing, as Metal's base encoders do; tile
++ * send line width, provoking vertex, primitive restart, the enabled viewport transform and the
++ * alpha-test reference value. For the rest, the depth/stencil "cleared" hints do nothing, as Metal's base encoders do; tile
+  * dispatches over a region, vertex-amplification modes and GPU-side control flow are refused and
+  * logged (RgfxUnsupported.h); the blit fills and the invalidations raise an unrecognized
+  * selector, as Metal's x86 encoders do; and the others are absent, as from the x86 Macs'
+@@ -4537,6 +4537,13 @@ RGFX_LOG_UNRECOGNIZED
+ 		RGFX_UNSUPPORTED("disabling the viewport transform");
+ }
+ 
++// cameracaptured sends this SPI on iOS. Forward the reference value over the
++// existing wire op; metal2vulkan-runtime maps NaN to 0 and clamps to [0, 1].
++- (void)setAlphaTestReferenceValue:(float)value
++{
++	_enc->renderSetAlphaTestReferenceValue(value);
++}
++
+ - (void)setViewport:(MTLViewport)viewport
+ {
+ 	_enc->renderSetViewport(viewport.originX, viewport.originY, viewport.width, viewport.height,
+diff --git a/guest/bundle/tests/protocol_members.txt b/guest/bundle/tests/protocol_members.txt
+index 69123c8e77281035c07d91cce0a932535be59e27..845618c6c5168a31653293e19e2265206848b4ad 100644
+--- a/guest/bundle/tests/protocol_members.txt
++++ b/guest/bundle/tests/protocol_members.txt
+@@ -1777,7 +1777,7 @@ endEncodingAndRetrieveProgramAddressTable implemented
+ insertSplit metal raises an unrecognized selector, as Metal's base encoder does: it sends itself doesNotRecognizeSelector: (unmeasured, %enc-base)
+ isMemorylessRender metal NO, as Metal's IOAccel render encoder, MTLIOAccelRenderCommandEncoder, answers (unmeasured: macOS 27.0.1's Metal on the M3 Max)
+ resetTileCondition absent %spi-neither
+-setAlphaTestReferenceValue: absent %spi-neither
++setAlphaTestReferenceValue: implemented
+ setClipPlane:p2:p3:p4:atIndex: absent %spi-neither
+ setColorResolveTexture:slice:depthPlane:level:atIndex: absent %spi-neither
+ setColorResolveTexture:slice:depthPlane:level:yInvert:atIndex: absent %spi-neither
+diff --git a/guest/bundle/tests/shell_tests.mm b/guest/bundle/tests/shell_tests.mm
+index ff863adbfdf84218ae271d15e187117780330aec..6c3db33cfff2e7c8159520f50ce70b43dc2ac753 100644
+--- a/guest/bundle/tests/shell_tests.mm
++++ b/guest/bundle/tests/shell_tests.mm
+@@ -12242,6 +12242,11 @@ void test_command_graph()
+ 	setTransform(renc, transform, NO);
+ 	CHECK(RgfxUnsupportedWasLogged([renc class], transform));
+ 	setTransform(renc, transform, YES);
++	SEL alphaTest = NSSelectorFromString(@"setAlphaTestReferenceValue:");
++	CHECK([renc respondsToSelector:alphaTest]);
++	auto setAlphaTest = (void (*)(id, SEL, float))objc_msgSend;
++	setAlphaTest(renc, alphaTest, 0.25f);
++	CHECK(!RgfxUnsupportedWasLogged([renc class], alphaTest));
+ 	[renc setViewport:(MTLViewport){ 0.0, 0.0, 1920.0, 1080.0, 0.0, 1.0 }];
+ 	{
+ 		id<MTLBuffer> bufs[2] = { handle(10), handle(11) };
+@@ -12312,6 +12317,7 @@ void test_command_graph()
+ 		RGFX_OP_RENDER_SET_RENDER_PIPELINE_STATE,
+ 		RGFX_OP_RENDER_SET_VERTEX_BUFFER,
+ 		RGFX_OP_RENDER_SET_VIEWPORT_TRANSFORM_ENABLED,
++		RGFX_OP_RENDER_SET_ALPHA_TEST_REFERENCE_VALUE,
+ 		RGFX_OP_RENDER_SET_VIEWPORT,
+ 		RGFX_OP_RENDER_SET_VERTEX_BUFFERS,
+ 		RGFX_OP_RENDER_SET_FRAGMENT_TEXTURE,
+@@ -12360,6 +12366,14 @@ void test_command_graph()
+ 			std::memcpy(&op, body, sizeof(op));
+ 			CHECK(op.enabled == 1);
+ 		}
++		if (tag == RGFX_OP_RENDER_SET_ALPHA_TEST_REFERENCE_VALUE) {
++			RgfxOpSetAlphaTestReferenceValue op = {};
++			CHECK(body_len >= sizeof(op));
++			std::memcpy(&op, body, sizeof(op));
++			float ref = 0.0f;
++			std::memcpy(&ref, &op.reference_value_bits, sizeof(ref));
++			CHECK(ref == 0.25f);
++		}
+ 
+ 		if (opGroup(tag) == RGFX_OP_GROUP_FRAMING) {
+ 			if (tag == RGFX_OP_ENCODER_BEGIN_RENDER) {

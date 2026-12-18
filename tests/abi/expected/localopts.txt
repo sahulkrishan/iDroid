@@ -1,0 +1,6 @@
+receive timeout: set 0 get 0 len 16 sec 1 usec 500000
+send timeout: set 0 get 0 len 16 sec 1 usec 500000
+before read: get 0 len 4 bytes 5
+after partial read: get 0 len 4 bytes 3
+drained: get 0 len 4 bytes 0
+end: reached

@@ -1,0 +1,7 @@
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<resources>
+    <string name="safe_start">セーフモードで起動</string>
+    <string name="safe_detail">先に作業内容を保存してください。今回は CPU で描画し、カメラの設定をスキップします。カスタムのカーネル引数と起動コマンドは使用しません。次回の再起動時には通常の設定に戻ります。</string>
+    <string name="safe_failed">セーフモードで起動できませんでした。</string>
+    <string name="safe_setup">セーフモードで起動する前に、iDroid のセットアップを完了してください。</string>
+</resources>

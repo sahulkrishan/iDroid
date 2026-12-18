@@ -8,6 +8,7 @@
     <string name="phone_pixel_perfect">Piksel kusursuz ekran</string>
     <string name="phone_pixel_perfect_detail">Sığdığında iPhone ekranını 1:1 ölçekle siyah çubuklarla ortalar. Daha küçük pencerelere sığması için küçültür.</string>
     <string name="phone_points">%1$d pt genişlik · daha az nokta arayüzü büyütür</string>
+    <string name="phone_points_native">%1$d pt genişlik · 3× ölçeğinde bu ekranın çözünürlüğüyle eşleşir</string>
     <string name="phone_next_boot">Kaydedildi. Uygulamak için iDroid\'i Android uygulama ayarlarından durmaya zorlayıp yeniden açın. Varsayılan 390 pt ve 3×.</string>
     <string name="phone_quality_auto">Otomatik · başlatmada Android Pil Tasarrufu açıksa 2×, değilse 3×</string>
 </resources>

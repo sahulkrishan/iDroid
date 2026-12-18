@@ -114,12 +114,18 @@ func (c *udifCache) add(key int, data []byte) {
 	}
 }
 
+// Each blkx describes a partition (or the whole disk on an unpartitioned image).
+type udifRange struct {
+	start, length int64
+}
+
 // udif is the disk of a UDIF image. Decompressed chunks are kept in a byte-bounded
 // LRU cache: a reader asks for blocks one by one, and many fall in the same chunk.
 // Raw and zero runs are served directly without materializing whole runs.
 type udif struct {
 	src    io.ReaderAt
 	chunks []udifChunk // by sector
+	ranges []udifRange
 	size   int64
 	cache  *udifCache
 	locks  [64]sync.Mutex // striped locks so chunks decompress once and in parallel
@@ -143,6 +149,10 @@ func openUDIF(src io.ReaderAt, size int64) (*udif, error) {
 	if _, err := src.ReadAt(koly, size-udifSector); err != nil {
 		return nil, err
 	}
+	return readUDIF(src, size, koly, nil)
+}
+
+func readUDIF(src io.ReaderAt, size int64, koly []byte, check func([]byte) error) (*udif, error) {
 	be := binary.BigEndian
 	if string(koly[:4]) != "koly" {
 		return nil, errors.New("not a UDIF image")
@@ -156,6 +166,11 @@ func openUDIF(src io.ReaderAt, size int64) (*udif, error) {
 	raw := make([]byte, xmlLen)
 	if _, err := src.ReadAt(raw, int64(xmlOff)); err != nil {
 		return nil, err
+	}
+	if check != nil {
+		if err := check(raw); err != nil {
+			return nil, err
+		}
 	}
 	doc := map[string]any{}
 	if _, err := plist.Unmarshal(raw, &doc); err != nil {
@@ -175,6 +190,10 @@ func openUDIF(src io.ReaderAt, size int64) (*udif, error) {
 			return nil, errors.New("UDIF block table without its mish header")
 		}
 		first, dataOff := be.Uint64(m[8:]), be.Uint64(m[24:])
+		count := be.Uint64(m[16:])
+		if first <= maxSectors && count != 0 && count <= maxSectors-first {
+			d.ranges = append(d.ranges, udifRange{int64(first * udifSector), int64(count * udifSector)})
+		}
 		n := uint64(be.Uint32(m[200:]))
 		if n > uint64(len(m)-udifMishHead)/udifChunkLen {
 			return nil, errors.New("UDIF block table cut short")

@@ -117,6 +117,11 @@ enum Device {
         return this == PHONE || this == PAD;
     }
 
+    /** Whether Android's Wi-Fi state feeds this guest's Wi-Fi UI (iOS wifid, macOS airportd). */
+    boolean wifiBridge() {
+        return ios() || this == MAC;
+    }
+
     /** The device tree's file name (the download keeps the base name). */
     String deviceTree() {
         return members[0].substring(members[0].lastIndexOf('/') + 1);
@@ -156,13 +161,10 @@ enum Device {
                 Math.min(w, h), Math.max(w, h));
     }
 
-    /** Target display metrics {widthPixels, heightPixels, densityDpi} for macOS. */
+    /** Display metrics {widthPixels, heightPixels, densityDpi} for a specific display (or resources fallback). */
     @SuppressWarnings("deprecation")
-    static int[] macTargetDisplayMetrics(Context c) {
+    private static int[] displayMetrics(Context c, android.view.Display disp) {
         android.util.DisplayMetrics dm = new android.util.DisplayMetrics();
-        android.hardware.display.DisplayManager dman = c.getSystemService(android.hardware.display.DisplayManager.class);
-        android.view.Display disp = MacExternalDisplay.pickBootDisplay(c);
-        if (disp == null && dman != null) disp = dman.getDisplay(android.view.Display.DEFAULT_DISPLAY);
         int rawW, rawH;
         if (disp != null) {
             disp.getRealMetrics(dm);
@@ -182,25 +184,59 @@ enum Device {
         return new int[] {rawW, rawH, dm.densityDpi};
     }
 
+    /** Target display metrics {widthPixels, heightPixels, densityDpi} for macOS. */
+    static int[] macTargetDisplayMetrics(Context c) {
+        android.hardware.display.DisplayManager dman = c.getSystemService(android.hardware.display.DisplayManager.class);
+        android.view.Display disp = MacExternalDisplay.pickBootDisplay(c);
+        if (disp == null && dman != null) disp = dman.getDisplay(android.view.Display.DEFAULT_DISPLAY);
+        return displayMetrics(c, disp);
+    }
+
+    /** Built-in display metrics {widthPixels, heightPixels, densityDpi} for local macOS Settings. */
+    static int[] macLocalDisplayMetrics(Context c) {
+        android.hardware.display.DisplayManager dman = c.getSystemService(android.hardware.display.DisplayManager.class);
+        android.view.Display disp = dman != null ? dman.getDisplay(android.view.Display.DEFAULT_DISPLAY) : null;
+        return displayMetrics(c, disp);
+    }
+
+    /** Optional max width cap for the local macOS display (0 = Auto / up to 2560 px). */
+    enum MacResolutionCap {
+        AUTO(0),
+        W1920(1920),
+        W1600(1600),
+        W1440(1440),
+        W1280(1280);
+
+        private static final String PREF = "mac_local_max_width";
+        final int maxWidth;
+
+        MacResolutionCap(int maxWidth) {
+            this.maxWidth = maxWidth;
+        }
+
+        static MacResolutionCap fromMaxWidth(int maxWidth) {
+            for (MacResolutionCap cap : values()) if (cap.maxWidth == maxWidth) return cap;
+            return AUTO;
+        }
+
+        static MacResolutionCap current(Context c) {
+            String saved = c.getSharedPreferences("panel", Context.MODE_PRIVATE).getString(PREF, AUTO.name());
+            try { return valueOf(saved); }
+            catch (IllegalArgumentException e) { return AUTO; }
+        }
+
+        void save(Context c) {
+            c.getSharedPreferences("panel", Context.MODE_PRIVATE).edit().putString(PREF, name()).apply();
+        }
+    }
+
     /** Landscape display geometry (w, h, ppi) for macOS matching this Android screen's aspect ratio. */
     static int[] macPanelGeometry(Context c) {
-        int[] dm = macTargetDisplayMetrics(c);
-        MacDesktop.Config cfg = MacDesktopPrefs.load(c);
-        if (cfg.enabled) {
-            return MacDesktop.resolveGeometry(cfg, dm[0], dm[1], dm[2]);
-        }
-        int w = Math.max(dm[0], dm[1]);
-        int h = Math.min(dm[0], dm[1]);
-        if (w < 1280 || h < 720) { w = 1920; h = 1080; }
-        // Cap width at 2560 while keeping even dimensions and aspect ratio.
-        if (w > 2560) {
-            h = Math.round(h * (2560f / w));
-            w = 2560;
-        }
-        w &= ~1;
-        h &= ~1;
-        int ppi = dm[2] >= 120 && dm[2] <= 1000 ? dm[2] : 416;
-        return new int[] {w, h, ppi};
+        android.view.Display external = MacExternalDisplay.pickBootDisplay(c);
+        int[] dm = external != null ? displayMetrics(c, external) : macLocalDisplayMetrics(c);
+        return MacDesktop.resolvePanelGeometry(
+                MacDesktopPrefs.load(c), external != null, MacResolutionCap.current(c).maxWidth,
+                dm[0], dm[1], dm[2]);
     }
 
     /**

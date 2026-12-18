@@ -1,0 +1,25 @@
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<resources>
+    <string name="nav_wifi">إعدادات Wi-Fi</string>
+    <string name="nav_location">إعدادات الموقع</string>
+    <string name="nav_switch">تبديل النظام</string>
+    <string name="nav_restart">اضغط مطولًا لإعادة تشغيل iOS</string>
+    <string name="nav_unavailable">الاختصار غير متاح</string>
+    <string name="nav_control">مركز التحكم</string>
+    <string name="nav_offline">غير متصل</string>
+    <string name="nav_mobile">بيانات خلوية</string>
+    <string name="nav_ethernet">إيثرنت</string>
+    <string name="nav_network">الشبكة</string>
+    <string name="nav_online">متصل</string>
+    <string name="nav_limited">غير متحقَّق منه</string>
+    <string name="nav_enable_assist">تفعيل AssistiveTouch في iOS</string>
+    <string name="nav_control_hint">انقر لفتح مركز التحكم، واضغط مطولًا لفتح مركز الإشعارات</string>
+    <string name="nav_title">إجراءات سريعة للنظام الضيف</string>
+    <string name="nav_detail">AssistiveTouch وWi-Fi والموقع وعناصر التحكم في النظام الضيف</string>
+    <string name="nav_button">زر الإجراءات السريعة العائم</string>
+    <string name="nav_button_detail">انقر لفتح الإجراءات السريعة للنظام الضيف. اضغط مطولًا للانتقال إلى الشاشة الرئيسية في iOS. اسحب لتحريك الزر.</string>
+    <string name="nav_confirm_restart">إعادة تشغيل نظام iOS الضيف الحالي؟</string>
+    <string name="nav_back">رجوع</string>
+    <string name="nav_switcher">مبدّل التطبيقات</string>
+    <string name="nav_output">مخرج الوسائط في Android</string>
+</resources>

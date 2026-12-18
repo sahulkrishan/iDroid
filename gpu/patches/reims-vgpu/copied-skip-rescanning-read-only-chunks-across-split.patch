@@ -1,0 +1,483 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: weishu <twsxtd@gmail.com>
+Date: Thu, 17 Dec 2026 13:20:09 +0800
+Subject: [PATCH] copied: skip rescanning read-only chunks across split parts
+ of one command buffer
+
+When cmdbuf decoding splits a guest command buffer into multiple parts
+(RtCommandBuffer::next_part), each part independently ran copy_in over
+shared vertex/uniform slabs, re-comparing the same unchanged 4 KiB read-only
+chunks 2-3x per frame.
+
+Share a PartSynced chunk map across parts created by next_part(). Pure
+read-only Kind::Merges chunks synced by an earlier part are subtracted
+before comparing in subsequent parts of the same guest command buffer.
+Clear the cache on encodeWaitForEvent:value:, and evict any copy written by
+a later part or updated via take_named (didModifyRange).
+
+Upstream-Status: Pending
+Signed-off-by: weishu <twsxtd@gmail.com>
+---
+ .../src/rt_platform/command.rs                |  16 +-
+ .../src/rt_platform/copied.rs                 | 346 +++++++++++++++++-
+ 2 files changed, 357 insertions(+), 5 deletions(-)
+
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/command.rs b/crates/reims-vgpu-vulkan/src/rt_platform/command.rs
+index 697b9d98c1f9590e9e76181b5ef4eebe1f36e3bb..37bfab434ecee67fb3a30901102ea4e0a955cf84 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/command.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/command.rs
+@@ -598,6 +598,9 @@ pub struct RtCommandBuffer {
+     /// Whether its commit is a cut's (`split`, `commit_part`), its part not its command buffer's
+     /// last.
+     cut: AtomicBool,
++    /// Pure read-only [`Kind::Merges`] chunks already synced by earlier committed parts of the
++    /// same guest command buffer, shared across [`Self::next_part`] and cleared on event waits.
++    part_synced: super::copied::PartSynced,
+ }
+ 
+ /// A command buffer's error as Metal's (the module's docs, "What a completed handler learns"):
+@@ -931,6 +934,7 @@ impl RtCommandBuffer {
+             resets,
+             parts: Arc::default(),
+             cut: AtomicBool::new(false),
++            part_synced: super::copied::PartSynced::default(),
+         }
+     }
+ 
+@@ -1029,6 +1033,7 @@ impl RtCommandBuffer {
+                     RtCommandBuffer::new(made, self.queue.clone(), self.device.clone_ref());
+                 part.resets = self.resets;
+                 part.parts = Arc::clone(&self.parts);
++                part.part_synced = self.part_synced.clone();
+                 if let Some(escapes) = self.escapes.get() {
+                     let _ = part.escapes.set(escapes.clone());
+                 }
+@@ -1506,7 +1511,11 @@ impl CommandBuffer<RtPlatform> for RtObj<RtCommandBuffer> {
+                     settles,
+                 ))?;
+                 super::copied::declare(&self.rt, &escaped, writes_unbound)?;
+-                super::copied::copy_in(&copies);
++                super::copied::copy_in_part(
++                    &copies,
++                    &self.part_synced,
++                    self.cut.load(Ordering::Relaxed),
++                );
+                 self.kept.takes().take(&self.device);
+                 // Not complete until its first completed handler runs, which a refusal never runs.
+                 let loss = &self.failure.loss;
+@@ -1655,7 +1664,10 @@ impl CommandBuffer<RtPlatform> for RtObj<RtCommandBuffer> {
+             let sel = "encodeWaitForEvent:value:";
+             if let Some(event) = rt_event(sel, event) {
+                 match self.rt.encode_wait_for_event(event, value) {
+-                    Ok(()) => trace_event_op("evwait", &self.rt, event, value),
++                    Ok(()) => {
++                        self.part_synced.clear();
++                        trace_event_op("evwait", &self.rt, event, value);
++                    }
+                     Err(error) => {
+                         rt_refused(sel, &error);
+                     }
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs b/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs
+index 663917a2fd52a32632721cd9ed9fbc5d7e2dcbf2..442f06152b9d545025296b9c45ed9b0b55cb4a07 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs
+@@ -789,6 +789,8 @@ pub(super) struct CopyUse {
+     /// noted, each once: the ranges each holds pending join `reads` at the commit
+     /// ([`take_named`]; the module's docs, "Named to a device copy").
+     named: Vec<Arc<Pending>>,
++    /// Whether [`take_named`] added explicit `didModifyRange` chunks for this commit.
++    had_named: bool,
+ }
+ 
+ impl CopyUse {
+@@ -882,6 +884,154 @@ impl Ranges {
+             None
+         })
+     }
++
++    /// Merges chunk ranges in `other` into `self` without widening to [`Self::All`] on overflow.
++    ///
++    /// Unlike [`Self::add_chunks`], which conservatively widens to `All` when selecting chunks to
++    /// synchronize, cached *already-synchronized* coverage must never claim unsynchronized gaps
++    /// as synced. If the coalesced union exceeds [`MAX_RANGES`], only the first [`MAX_RANGES`]
++    /// verified runs are retained; any dropped runs safely re-compare on a later part.
++    fn merge_exact(&mut self, other: &Self) {
++        match (&mut *self, other) {
++            (Self::All, _) => {}
++            (_, Self::All) => *self = Self::All,
++            (Self::Known(existing), Self::Known(added)) => {
++                if added.is_empty() {
++                    return;
++                }
++                let mut merged: Vec<Range<usize>> =
++                    Vec::with_capacity((existing.len() + added.len()).min(MAX_RANGES));
++                let mut a = existing.iter().peekable();
++                let mut b = added.iter().peekable();
++                while let Some(next) = match (a.peek(), b.peek()) {
++                    (Some(x), Some(y)) if x.start <= y.start => a.next(),
++                    (_, Some(_)) => b.next(),
++                    _ => a.next(),
++                } {
++                    if let Some(last) = merged.last_mut()
++                        && next.start <= last.end
++                    {
++                        last.end = last.end.max(next.end);
++                    } else if merged.len() < MAX_RANGES {
++                        merged.push(next.clone());
++                    } else {
++                        break;
++                    }
++                }
++                *existing = merged;
++            }
++        }
++    }
++}
++
++/// Subtracts sorted disjoint chunk ranges `covered` from `runs`, yielding only uncovered runs.
++fn subtract_chunks(
++    runs: impl Iterator<Item = Range<usize>>,
++    covered: &Ranges,
++) -> Vec<Range<usize>> {
++    let Ranges::Known(done) = covered else {
++        return Vec::new();
++    };
++    if done.is_empty() {
++        return runs.collect();
++    }
++    let mut out = Vec::new();
++    let mut i = 0;
++    for run in runs {
++        let mut cur = run.start;
++        while i < done.len() && done[i].end <= cur {
++            i += 1;
++        }
++        let mut j = i;
++        while cur < run.end && j < done.len() && done[j].start < run.end {
++            if done[j].start > cur {
++                out.push(cur..done[j].start);
++            }
++            cur = cur.max(done[j].end);
++            j += 1;
++        }
++        if cur < run.end {
++            out.push(cur..run.end);
++        }
++    }
++    out
++}
++
++/// Pure read-only [`Kind::Merges`] chunks already synced by earlier committed parts of the same
++/// guest command buffer (`RtCommandBuffer::next_part`).
++///
++/// Guest CPU writes before `commit` are already visible once part 1 syncs a read-only chunk;
++/// subsequent parts of the same guest command buffer skip re-comparing those chunks unless an
++/// `encodeWaitForEvent` clears this cache, a later part writes the copy, or `take_named` imports
++/// explicit `didModifyRange` chunks.
++type SyncedEntry = (Weak<Copied>, Ranges);
++
++#[derive(Clone, Default)]
++pub(super) struct PartSynced {
++    any: Arc<AtomicBool>,
++    entries: Arc<Mutex<Vec<SyncedEntry>>>,
++}
++
++impl PartSynced {
++    /// Whether any earlier part has recorded synced chunks.
++    fn is_empty(&self) -> bool {
++        !self.any.load(Ordering::Acquire)
++    }
++
++    /// Clears all cached chunks (e.g. on `encodeWaitForEvent:value:`, which can publish new guest
++    /// CPU writes mid-command-buffer).
++    pub(super) fn clear(&self) {
++        if self.is_empty() {
++            return;
++        }
++        self.entries.lock().clear();
++        self.any.store(false, Ordering::Release);
++    }
++
++    fn lookup(&self, copied: &Arc<Copied>) -> Option<Ranges> {
++        if self.is_empty() {
++            return None;
++        }
++        let ptr = Arc::as_ptr(copied);
++        let entries = self.entries.lock();
++        entries
++            .iter()
++            .find(|(weak, _)| weak.strong_count() > 0 && Weak::as_ptr(weak) == ptr)
++            .map(|(_, ranges)| ranges.clone())
++    }
++
++    fn remove(&self, copied: &Arc<Copied>) {
++        if self.is_empty() {
++            return;
++        }
++        let ptr = Arc::as_ptr(copied);
++        let mut entries = self.entries.lock();
++        entries.retain(|(weak, _)| weak.strong_count() > 0 && Weak::as_ptr(weak) != ptr);
++        if entries.is_empty() {
++            self.any.store(false, Ordering::Release);
++        }
++    }
++
++    fn record(&self, copied: &Arc<Copied>, reads: &Ranges, writes: &Ranges) {
++        if reads.is_empty() && writes.is_empty() {
++            return;
++        }
++        let ptr = Arc::as_ptr(copied);
++        let mut entries = self.entries.lock();
++        if let Some((_, ranges)) = entries
++            .iter_mut()
++            .find(|(weak, _)| weak.strong_count() > 0 && Weak::as_ptr(weak) == ptr)
++        {
++            ranges.merge_exact(reads);
++            ranges.merge_exact(writes);
++        } else {
++            let mut ranges = Ranges::EMPTY;
++            ranges.merge_exact(reads);
++            ranges.merge_exact(writes);
++            entries.push((Arc::downgrade(copied), ranges));
++            self.any.store(true, Ordering::Release);
++        }
++    }
+ }
+ 
+ /// The copies a command buffer uses, each once, with the ranges it can read or write ("Synced
+@@ -918,6 +1068,7 @@ impl Used {
+                     writes: Ranges::EMPTY,
+                     writes_live: true,
+                     named: Vec::new(),
++                    had_named: false,
+                 };
+                 note(&mut use_);
+                 if !use_.reads.is_empty() || !use_.writes.is_empty() || !use_.named.is_empty() {
+@@ -1238,13 +1389,26 @@ static STORE_OUT_SAID: AtomicBool = AtomicBool::new(false);
+ /// its uses reach or the whole of the pages ("Writes dropped"), gives each chunk a use that can
+ /// write it reaches its base where it has none ("The base"), and counts them: at its commit,
+ /// before rt is handed it. Nothing where it uses none.
++#[cfg(test)]
+ pub(super) fn copy_in(copies: &[CopyUse]) {
+-    sync_in(copies, true);
++    sync_in_part(copies, true, None, false);
++}
++
++/// [`copy_in`] for one part of a guest command buffer, reusing read-only [`Kind::Merges`] chunks
++/// already synced by earlier parts in `synced` and recording newly synced read-only chunks when
++/// `record` is true (more parts may follow).
++pub(super) fn copy_in_part(copies: &[CopyUse], synced: &PartSynced, record: bool) {
++    let active = (record || !synced.is_empty()).then_some(synced);
++    sync_in_part(copies, true, active, record);
+ }
+ 
+ /// [`copy_in`] at a commit (`commit`), counted as one, or before a write of the CPU's through rt
+ /// ([`before_cpu_write`]), counted as a commit's copy in is, as no commit.
+ fn sync_in(copies: &[CopyUse], commit: bool) {
++    sync_in_part(copies, commit, None, false);
++}
++
++fn sync_in_part(copies: &[CopyUse], commit: bool, part_synced: Option<&PartSynced>, record: bool) {
+     if copies.is_empty() {
+         return;
+     }
+@@ -1275,9 +1439,42 @@ fn sync_in(copies: &[CopyUse], commit: bool) {
+         let at = clock.now_mono();
+         // A write needs the pre-submit CPU bytes in the base too. Otherwise merge_back
+         // would see those bytes as CPU writes made during the submission.
+-        let chunks = u.reads.chunks(&u.writes, u.copied.len);
+         let writes = u.is_written().then_some(&u.writes);
+-        let copied_in = u.copied.copy_in_use(chunks, writes);
++        let copied_in = if u.copied.kind == Kind::Merges {
++            if let Some(part) = part_synced {
++                if u.is_written() || u.had_named {
++                    part.remove(&u.copied);
++                    u.copied
++                        .copy_in_use(u.reads.chunks(&u.writes, u.copied.len), writes)
++                } else if let Some(already) = part.lookup(&u.copied) {
++                    let missing =
++                        subtract_chunks(u.reads.chunks(&u.writes, u.copied.len), &already);
++                    if missing.is_empty() {
++                        (0, 0)
++                    } else {
++                        let res = u.copied.copy_in_use(missing.into_iter(), None);
++                        if record {
++                            part.record(&u.copied, &u.reads, &u.writes);
++                        }
++                        res
++                    }
++                } else {
++                    let res = u
++                        .copied
++                        .copy_in_use(u.reads.chunks(&u.writes, u.copied.len), None);
++                    if record {
++                        part.record(&u.copied, &u.reads, &u.writes);
++                    }
++                    res
++                }
++            } else {
++                u.copied
++                    .copy_in_use(u.reads.chunks(&u.writes, u.copied.len), writes)
++            }
++        } else {
++            u.copied
++                .copy_in_use(u.reads.chunks(&u.writes, u.copied.len), writes)
++        };
+         tally.note(&u.copied, copied_in, (&clock, at));
+     }
+     tally.count(commit);
+@@ -1470,6 +1667,7 @@ pub(super) fn take_named(copies: &mut [CopyUse]) -> Taken {
+             for run in list {
+                 u.reads.add_chunks(run.clone());
+             }
++            u.had_named = true;
+             taken.push((pending, ranges));
+         }
+     }
+@@ -3562,4 +3760,146 @@ mod tests {
+         );
+         Ok(())
+     }
++
++    #[test]
++    fn part_synced_skips_already_synced_readonly_chunks_and_clears_on_wait_or_write()
++    -> Result<(), &'static str> {
++        let len = 4 * CHUNK;
++        let mut pages = chunks(4);
++        let home = NonNull::new(pages.as_mut_ptr().cast::<u8>()).ok_or("pages")?;
++        // SAFETY: `pages` outlives `copied`.
++        let copied = Arc::new(unsafe { copy_of(home, len, Kind::Merges) }.ok_or("copy")?);
++        let synced = PartSynced::default();
++
++        // Part 1 reads chunks 0..2 with record=true (cut part).
++        // SAFETY: byte 0 is inside chunk 0.
++        unsafe { home.as_ptr().write(0x11) };
++        let used = Used::default();
++        used.add_ranges(&copied, false, 0, std::iter::once(0..(2 * CHUNK).to_u64()));
++        let uses = used.take();
++        copy_in_part(&uses, &synced, true);
++        // SAFETY: chunk 0 is inside `copied.copy`.
++        assert_eq!(unsafe { copied.copy.as_ptr().read() }, 0x11);
++
++        // Mutate chunk 0 (already synced in Part 1) and chunk 2 (new in Part 2).
++        // Part 2 reading chunks 0..3 must skip re-scanning chunk 0..2 and only sync chunk 2.
++        // SAFETY: bytes 0 and 2*CHUNK lie inside `pages`.
++        unsafe {
++            home.as_ptr().write(0x22);
++            home.as_ptr().add(2 * CHUNK).write(0x33);
++        }
++        let used = Used::default();
++        used.add_ranges(&copied, false, 0, std::iter::once(0..(3 * CHUNK).to_u64()));
++        let uses = used.take();
++        copy_in_part(&uses, &synced, true);
++        // SAFETY: chunks 0 and 2 lie inside `copied.copy`.
++        assert_eq!(
++            unsafe { copied.copy.as_ptr().read() },
++            0x11,
++            "already-synced read-only chunk 0 is skipped on Part 2"
++        );
++        assert_eq!(
++            unsafe { copied.copy.as_ptr().add(2 * CHUNK).read() },
++            0x33,
++            "newly reached chunk 2 is synced on Part 2"
++        );
++
++        // Clearing on `encodeWaitForEvent` forces Part 3 to re-scan chunk 0.
++        synced.clear();
++        let used = Used::default();
++        used.add_ranges(&copied, false, 0, std::iter::once(0..CHUNK.to_u64()));
++        let uses = used.take();
++        copy_in_part(&uses, &synced, true);
++        // SAFETY: chunk 0 lies inside `copied.copy`.
++        assert_eq!(
++            unsafe { copied.copy.as_ptr().read() },
++            0x22,
++            "event wait clears PartSynced so new CPU writes are observed"
++        );
++
++        // A writable use on Part 4 is never skipped, creates its base, and evicts the copy.
++        // SAFETY: byte 0 lies inside `pages`.
++        unsafe { home.as_ptr().write(0x44) };
++        let used = Used::default();
++        used.add_ranges(&copied, true, 0, std::iter::once(0..CHUNK.to_u64()));
++        let uses = used.take();
++        copy_in_part(&uses, &synced, false);
++        // SAFETY: chunk 0 lies inside `copied.copy`.
++        assert_eq!(unsafe { copied.copy.as_ptr().read() }, 0x44);
++        assert_eq!(copied.base_bytes(), CHUNK.to_u64());
++        assert!(synced.lookup(&copied).is_none());
++        Ok(())
++    }
++
++    #[test]
++    fn part_synced_overflow_never_marks_gap_chunks_as_synced() -> Result<(), &'static str> {
++        // Two parts each read 40 disjoint even chunks (80 > MAX_RANGES = 64). Merging their
++        // cached coverage must stay exact rather than widening to Ranges::All, so untouched odd
++        // gap chunks are still synchronized when a later part reads them.
++        const TOTAL_CHUNKS: usize = 160;
++        let len = TOTAL_CHUNKS * CHUNK;
++        let mut pages = chunks(TOTAL_CHUNKS);
++        let home = NonNull::new(pages.as_mut_ptr().cast::<u8>()).ok_or("pages")?;
++        // SAFETY: `pages` outlives `copied`.
++        let copied = Arc::new(unsafe { copy_of(home, len, Kind::Merges) }.ok_or("copy")?);
++        let synced = PartSynced::default();
++
++        // Part 1 reads 40 disjoint even chunks: 0, 2, ..., 78.
++        let used = Used::default();
++        let part1 = (0..40).map(|i| {
++            let start = (2 * i * CHUNK).to_u64();
++            start..start + CHUNK.to_u64()
++        });
++        used.add_ranges(&copied, false, 0, part1);
++        copy_in_part(&used.take(), &synced, true);
++
++        // Part 2 reads 40 more disjoint even chunks: 80, 82, ..., 158.
++        let used = Used::default();
++        let part2 = (40..80).map(|i| {
++            let start = (2 * i * CHUNK).to_u64();
++            start..start + CHUNK.to_u64()
++        });
++        used.add_ranges(&copied, false, 0, part2);
++        copy_in_part(&used.take(), &synced, true);
++
++        // Cached coverage must stay bounded and never widen to All.
++        match synced.lookup(&copied) {
++            Some(Ranges::Known(runs)) => assert_eq!(runs.len(), MAX_RANGES),
++            other => panic!("expected bounded Ranges::Known, got {other:?}"),
++        }
++
++        // Write into untouched odd gap chunks (both inside and beyond the retained prefix)
++        // and verify Part 3 synchronizes them into `copied.copy`.
++        let early_gap = CHUNK;
++        let late_gap = 159 * CHUNK;
++        // SAFETY: `early_gap` and `late_gap` lie inside `pages`.
++        unsafe {
++            home.as_ptr().add(early_gap).write(0x5a);
++            home.as_ptr().add(late_gap).write(0xa5);
++        }
++        let used = Used::default();
++        used.add_ranges(
++            &copied,
++            false,
++            0,
++            [
++                early_gap.to_u64()..(early_gap + CHUNK).to_u64(),
++                late_gap.to_u64()..(late_gap + CHUNK).to_u64(),
++            ]
++            .into_iter(),
++        );
++        copy_in_part(&used.take(), &synced, false);
++        // SAFETY: `early_gap` and `late_gap` lie inside `copied.copy`.
++        assert_eq!(
++            unsafe { copied.copy.as_ptr().add(early_gap).read() },
++            0x5a,
++            "untouched early gap chunk must still be synced after cache overflow"
++        );
++        assert_eq!(
++            unsafe { copied.copy.as_ptr().add(late_gap).read() },
++            0xa5,
++            "untouched late gap chunk must still be synced after cache overflow"
++        );
++        Ok(())
++    }
+ }

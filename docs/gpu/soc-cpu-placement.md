@@ -20,22 +20,46 @@ A frame crosses the host in stages, each on a thread that wakes for it:
 | `m2v-submit`, `m2v-complete` | the library's submissions and their completions |
 | `gpu-service` | the host's own service thread (the accelerator's interrupt work) |
 | `display-link` | the display relay's |
+| `rvg-control`, `rvg-refresh`, `rvg-ring0-*`, `rvg-queue`, `rvg-lane`, `rvg-helper`, `rvg-surfaces-*` | the vGPU workers, including numbered queues and lanes |
+| `ImageReader-*` | the `AImageReader` display output listener thread |
+| `mali-event-hand` | the Arm Mali CSF driver event handler thread (truncated from `mali-event-handler`) |
+| `gpu-client-*` | the host threads serving guest requests |
 
-The library's background shader compile pool shares the window thread's prefix
-(`reims-vgpu.grap…`), so the names are matched as a list, not as a prefix of the process.
-A frame's threads are placed:
+The host matches specific thread names because the background shader compile pool shares
+the window thread's prefix, and `mali-event-hand` must be matched by name because
+`libGLES_mali.so` spawns it internally during `vkCreateDevice` with no Vulkan API exposing
+driver TIDs, alongside background threads like `mali-utility-wo` and `mali-mem-purge` that
+must stay unboosted. In capped ADPF hint sessions, `ImageReader-*` and `mali-event-hand` sit
+in the vGPU tier below `reims-vgpu.wind` and the four core frame threads (`m2v-submit`,
+`m2v-complete`, `gpu-service`, `display-link`) so early TIDs cannot evict them. The host
+scans for frame threads during startup and on successful `QueueCreate` calls. The service
+and client threads also place themselves directly when they start, even during the cooldown.
 
-- once as the host starts, after the device is up (`perf_.apply_placement()` in `start`, which
-  runs once, before the listener accepts its first connection);
-- once for `gpu-service`, as that thread starts: it is placed directly after the rename,
-  independent of the scan's 500 ms wait, so a startup scan that saw the thread before it was named
-  cannot leave it unplaced;
-- and then on every `QueueCreate` that succeeds, which bursts when the guest's renderer starts.
+Ring and lane workers can retire after idle time and be replaced while the same queue
+stays open. The present thread signals a nonblocking eventfd and the listener scans
+for replacements. With frames at most 50 ms apart, the host requests a scan every
+500 ms. At lower rates it requests one every two seconds when the measured time from
+swap to draw exceeds half the frame interval and is less than one second. This also
+works with performance hints disabled. Cheap idle updates leave the listener asleep.
+If eventfd creation fails, the presenting thread performs the scheduled scans.
 
-The scan over `/proc/self/task` is what costs: a phone takes a few milliseconds to walk it, and
-a burst of queue creations would pay that per queue for the same answer. So a full scan waits
-500 ms after the last, the first always scans, and a thread that has taken the placement is not
-asked again unless its TID now names a different thread.
+Walking `/proc/self/task` can take a few milliseconds. The host leaves at least 500 ms
+between scans unless the allowed CPUs change. A throttled or concurrent request stays
+pending until the next eligible present, even at idle. Each scan checks worker IDs,
+names and affinity masks so it can repair placement after Android resets a cpuset.
+
+The frame hint starts with a live thread list. When the listener is available, later
+reports reuse IDs and names from placement scans. The hint accepts a snapshot at most
+500 ms old and refreshes membership at most once every two seconds. The first frame
+after a pause can report on the existing session while the listener collects a fresh
+list. With no eventfd the hint keeps its own periodic scan. If background workers
+change but the same 32 threads make the cut, the session stays as it is.
+
+On a Xiaomi 15, the idle Home Screen still produced a picture about every 100 ms. These
+updates leave the listener asleep. They also keep the frame hint from seeing a 250 ms
+gap. After more than 250 ms of sparse updates that each took at most half their interval
+to draw, the first interval of 50 ms or less requests the same headroom as a resume
+after a full pause. The log continues to record the measured duration.
 
 ## Reading the clusters
 
@@ -54,15 +78,30 @@ cluster). Two things about that reading decide whether a placement happens at al
   CPU goes offline. A symmetric CPU has no P set, and neither has a CPU whose one faster cluster
   is offline.
 
-The thresholds come from the speeds alone, once the clusters that may run are known:
+The thresholds come from the full hardware `cpufreq` policies first, before intersecting the
+resulting performance-core set with the CPUs that may run (`allowed`):
 
 | Condition | Reading |
 | --- | --- |
-| one cluster may run | no big.LITTLE: a thread runs as fast wherever the kernel puts it |
-| the top speed is within a tenth of the slowest | a symmetric CPU (a tenth is the widest spread one cluster's own turbo bins have) |
-| a cluster within a twentieth of the slowest | an efficiency cluster, left to the guest's own work |
-| the rest | the performance cores, and where the frame threads are pinned |
-| fewer than four of them | no pin: the stages wake together, and a set of two or three has them wait for each other |
+| one hardware cluster (or only efficiency CPUs allowed) | no big.LITTLE: a thread runs as fast wherever the kernel puts it |
+| the hardware top speed is within a tenth of the hardware slowest | a symmetric CPU (a tenth is the widest spread one cluster's own turbo bins have) |
+| a hardware cluster within a twentieth of the hardware slowest | an efficiency cluster, left to the guest's own work |
+| the remaining hardware clusters, intersected with `allowed` | the performance cores, and where the frame threads are pinned |
+| fewer than four hardware performance cores | no pin: chips built with only two or three performance cores (such as 2P+6E or 3P+5E) stay unpinned |
+| fewer than three live performance cores in `allowed` | no pin: on a 4+-P-core SoC, one excluded or offline prime core still leaves three live P cores to pin onto, while narrowing further to two or fewer unpins frame threads to avoid oversubscribing them |
+
+Classifying efficiency clusters and checking the four-core hardware floor against the full
+hardware topology prevents both a narrowed Android cpuset (excluding efficiency cores) and a
+single excluded or hotplugged-offline prime core on a 4-P-core SoC (such as a `1+3+4` MediaTek
+MT6991) from disabling pinning. Because Linux returns `-EBUSY` on `cpuinfo_max_freq` when the
+sole CPU of a single-CPU policy (such as a prime core) is hotplugged offline, `GpuPerf` retains
+and merges observed `cpufreq` policies across replans so a prime policy seen while online stays
+in the known hardware topology; a policy already offline before startup cannot be observed from
+sysfs until that CPU comes online. `GpuPerf` also re-evaluates `Cpus_allowed_list` and
+`/sys/devices/system/cpu/online` dynamically rather than latching a single startup plan, clearing
+cached placement state, unpinning previously pinned frame threads if the live P set drops below
+three, and repairing affinity masks whenever the allowed CPU set changes or a thread's affinity
+drifts after a background-to-foreground cpuset reset.
 
 ## What a Snapdragon 8s Gen 4 says
 
@@ -81,14 +120,37 @@ gpu-host: the CPU placement: the P set is 6 of the 8 CPUs that may run (2035 to 
 the frame threads get nice -8 on cpu 0-5
 ```
 
-with the 2.02 GHz cluster offline (Android sometimes narrows an app's cpuset, and the two
-slowest cores are the first to go) the 2.8 GHz cluster becomes the slowest that may run, and
-the P set is the four cores above it:
+With the 2.02 GHz cluster excluded by Android's cpuset (`0-5` allowed), full-topology
+classification still identifies the 2.035 GHz cluster as the efficiency tier and keeps all six
+performance cores (`0-5`):
 
 ```
-gpu-host: the CPU placement: the P set is 4 of the 6 CPUs that may run (2800 to 3210 MHz);
-the frame threads get nice -8 on cpu 0-3
+gpu-host: the CPU placement: the P set is 6 of the 6 CPUs that may run (2035 to 3210 MHz);
+the frame threads get nice -8 on cpu 0-5
 ```
+
+## What an Exynos 2400e says
+
+Samsung's Exynos 2400e (`s5e9945`, e.g. Galaxy S24 FE / SM-S731N) has ten cores across four
+`cpufreq` policies: four Cortex-A520 efficiency cores at 1.959 GHz (`0-3`), three Cortex-A720 at
+2.592 GHz (`4-6`), two Cortex-A720 at 2.900 GHz (`7-8`), and one Cortex-X4 prime core at
+3.110 GHz (`9`; 3.207 GHz on Exynos 2400).
+
+With all ten cores allowed, the four 1.959 GHz A520s are classified as the efficiency cluster and
+the six faster cores (`4-9`) form the P set:
+
+```
+gpu-host: the CPU placement: the P set is 6 of the 10 CPUs that may run (1959 to 3110 MHz);
+the frame threads get nice -8 on cpu 4-9
+```
+
+When Android narrows the foreground cpuset to exclude the four 1.959 GHz cores (`4-9` allowed),
+classifying against the full hardware policies keeps all six performance cores (`4-9`) instead of
+reclassifying the three 2.592 GHz A720s as efficiency cores (which would drop the mid-tier A720s
+and shrink the observed P set to just three cores `7-9`, below the four-core hardware floor). If
+Android temporarily cages the process to the background cpuset (`0-3`), pinning pauses and
+automatically resumes, repairing every frame thread's affinity mask as soon as the foreground
+cpuset is restored.
 
 The test's arrangement names each cluster's CPUs low to high, with the prime core on CPU 0, so
 the numbers above are the CPUs of that arrangement. A phone may name them otherwise, and the
@@ -102,7 +164,8 @@ The placement is logged whether or not it happens, so a run says which case it i
 - `the CPU placement: the P set is …` — the placement, with the CPUs and the speed range.
 - `the CPU placement: none (…)` — no placement, and the reason in the same line: no `cpufreq`
   policy to read at all (a virtual CPU, a container, a kernel without cpufreq), no cluster that
-  may run in this app's cpuset, one cluster, a symmetric CPU, or a P set under four.
+  may run in this app's cpuset, one cluster, a symmetric CPU, a hardware P set under four, or a
+  live P set under three.
 - `the CPU placement: the affinity for <comm> (<errno>) on tid <n> was refused; the next scan
   tries it again` — the pin was refused (a narrowed cpuset, `EINVAL`), retried at each scan.
 - `the CPU placement: the render priority for <comm> (<errno>) on tid <n> was refused; the next

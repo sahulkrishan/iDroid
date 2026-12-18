@@ -6,6 +6,7 @@
 #include <stdio.h>
 #include <sys/event.h>
 #include <sys/sysctl.h>
+#include <unistd.h>
 #include <sys/time.h>
 
 static volatile sig_atomic_t alarm_fired;
@@ -48,6 +49,22 @@ int main(void) {
   if (kevent64(kq, &timer, 1, &fired, 1, 0, &limit) != 1 || fired.filter != EVFILT_TIMER ||
       fired.ident != timer.ident || (fired.flags & EV_ERROR) || mach_continuous_time() < deadline) {
     puts("continuous timer missed its delivery window");
+    return 1;
+  }
+
+  // Replace an expired timer before collecting its event. The old
+  // activation must not consume the replacement one-shot.
+  timer.flags = EV_ADD;
+  timer.fflags = NOTE_ABSOLUTE | NOTE_MACHTIME;
+  timer.data = 1;
+  if (kevent64(kq, &timer, 1, NULL, 0, 0, NULL)) return 1;
+  usleep(20000);
+  deadline = mach_absolute_time() + hz / 20;
+  timer.data = (int64_t)deadline;
+  if (kevent64(kq, &timer, 1, &fired, 1, 0, &limit) != 1 || fired.filter != EVFILT_TIMER ||
+      fired.ident != timer.ident || (fired.flags & EV_ERROR) || fired.data != 1 ||
+      mach_absolute_time() < deadline) {
+    puts("replacement timer fired early or was lost");
     return 1;
   }
 

@@ -1,7 +1,7 @@
-# Trying the experimental Android AVC and HEVC decoders
+# Trying the experimental Android video decoders
 
-The phone app can start a hardware decoder for H.264 or H.265 samples submitted to the
-guest's VideoToolbox service. An application continues to use AVPlayer. The
+The phone app can start a hardware decoder for samples submitted to
+the guest's VideoToolbox. An application continues to use AVPlayer. The
 guest still opens the file, parses the container, runs the playback clock and
 presents the pictures. Only compressed access units and decoded pixels cross
 the link. No new Android permissions or network listeners are needed.
@@ -28,6 +28,53 @@ run the [AVC decode-order test](order.md). On API 31+ the bridge asks for
 decode order only if the AVC component advertises the corresponding
 parameter. The guest retains the presentation clock. Components without
 that parameter can still buffer pictures until another sample arrives.
+
+## macOS video playback
+
+On the macOS 26B131 cache the app also accepts `--avc-decoder`,
+`--hevc-decoder`, `--vp9-decoder` and `--av1-decoder`. All are opt-in.
+The app checks the hardware component list before passing flags to the
+kernel. Software-only components such as Android's dav1d are excluded.
+Main 10 output needs Android 13+ and readable P010.
+
+macOS chooses a decoder in the client before starting a remote service.
+The first decompression session registers the requested factories in
+QuickTime Player, WebKit's GPU process, Photos and QuickLookUIService.
+WallpaperAerialsExtension only takes the HEVC path below. The bridge
+leaves file recognition and demuxing to the player. A player can reject
+an MP4 containing VP9 or AV1 before making any VideoToolbox call. Apps
+using a bundled decoder are unaffected.
+
+To check a boot, play a local movie with B frames in QuickTime, pause,
+resume and let it finish. Check `iDroidVideo` for the component, output
+dimensions and counts after closing the player. The `direct` count is
+the number of frames written into shared surfaces. A skipped preview
+replay can make this one lower than the number decoded. Measure displayed
+frames separately with the [panel tools](../../gpu/README.md).
+
+### Aerial
+
+`fwprep` normally seeds a static Sonoma Horizon wallpaper. Boot the Mac
+guest with `--hevc-decoder`, select the installed Golden Gate movie in the
+guest's screen saver picker and start its preview. Check `iDroidVideo`
+for the decoder name, output size and frame counts. For a baseline,
+repeat on a fresh boot without the flag, using the same original movie.
+
+For the system's high-rate, temporally scalable, SDR BT.709 HEVC movies,
+the wallpaper process requests a 30 Hz substream and can wait for each
+picture before submitting the next. The listener can read ahead from
+the same open movie in the system wallpaper directory. It checks the
+parameter sets and matches every requested access unit byte for byte
+before handing back a picture. A high-layer terminal IDR can still be
+needed as a reference for lower-layer RADL pictures. That reference uses
+a reserved timestamp and is never returned as a guest frame.
+
+This path decodes to video-range NV12. For a source large enough to
+cover both panel axes after a two-thirds reduction, the ARM64 display
+library scales the decoded image on its way to the guest pool. Ordinary
+video retains its original size. No alternate movie is stored. Check at
+least two complete loops, since the wallpaper player may open the next
+session before closing the first.
 
 ## Check Photos import
 
@@ -167,37 +214,87 @@ survive losing its Android codec.
 
 ## How it works and where it stops
 
-* The existing process-local probe observes decoder registration in
-  `videocodecd`. It substitutes the selected `avc1` and/or `hvc1` factories
-  and retires once all requested registrations match. The cache fingerprint,
-  executable mappings and expected factory address guard the version-specific
-  ABI. The registration
-  point and resolver are guest exports. The factory argument was observed at
-  registration. No on-disk firmware changes are made. Explicit debugger probes
-  and pokes take priority.
+* On iOS the existing process-local probe observes decoder registration in
+  `videocodecd`. For `avc1` it substitutes the selected factory in place. For
+  `hvc1` it redirects once into `avc::register_ios_hevc`, which keeps the
+  built-in `VCPHEVCDecoder` factory registered (so `ImageIO` / `CMPhoto` HEIC
+  still images, including monochrome alpha channels, fall back cleanly) and
+  registers `avc::create_hevc` alongside it at `VTRating` 500 for hardware
+  video playback. The probe retires once all requested registrations match. The
+  cache fingerprint, executable mappings and expected factory address guard the
+  version-specific ABI. The registration point and resolver are guest exports.
+  The factory argument was observed at registration. No on-disk firmware
+  changes are made. Explicit debugger probes and pokes take priority.
 * The factory uses the guest's CoreMedia object and VideoToolbox decoder
   interfaces (see [WebKit r268805](https://www.mail-archive.com/webkit-changes@lists.webkit.org/msg163548.html)).
   Missing symbols, an absent listener or a busy slot at creation leave the
   original factory in charge. A configuration or decoding failure after that
   point is returned to VideoToolbox. There is no seamless mid-stream fallback.
-* Both codecs share one same-UID client slot. The listener sends one byte,
-  `0x80` plus bit 0 for hardware AVC and bit 1 for hardware HEVC. The kernel
-  checks the requested codec before returning a descriptor. The legacy reply
+* The listener accepts one same-UID client on iOS and up to two on macOS.
+  It sends one byte, `0x80` plus capability bits 0–4 and 6 for AVC, HEVC, Aerial,
+  VP9, AV1 and the surface protocol respectively. The kernel checks the
+  requested capabilities before returning a descriptor. The legacy reply
   of `1`, an unknown version or a missing bit leaves the guest decoder in charge.
+  Only the wallpaper client sends `IHA0` after the capability byte. This
+  asks the listener to check the open movie and reserve a decoder. A
+  one-byte reply of 1 permits IHV2. Any other result leaves the guest
+  factory in charge. Ordinary clients send their header immediately,
+  without scanning open files or starting a second decoder.
   Subsequent wire integers are big-endian 32-bit words.
   The header gives magic, width, height and length-prefixed parameter sets.
   IAV1 carries SPS/PPS for AVC. IHV1 carries VPS/SPS/PPS for HEVC. Optional
-  prefix and suffix SEI entries in hvcC are skipped. The decoder replies with
-  0 for NV12 or 10 for P010 (HEVC only). Each request sends size, tag and
-  Annex B bytes. Zero size drains the decoder. Each reply has zero or more
+  prefix and suffix SEI entries in hvcC are skipped. IHV2 adds the panel
+  dimensions before the HEVC parameter sets. IVP9 and IAO1 carry a single
+  optional vpcC or av1C record. The decoder replies with 0 for NV12 or
+  10 for P010. IHV2 also returns the highest accepted temporal ID plus
+  one and the output dimensions. Each request sends size, tag and Annex B
+  bytes for AVC/HEVC or the original packet for VP9/AV1.
+  Zero size drains the decoder. Each reply has zero or more
   tagged pictures and a zero terminator. Tags tie reordered output to the
   correct guest frame tokens.
+* The high bit of the magic requests a per-picture choice after each tag.
+  Mode 0 streams pixels over the socket. Mode 1 passes a pipe read end
+  and the surface RAM descriptor with SCM_RIGHTS, then the start and UV
+  offsets. After validating the range, the listener claims the pipe's
+  single byte before writing. It closes the read end after copying both
+  planes and acknowledges over the socket. On timeout or cancellation the
+  kernel either reclaims the byte or waits for the writer's read end to
+  close before returning the locked buffer to the guest.
+  Mode 2 discards a decoded reference that needs no output buffer.
 * Fixed, even dimensions, 4:2:0, one set of parameters and four-byte NAL
-  lengths. AVC and HEVC Main use the guest's 420v pool. Ten-bit HEVC uses
-  x420. The link copies decoded pixels and supports an initial preview drain
-  and a fresh IDR or HEVC CRA after a seek. When restarting on a CRA, the
+  lengths for AVC/HEVC. Eight-bit output uses the guest's 420v pool,
+  ten-bit output uses x420. The link supports an initial preview drain
+  and a fresh IDR, HEVC CRA or VP9/AV1 sync sample after a seek. When restarting on a CRA, the
   decoder skips RASL pictures that may need earlier references. During
   continuous playback it preserves those pictures. The link does not retain
   an arbitrary GOP across drains. A pause over five minutes can end the
   connection. HDR, protected content, audio sync and compositor behavior
   are outside this test.
+
+## Check local MP3 playback
+
+For [#1641](https://github.com/tiann/iDroid/issues/1641), test compressed audio
+independently of video decoding, network access and the Android volume setting.
+This probe uses a four-second 440 Hz stereo fixture generated locally.
+
+```sh
+mkdir -p build/avc
+xcrun --sdk iphoneos clang -arch arm64e -miphoneos-version-min=17.0 -O2 -fobjc-arc \
+  spikes/avplayer/mp3.m -framework Foundation -framework AVFoundation -framework CoreMedia \
+  -o build/avc/mp3
+codesign -s - -f build/avc/mp3
+ffmpeg -f lavfi -i sine=frequency=440:sample_rate=44100:duration=4 -ac 2 \
+  -c:a libmp3lame -b:a 128k build/avc/tone.mp3
+```
+
+Use the same one-boot job as in [Exercise AVPlayer](#exercise-avplayer),
+substituting `/usr/local/bin/mp3` for the player and placing the sample at
+`/usr/local/tone.mp3`. Neither hardware decoder flag is needed. The test plays
+a tone, so mute the phone first if needed. Restore the original job cache
+and remove both test files afterwards.
+
+Look for `ok MP3` in the job's stdout. AVAudioFile must decode about 176400
+frames and 1760 cycles per channel. Separately, AVPlayer must advance and
+report the end of the same file near four seconds. A silent MP3 of the same
+duration should fail the cycle check. This does not check the physical speaker,
+the Files preview UI or streaming sites.

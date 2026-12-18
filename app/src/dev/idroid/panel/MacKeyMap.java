@@ -62,6 +62,43 @@ final class MacKeyMap {
         return usage >= HID_LCTRL && usage <= HID_RGUI;
     }
 
+    // Terminal can consume the UTF-16 halves of a supplementary character
+    // separately and silently drop them. Validate the entire commit first.
+    private static boolean canType(int c) {
+        return c == '\r' || c == '\n' || c == '\t' ||
+                (Character.isBmpCodePoint(c) && !Character.isSurrogate((char) c) && !Character.isISOControl(c));
+    }
+
+    // Unicode Hex Input has US key positions. Layout-specific keys (e.g.
+    // Cyrillic) and multi-character IME commits are never a single shortcut.
+    static boolean canTypeShortcut(CharSequence text) {
+        return text.length() == 1 && text.charAt(0) < 128 && charKey(text.charAt(0)) != 0;
+    }
+
+    static boolean canTypeText(CharSequence text) {
+        for (int i = 0; i < text.length(); i++)
+            if (!canType(text.charAt(i))) return false;
+        return true;
+    }
+
+    // Use the same path for all printable BMP characters to keep WebKit
+    // selection changes ordered. Positive usages are presses, negative releases.
+    static int[] textKeys(int c) {
+        if (!canType(c)) return null;
+        if (c == '\n' || c == '\r') return new int[]{HID_RETURN, -HID_RETURN};
+        if (c == '\t') return new int[]{HID_TAB, -HID_TAB};
+        int[] keys = new int[10];
+        int i = 0;
+        keys[i++] = HID_LALT;
+        for (int shift = 12; shift >= 0; shift -= 4) {
+            int usage = charKey(Character.forDigit((c >>> shift) & 15, 16));
+            keys[i++] = usage;
+            keys[i++] = -usage;
+        }
+        keys[i] = -HID_LALT;
+        return keys;
+    }
+
     static int swapAltCmdUsage(int usage) {
         switch (usage) {
             case HID_LALT: return HID_LGUI;

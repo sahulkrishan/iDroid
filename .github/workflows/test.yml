@@ -72,6 +72,7 @@ jobs:
       android: ${{ steps.filter.outputs.android }}
       bash32: ${{ steps.filter.outputs.bash32 }}
       gpu_perf: ${{ steps.filter.outputs.gpu_perf }}
+      host_py: ${{ steps.filter.outputs.host_py }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -79,7 +80,7 @@ jobs:
       - id: filter
         run: |
           all() {
-            for k in guest bench host fwprep scripts android bash32 gpu_perf; do
+            for k in guest bench host fwprep scripts android bash32 gpu_perf host_py; do
               echo "$k=true" >> "$GITHUB_OUTPUT"
             done
             echo "plan: all jobs enabled ($1)"
@@ -96,26 +97,32 @@ jobs:
             all "empty diff"
           fi
           guest=false; bench=false; host=false; fwprep=false
-          scripts=false; android=false; bash32=false; gpu_perf=false
+          scripts=false; android=false; bash32=false; gpu_perf=false; host_py=false
           while IFS= read -r f; do
             case "$f" in
               .github/workflows/test.yml) all "workflow changed" ;;
               kernel/*|CMakeLists.txt|scripts/build.sh)
                 guest=true; bench=true; host=true ;;
-              scripts/bench-compare.py|tests/guest/bench.c)
+              scripts/bench-compare.py)
+                guest=true; bench=true; host_py=true ;;
+              tests/guest/bench.c)
                 guest=true; bench=true ;;
               tools/fwprep/*|scripts/build-fwprep.sh)
                 fwprep=true; guest=true ;;
-              tests/guest/*|tests/abi/*|guest/panel/*|scripts/build-guest.sh|scripts/test-guest.sh|scripts/test-abi.sh|scripts/abi-compare.py|scripts/run.sh|scripts/prepare-data.sh)
+              tests/guest/*|tests/abi/*|guest/panel/*|guest/location/host-fix.h|scripts/build-guest.sh|scripts/test-guest.sh|scripts/test-abi.sh|scripts/abi-compare.py|scripts/run.sh|scripts/prepare-data.sh)
                 guest=true ;;
               scripts/device.sh|guest/installer/*)
                 guest=true; host=true ;;
               tests/host/*Test.java)
                 android=true ;;
+              tests/host/test_*.py)
+                host_py=true ;;
               tests/host/*|scripts/test-host.sh|scripts/triage-log.sh|gpu/host/*)
                 host=true ;;
               app/*|tests/android/*|scripts/check-translations.py)
                 android=true ;;
+              scripts/install-ipa.sh|scripts/ipa-preflight.py|tools/panel.py)
+                host_py=true ;;
               gpu/perf/*)
                 gpu_perf=true ;;
               .github/scripts/*)
@@ -128,7 +135,7 @@ jobs:
           echo "plan: changed files:"
           echo "$FILES" | sed 's/^/  /'
           echo "plan: jobs:"
-          for k in guest bench host fwprep scripts android bash32 gpu_perf; do
+          for k in guest bench host fwprep scripts android bash32 gpu_perf host_py; do
             eval "v=\$$k"
             echo "$k=$v" >> "$GITHUB_OUTPUT"
             echo "  $k=$v"
@@ -140,6 +147,7 @@ jobs:
       needs.plan.outputs.android == 'true'
       || needs.plan.outputs.bash32 == 'true'
       || needs.plan.outputs.gpu_perf == 'true'
+      || needs.plan.outputs.host_py == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -161,12 +169,17 @@ jobs:
       - name: SurfaceFlinger timestamp tests
         if: needs.plan.outputs.gpu_perf == 'true'
         run: python3 -m unittest discover -s gpu/perf
+      - name: Host Python tests
+        if: needs.plan.outputs.host_py == 'true'
+        run: python3 -m unittest discover -s tests/host -p 'test_*.py'
       - name: Java unit tests
         if: needs.plan.outputs.android == 'true'
         run: |
           mkdir -p build/host/java-classes
           javac --release 8 -encoding UTF-8 -Xlint:all -Xlint:-options -d build/host/java-classes \
             app/src/dev/idroid/panel/PhoneDisplay.java tests/android/PhoneDisplayTest.java \
+            app/src/dev/idroid/panel/SileoBootstrap.java app/src/dev/idroid/panel/SileoDownload.java \
+            tests/host/SileoBootstrapTest.java \
             app/src/dev/idroid/panel/PosterCache.java tests/android/PosterCacheTest.java \
             app/src/dev/idroid/panel/MacDesktop.java tests/android/MacDesktopTest.java \
             app/src/dev/idroid/panel/ScrollPacing.java tests/android/ScrollPacingTest.java \
@@ -174,6 +187,10 @@ jobs:
             tests/host/MacKeyMapCharTest.java \
             app/src/dev/idroid/panel/ExternalTrackpad.java tests/android/ExternalTrackpadTest.java \
             app/src/dev/idroid/panel/AvcProtocol.java tests/android/AvcProtocolTest.java \
+            app/src/dev/idroid/panel/BluetoothDiscovery.java tests/android/BluetoothDiscoveryTest.java \
+            app/src/dev/idroid/panel/BluetoothAttributes.java tests/android/BluetoothAttributesTest.java \
+            app/src/dev/idroid/panel/BluetoothSbc.java app/src/dev/idroid/panel/BluetoothSink.java \
+            tests/android/BluetoothSinkTest.java \
             app/src/dev/idroid/panel/TorchLinkState.java tests/host/TorchLinkTest.java \
             app/src/dev/idroid/panel/FirmwareChunkLog.java tests/host/FirmwareChunkLogTest.java \
             app/src/dev/idroid/panel/FirmwareConnections.java tests/host/FirmwareConnectionsTest.java \
@@ -184,25 +201,46 @@ jobs:
             app/src/dev/idroid/panel/BundleAssets.java tests/host/BundleAssetsTest.java \
             app/src/dev/idroid/panel/FirmwareRange.java tests/host/FirmwareRangeTest.java \
             app/src/dev/idroid/panel/PanelOutbox.java tests/host/PanelOutboxTest.java \
+            app/src/dev/idroid/panel/PanelOutput.java tests/host/PanelOutputTest.java \
+            app/src/dev/idroid/panel/VolumeKeys.java tests/android/VolumeKeysTest.java \
             app/src/dev/idroid/panel/OrientationLockSyncState.java tests/host/OrientationLockSyncTest.java \
             app/src/dev/idroid/panel/IosFileTree.java tests/host/IosFileTreeTest.java \
+            app/src/dev/idroid/panel/SendToAndroidState.java tests/host/SendToAndroidStateTest.java \
             app/src/dev/idroid/panel/FirmwareStaging.java tests/host/FirmwareStagingTest.java \
             app/src/dev/idroid/panel/AppCrashes.java tests/android/AppCrashesTest.java \
+            app/src/dev/idroid/panel/GpuCacheKey.java tests/android/GpuCacheKeyTest.java \
+            app/src/dev/idroid/panel/BootWait.java tests/android/BootWaitTest.java \
             app/src/dev/idroid/panel/BootStats.java tests/android/BootStatsTest.java \
             app/src/dev/idroid/panel/CameraYuv.java tests/android/CameraYuvTest.java \
             app/src/dev/idroid/panel/ExitSummary.java tests/android/ExitSummaryTest.java \
             app/src/dev/idroid/panel/HapticDetector.java tests/android/HapticDetectorTest.java \
             app/src/dev/idroid/panel/NetworkReport.java tests/android/NetworkReportTest.java \
+            app/src/dev/idroid/panel/UpdateSite.java app/src/dev/idroid/panel/UpdateFeed.java \
+            tests/android/UpdateSiteTest.java tests/android/UpdateFeedTest.java \
             app/src/dev/idroid/panel/NetworkSummary.java tests/host/NetworkSummaryTest.java
-          for cls in PhoneDisplayTest PosterCacheTest MacDesktopTest ScrollPacingTest MacKeyMapTest \
-                     ExternalTrackpadTest AvcProtocolTest TorchLinkTest FirmwareChunkLogTest \
+          for cls in SileoBootstrapTest PhoneDisplayTest PosterCacheTest MacDesktopTest ScrollPacingTest MacKeyMapTest \
+                     ExternalTrackpadTest AvcProtocolTest BluetoothDiscoveryTest BluetoothAttributesTest \
+                     BluetoothSinkTest TorchLinkTest FirmwareChunkLogTest \
                      FirmwareConnectionsTest IpaSpaceTest IpaPayloadTest \
-                     InstallJobsTest MotionAxesTest BundleAssetsTest FirmwareRangeTest PanelOutboxTest \
-                     OrientationLockSyncTest IosFileTreeTest FirmwareStagingTest AppCrashesTest \
-                     BootStatsTest CameraYuvTest ExitSummaryTest HapticDetectorTest NetworkReportTest \
-                     NetworkSummaryTest MacKeyMapCharTest; do
+                     InstallJobsTest MotionAxesTest BundleAssetsTest FirmwareRangeTest PanelOutboxTest PanelOutputTest \
+                     VolumeKeysTest OrientationLockSyncTest IosFileTreeTest SendToAndroidStateTest FirmwareStagingTest \
+                     AppCrashesTest \
+                     BootStatsTest GpuCacheKeyTest BootWaitTest CameraYuvTest ExitSummaryTest HapticDetectorTest NetworkReportTest \
+                     UpdateSiteTest UpdateFeedTest NetworkSummaryTest MacKeyMapCharTest; do
             java -cp build/host/java-classes "dev.idroid.panel.$cls"
           done
+          ANDROID_JAR="$(ls "$ANDROID_HOME"/platforms/android-*/android.jar | sort -V | tail -1)"
+          mkdir -p build/host/hidden-classes
+          javac --release 8 -encoding UTF-8 -Xlint:-options -cp "$ANDROID_JAR" -d build/host/hidden-classes \
+            $(find app/hidden-api -name '*.java')
+          PRIV_CP="$ANDROID_JAR:build/host/hidden-classes:build/host/java-classes"
+          for rj in app/libs/runtime/*.jar; do PRIV_CP="$PRIV_CP:$rj"; done
+          javac --release 8 -encoding UTF-8 -Xlint:-options -cp "$PRIV_CP" -d build/host/java-classes \
+            app/src/dev/idroid/panel/PrivilegeBinderProvider.java \
+            app/src/dev/idroid/panel/PrivilegeRootServer.java \
+            app/src/dev/idroid/panel/HostPrivilege.java \
+            tests/android/HostPrivilegeTest.java
+          java -cp "$PRIV_CP" dev.idroid.panel.HostPrivilegeTest
 
   build-ikernel:
     needs: plan
@@ -400,7 +438,7 @@ jobs:
       # includes a file from elsewhere needs that file named here.
       - id: key
         run: |
-          INPUTS=$(git ls-files -s -- tests/guest tests/abi 'guest/installer/*.h' guest/panel \
+          INPUTS=$(git ls-files -s -- tests/guest tests/abi 'guest/installer/*.h' guest/location/host-fix.h guest/panel \
             scripts/build-guest.sh scripts/test-abi.sh scripts/abi-compare.py)
           [ -n "$INPUTS" ]
           echo "key=guest-xcode-${XCODE_VERSION}-$(printf '%s\n' "$INPUTS" | sha256sum | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"

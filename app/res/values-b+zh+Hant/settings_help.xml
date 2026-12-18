@@ -1,0 +1,9 @@
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<resources>
+    <string name="settings_advanced_graphics">進階圖形設定</string>
+    <string name="settings_developer_diagnostics">開發人員診斷</string>
+    <string name="settings_help_button">查看「%1$s」的說明</string>
+    <string name="settings_refresh_help">選擇「自動」時，會採用 Android 允許的螢幕重新整理率。限制為 60 Hz 或 30 Hz 可以省電，但畫面可能較不流暢。變更會在下次啟動客體系統時生效。</string>
+    <string name="settings_turnip_help">只有在 iDroid 使用 Turnip 圖形驅動程式時，此設定才會生效。如果畫面出現黑點或扭曲，請選擇「安全模式（禁用 UBWC）」，然後重新啟動客體系統。</string>
+    <string name="settings_logs_help">輕觸「分享日誌」即可在此裝置上建立 ZIP 檔案，再選擇分享對象。檔案可能包含裝置資訊、檔案名稱和當機報告，也可能包含上次啟動日誌的最後 64 KiB。公開分享前，請先檢查是否含有個人資訊。</string>
+</resources>

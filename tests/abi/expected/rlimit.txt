@@ -1,0 +1,12 @@
+RLIM_INFINITY: 0x7fffffffffffffff
+data cur: RLIM_INFINITY
+data max: RLIM_INFINITY
+fsize cur: RLIM_INFINITY
+fsize max: RLIM_INFINITY
+cpu cur: RLIM_INFINITY
+cpu max: RLIM_INFINITY
+set data finite: 0
+data finite reads: 1
+set data back: 0
+data back reads: RLIM_INFINITY
+end: reached

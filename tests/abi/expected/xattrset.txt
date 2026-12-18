@@ -1,0 +1,8 @@
+missing: result -1 errno 93
+create: result 0 errno 0
+exists: result -1 errno 17
+after duplicate: a
+replace: result 0 errno 0
+both: result -1 errno 22
+after replace: c
+end: reached

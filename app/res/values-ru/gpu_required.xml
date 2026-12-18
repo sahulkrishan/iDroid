@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<resources>
+    <string name="gpu_required">iOS нужен GPU, который может рисовать для неё, а этот не может. Установленное сохраняется.</string>
+    <string name="gpu_unsupported">GPU не может рисовать для iOS: это устройство не поддерживается.</string>
+    <string name="gpu_required_before">В прежних версиях для отрисовки iOS на этом устройстве автоматически использовался процессор. Теперь этот режим можно выбрать внизу страницы. Всё, что уже установлено, сохранится.</string>
+    <string name="gpu_required_android">Аппаратный рендеринг требует Android 11 или новее: это устройство не поддерживается.</string>
+    <string name="gpu_required_build">В этой сборке приложения нет поддержки GPU.</string>
+    <string name="gpu_required_report">Чтобы сообщить о GPU этого устройства, скопируйте детали ниже.</string>
+    <string name="gpu_cpu_anyway">Всё равно использовать CPU</string>
+    <string name="gpu_cpu_title">Использовать CPU?</string>
+    <string name="gpu_cpu_detail">Это устройство не поддерживается. При рендеринге на процессоре вместо GPU iOS тормозит, частота кадров низкая, а некоторые экраны и приложения рисуются неправильно.\n\nЭто ожидаемо, не баг: проблемы скорости или отрисовки на этом устройстве не будут рассматриваться.</string>
+    <string name="gpu_cpu_confirm">Всё равно использовать</string>
+    <string name="gpu_cpu_wait">Всё равно использовать (%1$d)</string>
+    <string name="settings_cpu_rendering">Рендеринг на CPU (не поддерживается)</string>
+    <string name="settings_cpu_rendering_detail">iOS запускается, хотя GPU этого устройства не может рисовать для неё. Медленно; проблемы скорости или отрисовки ожидаемы.</string>
+    <string name="settings_cpu_rendering_lighter">Чтобы разгрузить процессор, iPhone рисуется в 2×, а в iOS включается «Понижение прозрачности». Применяется при следующей загрузке iPhone.</string>
+</resources>

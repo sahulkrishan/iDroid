@@ -1,0 +1,42 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: tqmane <nomu78@iwink.jp>
+Date: Sun, 13 Dec 2026 22:06:40 +0900
+Subject: [PATCH] bundle: write back process-private copy-fallback IOSurface
+ tiles
+
+In rgfxIOSurfaceWriteBack(), take CopyWriteLock and call writeBack(&write) for process-private copy-fallback surfaces (!inPlace && !shared) so IOSurfaceGetSeed() advances and backboardd composites updated PencilKit tile pixels.
+
+Upstream-Status: Pending
+Signed-off-by: tqmane <nomu78@iwink.jp>
+---
+ guest/bundle/src/RgfxIOSurface.mm | 17 +++++++++++++++++
+ 1 file changed, 17 insertions(+)
+
+diff --git a/guest/bundle/src/RgfxIOSurface.mm b/guest/bundle/src/RgfxIOSurface.mm
+index a9227f0985f50c906e5c8a19e67ebb65599a9ae1..ea50c461dfe58f695bcb29420dd005b4c14699f0 100644
+--- a/guest/bundle/src/RgfxIOSurface.mm
++++ b/guest/bundle/src/RgfxIOSurface.mm
+@@ -2448,6 +2448,23 @@ void rgfxIOSurfaceWriteBack(const std::vector<std::shared_ptr<void>> &writes)
+ 			continue;
+ 		}
+ 		done.push_back(s);
++		if (s->inPlace) {
++			continue;
++		}
++		// A process-private fallback copy (!shared) is unknown to the kext (rgfxIOSurfaceWritesPosted
++		// skipped it), so its GPU writes would otherwise never advance IOSurfaceGetSeed and other
++		// processes (such as backboardd compositing PencilKit tiles) would keep stale blank pixels.
++		// Locking here cannot wait on this buffer's own writes because the kext tracks none for it.
++		if (!s->shared) {
++			CopyWriteLock write(s->surface, true);
++			ViewLock g(s->lock);
++			if (write.held()) {
++				s->writeBack(&write);
++			} else {
++				s->writeBack();
++			}
++			continue;
++		}
+ 		ViewLock g(s->lock);
+ 		s->writeBack();
+ 	}

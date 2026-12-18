@@ -1,0 +1,155 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: cao5555 <cao5555@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 16:14:52 +0800
+Subject: [PATCH] Runtime: disable AFBC on 2D color OPTIMAL images for Mali
+ driver 0x0c401000
+
+Add DriverBug::OptimalColorAfbc scoped to ARM_PROPRIETARY 0x0c401000..0x0c401001
+(tested on Xiaomi Pad 7S Pro / XRing O1 / Immortalis-G925, Android 17).
+When active, Made::make verifies the image's own format supports optimal
+STORAGE_IMAGE before probing EXTENDED_USAGE | MUTABLE_FORMAT | STORAGE via
+ImageQuery so own-format views remain valid under VUID-VkImageViewCreateInfo-usage-02274
+while alternate-format views continue passing VkImageViewUsageCreateInfo from
+plan.usage without the added STORAGE bit.
+
+Upstream-Status: Pending
+Signed-off-by: cao5555 <cao5555@users.noreply.github.com>
+---
+ crates/metal2vulkan-runtime/src/device.rs     |  6 ++++
+ .../metal2vulkan-runtime/src/driver_bugs.rs   | 12 +++++++
+ crates/metal2vulkan-runtime/src/floor.rs      |  5 +++
+ .../src/tests/driver_bugs.rs                  | 14 ++++++++
+ crates/metal2vulkan-runtime/src/texture.rs    | 32 ++++++++++++++++++-
+ 5 files changed, 68 insertions(+), 1 deletion(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
+index 0249c6c56b593d03d8cc0bb2c98219a9d466348a..99e45e1b0278b3dbd1402cc3cdbbdeecf3b9e5d1 100644
+--- a/crates/metal2vulkan-runtime/src/device.rs
++++ b/crates/metal2vulkan-runtime/src/device.rs
+@@ -332,6 +332,9 @@ pub(crate) struct Core {
+     /// (`floor::Capabilities::pipeline_libraries`): every render content is made as libraries,
+     /// each of its `VkPipeline`s a fast link of them (`crate::render`).
+     pub(crate) pipeline_libraries: bool,
++    /// `DriverBug::OptimalColorAfbc` applies to this device's driver: 2D single-sample colour
++    /// `OPTIMAL` images probe `EXTENDED_USAGE | MUTABLE_FORMAT | STORAGE` to keep them off AFBC.
++    pub(crate) avoid_optimal_color_afbc: bool,
+     /// `VK_EXT_device_fault`'s command, where device creation enabled it (where the device lists
+     /// it): a lost device's fault report, read once, at its first loss (`crate::fault`).
+     pub(crate) fault: Option<ash::ext::device_fault::Device>,
+@@ -1270,6 +1273,9 @@ impl Device {
+             multi_viewport: capabilities.features.core.multi_viewport == vk::TRUE,
+             render_passes,
+             pipeline_libraries: capabilities.pipeline_libraries,
++            avoid_optimal_color_afbc: capabilities
++                .driver_bugs
++                .contains(&floor::DriverBug::OptimalColorAfbc),
+             fault,
+             mesh,
+             indirect,
+diff --git a/crates/metal2vulkan-runtime/src/driver_bugs.rs b/crates/metal2vulkan-runtime/src/driver_bugs.rs
+index 39590aceee82cbdeaa9a80e228793efbd61ac338..f0d162ff8541dc829bbc97a6bc9df18fee5f8c7a 100644
+--- a/crates/metal2vulkan-runtime/src/driver_bugs.rs
++++ b/crates/metal2vulkan-runtime/src/driver_bugs.rs
+@@ -69,6 +69,18 @@ const ROWS: &[Row] = rows! {
+         versions: 0..,
+         repro: "crates/metal2vulkan-devtools/examples/pipeline_library_repro/main.rs",
+     },
++    // ARM Mali proprietary driver (tested on Immortalis-G925 / XRing O1, driverVersion
++    // 0x0c401000, Android 17): single-sample 2D colour OPTIMAL images with AFBC enabled produce
++    // persistent 16x16 black tiles on translucent/composited windows. Probing EXTENDED_USAGE |
++    // MUTABLE_FORMAT | STORAGE via ImageQuery for formats with optimal STORAGE_IMAGE support keeps
++    // them uncompressed and eliminates the tiles.
++    DriverBug {
++        bug: DriverBug::OptimalColorAfbc,
++        driver: vk::DriverId::ARM_PROPRIETARY,
++        versions: 0x0c40_1000..0x0c40_1001,
++        repro: "https://github.com/tiann/iDroid/pull/2258",
++        dies: "mali_optimal_color_afbc_bug_range",
++    },
+ };
+ 
+ /// The bugs of the rows that apply to a driver of ID `driver` at version `version`, in the table's
+diff --git a/crates/metal2vulkan-runtime/src/floor.rs b/crates/metal2vulkan-runtime/src/floor.rs
+index 7f0d461bf9246c6c56d15feaf3e2e2351b4c243f..a4b1703f9f2e292179713704cc8500d2f381a34e 100644
+--- a/crates/metal2vulkan-runtime/src/floor.rs
++++ b/crates/metal2vulkan-runtime/src/floor.rs
+@@ -1330,6 +1330,11 @@ pub enum DriverBug {
+     /// [`Capabilities::pipeline_libraries`] is false and device creation enables neither
+     /// extension of [`PIPELINE_LIBRARY_EXTENSIONS`].
+     PipelineLibraries,
++    /// Single-sample 2D colour `OPTIMAL` images compressed with AFBC produce persistent 16×16
++    /// black tiles on composited/translucent surfaces. Image creation probes `MUTABLE_FORMAT |
++    /// EXTENDED_USAGE | STORAGE` via `ImageQuery` for formats that natively support
++    /// `STORAGE_IMAGE` to keep those images uncompressed without violating view usage rules.
++    OptimalColorAfbc,
+ }
+ 
+ /// No Metal counterpart: one item of the floor that a device lacks.
+diff --git a/crates/metal2vulkan-runtime/src/tests/driver_bugs.rs b/crates/metal2vulkan-runtime/src/tests/driver_bugs.rs
+index 34fac806f86656def1a516df1a4bf1ed6131ef96..c90ff94912ecc9e3d1700b2796ba5e2a4b70e1bb 100644
+--- a/crates/metal2vulkan-runtime/src/tests/driver_bugs.rs
++++ b/crates/metal2vulkan-runtime/src/tests/driver_bugs.rs
+@@ -50,6 +50,20 @@ fn the_pipeline_library_row_applies_to_amdvlk_alone() {
+     }
+ }
+ 
++/// The ARM Mali AFBC row applies only to ARM's proprietary driver at `0x0c40_1000` and dies at
++/// `0x0c40_1001`, leaving other Mali versions (e.g. Mali-G52/G715) and other drivers untouched.
++#[test]
++fn mali_optimal_color_afbc_bug_range() {
++    let mali = vk::DriverId::ARM_PROPRIETARY;
++    assert_eq!(applying_to(mali, 0x0c40_0fff), Vec::<DriverBug>::new());
++    assert!(applying_to(mali, 0x0c40_1000).contains(&DriverBug::OptimalColorAfbc));
++    assert_eq!(applying_to(mali, 0x0c40_1001), Vec::<DriverBug>::new());
++    assert_eq!(
++        applying_to(vk::DriverId::MESA_PANVK, 0x0c40_1000),
++        Vec::<DriverBug>::new()
++    );
++}
++
+ /// Every device of the cfg's kind holds the rows of its driver: the pipeline-library row and no
+ /// graphics pipeline libraries where Vulkan names AMD's open-source driver, and no row elsewhere.
+ /// Its capabilities line is printed, for the leg's log.
+diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
+index 9149c15555d43af50785c6d937a66ad3c52af67c..87b2154e0e0b600ea9f5f24a63a015f36a3fe3c9 100644
+--- a/crates/metal2vulkan-runtime/src/texture.rs
++++ b/crates/metal2vulkan-runtime/src/texture.rs
+@@ -5900,7 +5900,37 @@ impl Made {
+     ) -> Result<Objects, Unmade> {
+         let device = &core.device;
+         let mut list = plan.format_list();
+-        let info = image_info(d, shape, plan, &mut list);
++        let mut info = image_info(d, shape, plan, &mut list);
++        if core.avoid_optimal_color_afbc
++            && info.tiling == vk::ImageTiling::OPTIMAL
++            && info.image_type == vk::ImageType::TYPE_2D
++            && info.samples == vk::SampleCountFlags::TYPE_1
++            && plan.aspects == vk::ImageAspectFlags::COLOR
++            && core
++                .format_features(info.format)
++                .1
++                .contains(vk::FormatFeatureFlags2::STORAGE_IMAGE)
++        {
++            // Only add STORAGE when the image's own format supports STORAGE_IMAGE in optimal
++            // tiling; views of other formats already pass VkImageViewUsageCreateInfo from
++            // plan.usage (without this extra STORAGE bit), preserving VUID-VkImageViewCreateInfo-usage-02274.
++            let try_flags = info.flags
++                | vk::ImageCreateFlags::EXTENDED_USAGE
++                | vk::ImageCreateFlags::MUTABLE_FORMAT;
++            let try_usage = info.usage | vk::ImageUsageFlags::STORAGE;
++            let probe = crate::facts::ImageQuery {
++                format: info.format,
++                ty: info.image_type,
++                tiling: info.tiling,
++                usage: try_usage,
++                flags: try_flags,
++                view_formats: plan.view_formats.clone(),
++            };
++            if core.image_format_properties(&probe).is_some() {
++                info.flags = try_flags;
++                info.usage = try_usage;
++            }
++        }
+         let mut external = vk::ExternalMemoryImageCreateInfo::default();
+         let planes = explicit_planes(bind);
+         let mut explicit = vk::ImageDrmFormatModifierExplicitCreateInfoEXT::default();

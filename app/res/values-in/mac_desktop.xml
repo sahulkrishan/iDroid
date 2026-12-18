@@ -66,6 +66,28 @@
     <string name="mac_desktop_mode_external">Layar Eksternal / DeX</string>
     <string name="mac_desktop_mode_external_desc">Langsung lewat USB-C HDMI/DP, DeX, atau layar desktop pengembang tanpa scrcpy</string>
 
+    <string name="mac_desktop_video_codec">Kodek video</string>
+    <string name="mac_desktop_video_codec_h265">H.265 (HEVC)</string>
+    <string name="mac_desktop_video_codec_h265_desc">Kompresi lebih efisien agar teks dan gradasi warna lebih jelas (disarankan jika didukung)</string>
+    <string name="mac_desktop_video_codec_h264">H.264 (AVC)</string>
+    <string name="mac_desktop_video_codec_h264_desc">Kompatibel dengan lebih banyak enkoder pada perangkat lama</string>
+    <string name="mac_desktop_video_codec_av1">AV1</string>
+    <string name="mac_desktop_video_codec_av1_desc">Kompresi paling efisien pada perangkat dengan enkoder AV1 berbasis perangkat keras</string>
+
+    <string name="mac_desktop_video_bitrate">Laju bit video</string>
+    <string name="mac_desktop_video_bitrate_24">24 Mbps</string>
+    <string name="mac_desktop_video_bitrate_24_desc">Menggunakan lebih sedikit bandwidth, cocok untuk ADB nirkabel</string>
+    <string name="mac_desktop_video_bitrate_40">40 Mbps</string>
+    <string name="mac_desktop_video_bitrate_40_desc">Keseimbangan antara detail gambar dan kejernihan warna (disarankan)</string>
+    <string name="mac_desktop_video_bitrate_60">60 Mbps</string>
+    <string name="mac_desktop_video_bitrate_60_desc">Kualitas tinggi untuk QHD / WQXGA melalui USB</string>
+    <string name="mac_desktop_video_bitrate_80">80 Mbps</string>
+    <string name="mac_desktop_video_bitrate_80_desc">Kualitas gambar tertinggi melalui USB</string>
+
+    <string name="mac_desktop_full_range_color">Warna BT.709 dengan rentang penuh</string>
+    <string name="mac_desktop_full_range_color_on">Meminta keluaran BT.709 dengan rentang penuh 0–255 agar warna tidak tampak pudar (color-range=1, color-standard=1)</string>
+    <string name="mac_desktop_full_range_color_off">Menggunakan rentang dan matriks warna bawaan enkoder</string>
+
     <string name="mac_desktop_swap_alt_cmd">Tukar Alt ↔ Cmd</string>
     <string name="mac_desktop_swap_alt_cmd_on">Alt berfungsi sebagai Command (⌘) dan Meta/Win berfungsi sebagai Option (⌥), praktis untuk keyboard Windows/Linux</string>
     <string name="mac_desktop_swap_alt_cmd_off">Pemetaan standar: Alt → Option (⌥), Meta/Win/Cmd → Command (⌘)</string>

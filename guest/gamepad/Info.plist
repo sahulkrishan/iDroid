@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<plist version="1.0">
+<dict>
+    <key>CFBundleIdentifier</key><string>dev.idroid.GamepadOutput</string>
+    <key>CFBundleExecutable</key><string>GamepadOutput</string>
+    <key>CFBundlePackageType</key><string>BNDL</string>
+    <key>CFBundleVersion</key><string>1</string>
+    <key>NSPrincipalClass</key><string>IDroidGamepadOutput</string>
+    <key>Matching</key>
+    <dict>
+        <key>PrimaryUsagePage</key><integer>1</integer>
+        <key>PrimaryUsage</key><integer>5</integer>
+    </dict>
+</dict>
+</plist>

@@ -64,7 +64,33 @@ each other:
   4× MSAA passes (and for non-Qualcomm devices or devices without
   `VK_EXT_rasterization_order_attachment_access`), where `LOAD_OP_CLEAR`
   (`COLOR_ATTACHMENT_WRITE`) directly precedes draw 0's `INPUT_ATTACHMENT_READ` in the
-  same subpass. The cost is at most one on-chip `BY_REGION` barrier per pass.
+  same subpass. The current `in_place_first_pending` state preserves this load-to-first-read
+  barrier once per rendering instance, including after an ordinary draw or a restart.
+
+### Reads after pipelines without the rasterization-order flag
+
+The subpass keeps its rasterization-order flag, but a pipeline takes the matching
+colour-blend flag only when its fragment function reads an input attachment. A pipeline
+that reads none needs no primitive ordering of its own; flagging it can serialize a fine
+mesh unnecessarily. The flag gating is already in the pinned `metal2vulkan` source.
+
+In a mixed pass, a later flagged pipeline must still read the writes of earlier pipelines
+without the flag. `RenderCommandEncoder::in_place_unflagged` records an own-inputs draw
+whose pipeline reads no input attachment since the last ordering barrier. The next
+in-place read pays a `BY_REGION` `COLOR_ATTACHMENT_WRITE → INPUT_ATTACHMENT_READ` barrier
+even with `raster_order`. The barrier clears that state; a rendering restart resets it
+and restores `in_place_first_pending` so its load-to-first-read barrier is preserved.
+Consecutive reads whose preceding draws all have the flag need no additional barrier.
+A pass that reads no attachment, such as Mercury's wallpaper mesh, gains no barrier.
+
+This is the remaining ordering fix from [PR #1613](https://github.com/tiann/iDroid/pull/1613),
+by Marne Kismann. That PR reports stale reads on an Adreno 830 with two colours at 48 × 48
+pixels after blending draws without the flag, while the same workload at 300 × 300 passed.
+Its regression test, `every_device_reads_in_place_what_the_blended_draws_before_wrote`,
+runs 40 rounds of three blending draws followed by one reading draw across 20 passes.
+Every `R32Float` texel must be 160; on native-blend own-inputs devices the port also checks
+one in-pass barrier per round. Passing on a feedback-loop device does not exercise this
+ordering path.
 
 ## Deep Dive: Adreno 840 FlexRender Driver Bug (Cause #4)
 
@@ -201,9 +227,11 @@ and already stay on GMEM on Adreno 840 (verified 0 errors in standalone testing)
 - **`DontCare → CLEAR`**: On tiled GPUs, `LOAD_OP_CLEAR` is an on-chip tile clear with no
   external memory read; on direct-mode paths UBWC fast-clear keeps the cost low.
 - **`VK_EXT_rasterization_order_attachment_access`**: Only active on own-inputs subpasses
-  and pipelines, serializing only pixels covered by overlapping triangles within a single
-  draw (required for Metal semantics).
-- **`!self.drew` barrier**: At most one on-chip `BY_REGION` barrier per own-inputs pass.
+  and pipelines whose fragment functions read an input attachment, ordering overlapping
+  fragments as required for Metal semantics. Pipelines that read none omit the flag.
+- **In-pass barriers**: `in_place_first_pending` preserves the load-to-first-read barrier
+  per rendering instance. With raster order, `in_place_unflagged` also requires one before
+  the first read after draws without the flag; reading-only stretches add none.
 
 ### Optional Future Bandwidth Optimization: `TRANSIENT_ATTACHMENT`
 

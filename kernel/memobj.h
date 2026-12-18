@@ -11,6 +11,7 @@
 #pragma once
 #include <atomic>
 #include <cstdint>
+#include <vector>
 
 namespace idroid::memobj {
 
@@ -82,8 +83,17 @@ struct Region {
   uint64_t lo, hi, offset;
   int prot;
   bool shared;
+  uint64_t dev = 0;
+  uint64_t inode = 0;
 };
 bool region(uint64_t at, Region* out);
+// Reads the first mapped guest region ending above `at` from an open `/proc/<pid>/maps` fd
+// (used for cross-task mach_vm_region / mach_vm_region_recurse), applying the same 16 KiB
+// sub-page tail coalescing as self-task region().
+bool region_from_maps_fd(int fd, uint64_t at, Region* out);
+// Coalesces 4 KiB sub-page anonymous zero-fill tails installed inside a 16 KiB guest page
+// back into their parent private file mapping so VM region queries report guest page boundaries.
+void coalesce_subpage_tails(std::vector<Region>& regs);
 
 // Keeps the per-process VMA cache in sync with unmaps, overwrites, mprotect, fork, and exec.
 void on_unmap(uint64_t addr, uint64_t len);
@@ -97,8 +107,40 @@ void on_protect(uint64_t addr, uint64_t len, int new_prot);
 // unmaps, or changes protection on a host mapping in [vm::kGuestLo, vm::guest_hi()) must
 // call bump_maps_gen() after its final mmap/munmap/mprotect/mremap syscall completes so
 // concurrent mach_vm_region snapshots never retain pre-mutation or intermediate reservations.
+// A change that knows its range says so (bump_maps_gen(lo, hi)): a thread's snapshot then
+// stays good for the addresses no change since met, and is read again only where one did.
 inline std::atomic<uint64_t> g_maps_gen{1};
-inline void bump_maps_gen() { g_maps_gen.fetch_add(1, std::memory_order_release); }
+struct MapsChange {
+  std::atomic<uint64_t> gen{0}, lo{0}, hi{0};
+};
+inline constexpr uint64_t kMapsChanges = 512;
+inline MapsChange g_maps_changes[kMapsChanges];
+// A slot's generation while a writer fills it in. Change generations never reach it.
+inline constexpr uint64_t kMapsChangeBusy = UINT64_MAX;
+// Takes the slot of change g for its writer alone: nullptr where another writer still holds it
+// (one paused while kMapsChanges more changes went by). That change then goes unrecorded, and
+// a reader takes it as unknown. It never waits, as it may run in a signal handler.
+inline MapsChange* claim_maps_change(uint64_t g) {
+  MapsChange& c = g_maps_changes[g % kMapsChanges];
+  uint64_t cur = c.gen.load(std::memory_order_relaxed);
+  if (cur == kMapsChangeBusy ||
+      !c.gen.compare_exchange_strong(cur, kMapsChangeBusy, std::memory_order_acquire, std::memory_order_relaxed))
+    return nullptr;
+  std::atomic_thread_fence(std::memory_order_release);
+  return &c;
+}
+inline void publish_maps_change(MapsChange* c, uint64_t g, uint64_t lo, uint64_t hi) {
+  c->lo.store(lo, std::memory_order_relaxed);
+  c->hi.store(hi, std::memory_order_relaxed);
+  c->gen.store(g, std::memory_order_release);
+}
+inline void bump_maps_gen(uint64_t lo, uint64_t hi) {
+  const uint64_t g = g_maps_gen.fetch_add(1, std::memory_order_acq_rel) + 1;
+  // A seqlock of one write: a reader that finds the slot's generation other than g, before or
+  // after it reads the range, takes the change as unknown and reads the whole map again.
+  if (MapsChange* c = claim_maps_change(g)) publish_maps_change(c, g, lo, hi);
+}
+inline void bump_maps_gen() { bump_maps_gen(0, UINT64_MAX); }
 void reset_local();
 void reset_lock_after_fork();
 

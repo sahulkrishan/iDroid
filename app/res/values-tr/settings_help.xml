@@ -5,5 +5,5 @@
     <string name="settings_help_button">%1$s için yardım</string>
     <string name="settings_refresh_help">Otomatik, Android\'in izin verdiği yenileme hızını izler. 60 Hz veya 30 Hz sınırı güç tasarrufu sağlayabilir ancak hareketi daha az akıcı yapabilir. Değişiklikler konuk bir sonraki başlatıldığında etkili olur.</string>
     <string name="settings_turnip_help">Bu ayar yalnızca iDroid Turnip grafik sürücüsünü kullandığında uygulanır. Siyah noktalar veya bozuk grafikler görürseniz Güvenli (UBWC yok) seçeneğini seçip konuğu yeniden başlatın.</string>
-    <string name="settings_logs_help">Günlükleri paylaş düğmesine dokunarak bu aygıtta bir ZIP dosyası oluşturun ve nereye paylaşılacağını seçin. Dosya aygıt ayrıntıları, dosya adları ve çökme raporları içerebilir. Herkese açık paylaşmadan önce kişisel bilgileri kontrol edin.</string>
+    <string name="settings_logs_help">“Günlükleri paylaş” düğmesine dokunarak bu aygıtta bir ZIP dosyası oluşturun ve dosyayı nerede paylaşacağınızı seçin. Dosya, aygıt ayrıntılarını, dosya adlarını, çökme raporlarını ve önceki açılış günlüğünün son bölümünü (en fazla 64 KiB) içerebilir. Herkese açık olarak paylaşmadan önce dosyada kişisel bilgi olup olmadığını kontrol edin.</string>
 </resources>

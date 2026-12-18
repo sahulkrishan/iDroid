@@ -1,0 +1,71 @@
+<!doctype html>
+<html lang="en">
+<head>
+<!--#head-->
+<title><span class="en">Install IPA files on Android with iDroid</span><span class="zh">用 iDroid 在安卓手机上安装 IPA</span></title>
+<meta name="description" content="How to install an iOS app from an .ipa file on an Android phone with iDroid: share it from Android or from Files in iOS. Unencrypted builds run; App Store apps are encrypted and do not." data-zh-content="如何用 iDroid 在安卓手机上安装 .ipa 文件里的 iOS App：从 Android 分享，或在 iOS 的“文件”里分享。未加密的 IPA 可以运行；App Store 的应用是加密的，不能运行。">
+</head>
+<body>
+<!--#nav-->
+<main class="page">
+  <div class="wrap">
+    <!--#crumbs-->
+    <h1><span class="en">Install IPA apps on Android</span><span class="zh">在安卓手机上安装 IPA</span></h1>
+    <p class="lede"><span class="en">iDroid runs iOS apps from <code>.ipa</code> files: share the file to iDroid, and the app appears on the iOS Home Screen. Apps from the App Store do not run: they are encrypted, and iDroid does not decrypt them.</span><span class="zh">iDroid 可以运行 <code>.ipa</code> 文件里的 iOS App：把文件分享给 iDroid，App 就会出现在 iOS 主屏幕上。App Store 的应用不能运行：它们是加密的，iDroid 不会解密。</span></p>
+
+    <h2><span class="en">What can be installed</span><span class="zh">能安装什么</span></h2>
+    <ul>
+      <li><span class="en">Unencrypted <code>.ipa</code> builds: apps you build yourself (with Xcode, or <code>flutter build ipa --no-codesign</code>) and open-source apps built from their code. <code>.tipa</code> files install too.</span><span class="zh">未加密的 <code>.ipa</code>：你自己构建的 App（用 Xcode，或 <code>flutter build ipa --no-codesign</code>），以及从源代码构建的开源 App。<code>.tipa</code> 文件也可以安装。</span></li>
+      <li><span class="en">An unsigned app is signed ad hoc as it installs, and an app built for several processors runs from its arm64 part.</span><span class="zh">没有签名的 App 会在安装时自动做临时签名；为多种处理器构建的 App 会运行其中的 arm64 部分。</span></li>
+      <li><span class="en">Apps go into the iPhone or the iPad system, not the Mac or the Watch.</span><span class="zh">App 安装到 iPhone 或 iPad 系统中，Mac 和 Watch 不行。</span></li>
+      <li><span class="en">Not App Store downloads: they are encrypted. iDroid does not give apps TrollStore's privileges either.</span><span class="zh">App Store 下载的应用不行：它们是加密的。iDroid 也不提供 TrollStore 那样的权限。</span></li>
+    </ul>
+
+    <h2><span class="en">From Android</span><span class="zh">从 Android 安装</span></h2>
+    <ol class="steps-list">
+      <li><span class="en">Put the <code>.ipa</code> on the phone: download it, or copy it from a computer.</span><span class="zh">把 <code>.ipa</code> 放到手机上：直接下载，或从电脑拷贝。</span></li>
+      <li><span class="en">In your file manager, share it to iDroid, or open it with <b>Install in iOS</b>.</span><span class="zh">在文件管理器里把它分享给 iDroid，或者用<b>安装到 iOS</b> 打开。</span></li>
+      <li><span class="en">Where the file manager offers neither: in iDroid, <b>Settings → Apps and files → Install IPA</b>, and pick one file or several.</span><span class="zh">如果文件管理器两个选项都没有：在 iDroid 里打开 <b>设置 → 应用与文件 → 安装 IPA</b>，选择一个或多个文件。</span></li>
+      <li><span class="en">iDroid shows each file's progress and result, and keeps a history. The app appears on the last page of the Home Screen.</span><span class="zh">iDroid 会显示每个文件的进度和结果，并保留安装记录。App 会出现在主屏幕的最后一页。</span></li>
+    </ol>
+
+    <h2><span class="en">From inside iOS</span><span class="zh">在 iOS 里安装</span></h2>
+    <ol class="steps-list">
+      <li><span class="en">In iDroid's <b>Settings → Apps and files</b>, install <b>iDroid Assistant</b> into iOS. It adds iDroid to iOS's share sheet.</span><span class="zh">在 iDroid 的 <b>设置 → 应用与文件</b> 中把 <b>iDroid 助手</b> 安装到 iOS。它会把 iDroid 加入 iOS 的分享菜单。</span></li>
+      <li><span class="en">In iOS's Files, open the <code>.ipa</code>, tap Share and choose iDroid.</span><span class="zh">在 iOS 的“文件”里找到 <code>.ipa</code>，点“分享”，选择 iDroid。</span></li>
+      <li><span class="en">Check the preview and confirm. It installs through the same installer, with its progress and history.</span><span class="zh">检查预览后确认。安装走的是同一个安装器，同样有进度和记录。</span></li>
+    </ol>
+
+    <h2><span class="en">When an install fails</span><span class="zh">安装失败时</span></h2>
+    <div class="tablewrap"><table>
+      <tr><th><span class="en">iDroid says</span><span class="zh">iDroid 提示</span></th><th><span class="en">What to do</span><span class="zh">怎么办</span></th></tr>
+      <tr><td><span class="en">… is not an IPA file (not a ZIP archive).</span><span class="zh">…不是 IPA 文件（不是 ZIP 压缩包）。</span></td><td><span class="en">The file is damaged or is not an app: download it again.</span><span class="zh">文件损坏了，或者根本不是 App：重新下载。</span></td></tr>
+      <tr><td><span class="en">… has no app in it (no Payload folder).</span><span class="zh">…里没有 App（缺少 Payload 文件夹）。</span></td><td><span class="en">The archive is not laid out as an IPA. Ask whoever made it for an <code>.ipa</code>.</span><span class="zh">压缩包的结构不是 IPA。请向提供者要一个真正的 <code>.ipa</code>。</span></td></tr>
+      <tr><td><span class="en">Not enough storage: … needed, … free.</span><span class="zh">存储空间不足：需要…，可用…。</span></td><td><span class="en">The app is unpacked on the phone first. Free that much space and try again.</span><span class="zh">App 要先在手机上解包。腾出足够空间后重试。</span></td></tr>
+      <tr><td><span class="en">Set up iOS in iDroid first.</span><span class="zh">请先在 iDroid 中完成 iOS 的设置。</span></td><td><span class="en">Finish the setup guide: the app goes into the installed system.</span><span class="zh">先完成设置向导：App 要装进已安装的系统里。</span></td></tr>
+      <tr><td><span class="en">Apps are installed on the iPhone or the iPad: switch to one in Settings first.</span><span class="zh">App 只能安装到 iPhone 或 iPad：请先在设置中切换。</span></td><td><span class="en">The Mac or the Watch is selected: switch to the iPhone or the iPad in Settings.</span><span class="zh">当前选的是 Mac 或 Watch：在设置中切换到 iPhone 或 iPad。</span></td></tr>
+    </table></div>
+    <p><span class="en">An app that installs but closes at once is most often an encrypted App Store build. If it is not, report it with the logs (Settings → Feedback and diagnostics), after reading the <a href="https://github.com/tiann/iDroid/blob/main/KNOWN-ISSUES.md">known issues</a>.</span><span class="zh">装上了但一打开就退出的，最常见的是加密的 App Store 版本。如果不是，请先看看<a href="https://github.com/tiann/iDroid/blob/main/KNOWN-ISSUES.md">已知问题</a>，再附上日志反馈（设置 → 反馈与诊断）。</span></p>
+
+    <h2><span class="en">Questions</span><span class="zh">常见问题</span></h2>
+    <div class="faq">
+      <details>
+        <summary><span class="en">Can I install apps from the App Store?</span><span class="zh">能安装 App Store 里的应用吗？</span></summary>
+        <p><span class="en">No. App Store apps are encrypted for Apple's devices, and iDroid does not decrypt them. Only unencrypted builds run.</span><span class="zh">不能。App Store 的应用是为 Apple 设备加密的，iDroid 不会解密它们。只有未加密的版本能运行。</span></p>
+      </details>
+      <details>
+        <summary><span class="en">Do I need a computer, a jailbreak or TrollStore?</span><span class="zh">需要电脑、越狱或 TrollStore 吗？</span></summary>
+        <p><span class="en">No. Installing is done on the phone, from Android or from iOS, and iDroid signs an unsigned app itself. It does not give apps TrollStore's privileges.</span><span class="zh">不需要。安装在手机上完成，从 Android 或从 iOS 都可以，没有签名的 App 由 iDroid 自己签名。iDroid 也不提供 TrollStore 那样的权限。</span></p>
+      </details>
+      <details>
+        <summary><span class="en">Where does an installed app appear?</span><span class="zh">装好的 App 在哪里？</span></summary>
+        <p><span class="en">On the last page of the iOS Home Screen, like an app installed on an iPhone.</span><span class="zh">在 iOS 主屏幕的最后一页，和在 iPhone 上装 App 一样。</span></p>
+      </details>
+    </div>
+
+    <p class="muted"><span class="en">For developers: an unsigned IPA that needs an app group can be given one with <code>scripts/install-ipa.sh --app-group</code> (<a href="https://github.com/tiann/iDroid/blob/main/docs/development.md">development notes</a>).</span><span class="zh">开发者：需要 App Group 的未签名 IPA，可以用 <code>scripts/install-ipa.sh --app-group</code> 为它指定（见<a href="https://github.com/tiann/iDroid/blob/main/docs/development.md">开发文档</a>）。</span></p>
+  </div>
+</main>
+<!--#footer-->
+</body>
+</html>

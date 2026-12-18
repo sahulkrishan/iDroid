@@ -1,0 +1,328 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: nitestarzz <22902272+nitestarzz@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 06:28:19 +0800
+Subject: [PATCH] bundle: size a function's bitcode from its wrapper when the
+ library has no MDSZ tag
+
+A metallib built without a per-function MDSZ tag, as TikTok's default
+library is, had no readable AIR, so no pipeline reflection was made for
+it, and an app that binds uniforms from fragmentBindings bound none:
+black video. The size of a function's bitcode now comes from the LLVM
+bitcode wrapper header when the tag is missing. A render pipeline
+reflects each stage on its own, so one stage whose AIR cannot be read
+no longer drops the other's bindings.
+
+The shared bitcode index re-reads a wrapper-sized length from the bytes
+it is asked of, as the content key leaves the bitcode section out.
+RgfxPipelineReflection.h documents the partial render reflection, and
+air_arguments_test.cpp covers a missing MDSZ, malformed wrappers and two
+buffers of one metadata with different wrapper lengths.
+
+Upstream-Status: Pending
+Signed-off-by: nitestarzz <22902272+nitestarzz@users.noreply.github.com>
+---
+ guest/bundle/src/RgfxAirArguments.cpp        |  41 ++++++-
+ guest/bundle/src/RgfxAirArguments.hpp        |   6 +-
+ guest/bundle/src/RgfxPipelineReflection.h    |  11 +-
+ guest/bundle/src/RgfxPipelineReflectionOf.mm |  18 ++-
+ guest/bundle/tests/air_arguments_test.cpp    | 118 +++++++++++++++++++
+ 5 files changed, 183 insertions(+), 11 deletions(-)
+
+diff --git a/guest/bundle/src/RgfxAirArguments.cpp b/guest/bundle/src/RgfxAirArguments.cpp
+index c5976bb60b325af90166a2396387c75f83117f79..e6f190b815df08626b11703917e17e4320ffa80b 100644
+--- a/guest/bundle/src/RgfxAirArguments.cpp
++++ b/guest/bundle/src/RgfxAirArguments.cpp
+@@ -3503,6 +3503,26 @@ void rgfxMetallibAirSlice(const uint8_t *&bytes, size_t &size)
+ 	}
+ }
+ 
++// The size of a function's bitcode where its group of tags has no MDSZ (measured: libraries of an
++// older metal toolchain, their header's version word 0x00000002 and their groups NAME TYPE HASH OFFT
++// VERS, among them a TikTok library of 45 functions and one of 132): the module is in LLVM's wrapper
++// header (magic 0x0B17C0DE, version, the bitcode's offset and size, cputype), and MDSZ counts the
++// wrapper too (a library with the tag: 20 + 2764 = 2784). False where the bitcode is not so wrapped.
++static bool bitcodeSizeFromWrapper(const uint8_t *p, uint64_t section, uint64_t sectionSize, uint64_t offset,
++                                   uint64_t &length)
++{
++	if (offset > sectionSize || sectionSize - offset < 20)
++		return false;
++	const uint8_t *w = p + section + offset;
++	if (le32(w) != 0x0B17C0DEu)
++		return false;
++	const uint64_t at = le32(w + 8), n = le32(w + 12);
++	if (at < 20 || at > sectionSize - offset || n > sectionSize - offset - at)
++		return false;
++	length = at + n;
++	return true;
++}
++
+ bool rgfxMetallibBitcode(const uint8_t *p, size_t n, const std::string &name,
+                          const uint8_t **bitcode, size_t *bitcodeSize)
+ {
+@@ -3544,6 +3564,8 @@ bool rgfxMetallibBitcode(const uint8_t *p, size_t n, const std::string &name,
+ 			t += 6 + static_cast<uint64_t>(tagSize);
+ 		}
+ 		if (fnName == name) {
++			if (haveOffset && !haveLength)
++				haveLength = bitcodeSizeFromWrapper(p, section, sectionSize, offset, length);
+ 			if (!haveOffset || !haveLength || offset > sectionSize || length > sectionSize - offset)
+ 				return false;
+ 			*bitcode = p + section + offset;
+@@ -3596,8 +3618,13 @@ RgfxMetallibBitcodeIndex::RgfxMetallibBitcodeIndex(const uint8_t *p, size_t n)
+ 			}
+ 			t += 6 + static_cast<uint64_t>(tagSize);
+ 		}
+-		const bool valid = haveOffset && haveLength && offset <= sectionSize_ && length <= sectionSize_ - offset;
+-		byName_.emplace(std::move(fnName), Range{valid, offset, length}); // the first of a name answers
++		// Where the group has no MDSZ the size comes from the wrapper at the offset, and the bitcode
++		// section is outside the content key (RgfxLibraryKey.cpp): bytes sharing this index may
++		// have other wrappers, so the size is read from the bytes find is given, not kept here.
++		const bool wrapped = haveOffset && !haveLength;
++		const bool valid = wrapped ? offset <= sectionSize_
++		                           : haveOffset && haveLength && offset <= sectionSize_ && length <= sectionSize_ - offset;
++		byName_.emplace(std::move(fnName), Range{valid, wrapped, offset, wrapped ? 0 : length}); // the first of a name answers
+ 		q = end;
+ 	}
+ }
+@@ -3613,8 +3640,14 @@ bool RgfxMetallibBitcodeIndex::find(const uint8_t *p, size_t n, const std::strin
+ 	auto found = byName_.find(name);
+ 	if (found == byName_.end() || !found->second.valid)
+ 		return false;
+-	*bitcode = p + section_ + found->second.offset;
+-	*bitcodeSize = static_cast<size_t>(found->second.size);
++	const Range &range = found->second;
++	uint64_t length = range.size;
++	if (range.wrapped && !bitcodeSizeFromWrapper(p, section_, sectionSize_, range.offset, length))
++		return false; // as the walk: this wrapper does not read
++	if (length > sectionSize_ - range.offset)
++		return false;
++	*bitcode = p + section_ + range.offset;
++	*bitcodeSize = static_cast<size_t>(length);
+ 	return true;
+ }
+ 
+diff --git a/guest/bundle/src/RgfxAirArguments.hpp b/guest/bundle/src/RgfxAirArguments.hpp
+index 023fe254958ac7afe10e7522e293b70b251cf2a2..8bc33c6ced3e26d3e38b8341ba562f800bfdc899 100644
+--- a/guest/bundle/src/RgfxAirArguments.hpp
++++ b/guest/bundle/src/RgfxAirArguments.hpp
+@@ -5,7 +5,8 @@
+ // signature, from which the device builds the reflection Metal answers for the function.
+ //
+ // A .metallib holds one LLVM bitcode module per function (its function list's OFFT tag places it
+-// in the bitcode section, its MDSZ tag gives its size). The module lists its entry points in the
++// in the bitcode section, its MDSZ tag gives its size, or the LLVM wrapper header the bitcode
++// starts with where an older toolchain left the tag out). The module lists its entry points in the
+ // named metadata `air.kernel`, `air.vertex` and `air.fragment`: one node per entry point, of the
+ // function, a node of its outputs and a node of its arguments, one node per argument. A binding
+ // argument's node starts with its position and its kind (`air.buffer`, `air.indirect_buffer` for
+@@ -607,12 +608,15 @@ public:
+ 	// rgfxMetallibBitcode(bytes, size, name, ...), for `bytes` whose function list is the one the
+ 	// index walked: the same bytes, or bytes of the same content key (RgfxLibraryKey.hpp), whose
+ 	// function list and header are those bytes'. Bytes of another length or header are walked.
++	// A function without an MDSZ tag has its size read from the wrapper in the bytes given, as
++	// the content key leaves the bitcode section out.
+ 	bool find(const uint8_t *bytes, size_t size, const std::string &name, const uint8_t **bitcode,
+ 	          size_t *bitcodeSize) const;
+ 
+ private:
+ 	struct Range {
+ 		bool valid;
++		bool wrapped; // no MDSZ: the size is the wrapper's, read from the bytes find is given
+ 		uint64_t offset, size;
+ 	};
+ 	bool read_ = false; // the header read: the section lies inside the bytes
+diff --git a/guest/bundle/src/RgfxPipelineReflection.h b/guest/bundle/src/RgfxPipelineReflection.h
+index 49e9ed3f0224856ad1c0f3fdce6ee687521b3521..7895193224a2b74dbcb3bec48ca358ed6d48b7dd 100644
+--- a/guest/bundle/src/RgfxPipelineReflection.h
++++ b/guest/bundle/src/RgfxPipelineReflection.h
+@@ -82,6 +82,11 @@
+ //   - a binding, member, built-in or type of a kind no x86 Mac's answer was measured for, a
+ //     kernel's imageblock among them on an x86 Mac's device (neither x86 Mac makes a pipeline of
+ //     one), and on an Apple GPU's one of an implicit layout (the M3 Max makes no pipeline of it).
++// A render pipeline reflects each stage on its own: a stage left out by the above is omitted from
++// the reflection (its bindings, built-ins and return data are not set) and the other's stay, so an
++// app that reads the bindings of the stage it binds (a fragment's `fragmentBindings`) still finds
++// them where the other stage's function was not read. The omission is not logged; the reflection is
++// nil, logged once, only where no stage reflects.
+ // Where the module's code is not one the reader follows, an argument the AIR marks used whose only
+ // reads are in code the function's constants remove is answered used, where Metal answers it
+ // unused (it reflects the specialised code).
+@@ -225,8 +230,10 @@ NSArray *_Nullable RgfxStageAttributesMake(const std::vector<RgfxStageAttributeD
+                                            NSString *__strong _Nullable *_Nonnull why);
+ 
+ // Metal's render pipeline reflection of its stages' answers, null for a stage the pipeline does not
+-// have: a vertex pipeline's (`vertex`, `fragment`), or a mesh pipeline's (`object`, `mesh`,
+-// `fragment`, with `mesh` not null). nil, with `*why`, as RgfxComputePipelineReflectionMake.
++// have or whose answer the caller leaves out (a vertex pipeline whose fragment function did not
++// reflect, for one): a vertex pipeline's (`vertex`, `fragment`), or a mesh pipeline's (`object`,
++// `mesh`, `fragment`, with `mesh` not null). A null stage sets none of its bindings, built-ins or
++// return data. nil, with `*why`, as RgfxComputePipelineReflectionMake.
+ id _Nullable RgfxRenderPipelineReflectionMake(const RgfxStageReflection *_Nullable vertex,
+                                               const RgfxStageReflection *_Nullable fragment,
+                                               const RgfxStageReflection *_Nullable object,
+diff --git a/guest/bundle/src/RgfxPipelineReflectionOf.mm b/guest/bundle/src/RgfxPipelineReflectionOf.mm
+index 2cf349f430aa715a6e3f82278a360e65029fe507..ca097473c554cecac25bf5f46a8f664e6892d21c 100644
+--- a/guest/bundle/src/RgfxPipelineReflectionOf.mm
++++ b/guest/bundle/src/RgfxPipelineReflectionOf.mm
+@@ -245,11 +245,21 @@ id RgfxRenderPipelineReflectionOf(id<MTLFunction> vertex, MTLVertexDescriptor *v
+ {
+ 	if (!RgfxPipelineOptionsReflect(options) || vertex == nil)
+ 		return nil;
++	// Each stage on its own: an app reads the bindings of the stage it binds (TikTok's video shaders
++	// bind fragment buffers only for the entries of fragmentBindings), so a stage whose AIR was not
++	// read leaves its bindings out and the other's stay. A stage that did not reflect is never given
++	// to the maker (its struct may hold a partial answer). Only where neither reflects is there none.
+ 	RgfxStageReflection v, f;
+-	NSString *why = nil;
+-	bool ok = RgfxStageReflectionOf(vertex, @"vertexBuffer", RgfxVertexDescriptorBuffers(vertexDescriptor), v, &why);
+-	ok = ok && (fragment == nil || RgfxStageReflectionOf(fragment, @"fragmentBuffer", {}, f, &why));
+-	id r = ok ? RgfxRenderPipelineReflectionMake(&v, fragment != nil ? &f : nullptr, nullptr, nullptr, &why) : nil;
++	NSString *why = nil, *fragmentWhy = nil;
++	const bool vertexOk =
++	    RgfxStageReflectionOf(vertex, @"vertexBuffer", RgfxVertexDescriptorBuffers(vertexDescriptor), v, &why);
++	const bool fragmentOk = fragment != nil && RgfxStageReflectionOf(fragment, @"fragmentBuffer", {}, f, &fragmentWhy);
++	if (why == nil)
++		why = fragmentWhy;
++	id r = vertexOk || fragmentOk
++	           ? RgfxRenderPipelineReflectionMake(vertexOk ? &v : nullptr, fragmentOk ? &f : nullptr, nullptr, nullptr,
++	                                              &why)
++	           : nil;
+ 	if (r == nil)
+ 		logOnce([NSString stringWithFormat:@"render pipeline of %@", vertex.name], why);
+ 	return r;
+diff --git a/guest/bundle/tests/air_arguments_test.cpp b/guest/bundle/tests/air_arguments_test.cpp
+index 5f253963ebbd95b6036fe7b14b28b7bae64565f4..9daabf57e3d720d57397b55235d347ae97c10db0 100644
+--- a/guest/bundle/tests/air_arguments_test.cpp
++++ b/guest/bundle/tests/air_arguments_test.cpp
+@@ -430,6 +430,83 @@ std::vector<std::string> namesOf(const std::vector<uint8_t> &lib)
+ 	return names;
+ }
+ 
++// A minimal .metallib of functions fn0, fn1, ...: `payloads[i]` bytes of bitcode behind an LLVM
++// wrapper header (magic 0x0B17C0DE, version, offset 20, size, cputype), each at its own offset of
++// a bitcode section of `sectionSize` bytes. Its function groups hold NAME and OFFT, and MDSZ (the
++// wrapper's 20 bytes and the payload) only where `withMdsz`.
++std::vector<uint8_t> wrappedLibrary(const std::vector<uint32_t> &payloads, size_t sectionSize, bool withMdsz)
++{
++	std::vector<uint8_t> out(0x58, 0);
++	auto put = [&](std::vector<uint8_t> &v, uint64_t x, int bytes) {
++		for (int i = 0; i < bytes; i++)
++			v.push_back(static_cast<uint8_t>(x >> (8 * i)));
++	};
++	auto putAt = [&](size_t at, uint64_t x, int bytes) {
++		for (int i = 0; i < bytes; i++)
++			out[at + i] = static_cast<uint8_t>(x >> (8 * i));
++	};
++	std::memcpy(out.data(), "MTLB", 4);
++	const uint64_t list = out.size();
++	putAt(0x18, list, 8);
++	put(out, payloads.size(), 4);
++	std::vector<uint8_t> section(sectionSize, 0);
++	uint64_t offset = 0;
++	for (size_t i = 0; i < payloads.size(); i++) {
++		const std::string name = "fn" + std::to_string(i);
++		std::vector<uint8_t> group;
++		auto tag = [&](const char *id, const std::vector<uint8_t> &data) {
++			group.insert(group.end(), id, id + 4);
++			put(group, data.size(), 2);
++			group.insert(group.end(), data.begin(), data.end());
++		};
++		std::vector<uint8_t> nameData(name.begin(), name.end());
++		nameData.push_back(0);
++		tag("NAME", nameData);
++		std::vector<uint8_t> offt;
++		put(offt, 0, 8);
++		put(offt, 0, 8);
++		put(offt, offset, 8);
++		tag("OFFT", offt);
++		if (withMdsz) {
++			std::vector<uint8_t> mdsz;
++			put(mdsz, 20 + payloads[i], 8);
++			tag("MDSZ", mdsz);
++		}
++		tag("ENDT", {});
++		put(out, 4 + group.size(), 4);
++		out.insert(out.end(), group.begin(), group.end());
++		// The wrapper, then the payload (all of it inside the section: the callers size it so).
++		std::vector<uint8_t> w;
++		put(w, 0x0B17C0DEu, 4);
++		put(w, 0, 4);
++		put(w, 20, 4);
++		put(w, payloads[i], 4);
++		put(w, 7, 4);
++		for (size_t k = 0; k < w.size() && offset + k < sectionSize; k++)
++			section[offset + k] = w[k];
++		offset += 20 + payloads[i];
++	}
++	putAt(0x48, out.size(), 8);
++	putAt(0x50, sectionSize, 8);
++	out.insert(out.end(), section.begin(), section.end());
++	return out;
++}
++
++// The index (built over `walked`) and the walk, asked of `bytes` for `name`: the same answer, and
++// the one expected (`size` 0 for none).
++void indexedAsWalkedOver(const std::vector<uint8_t> &walked, const std::vector<uint8_t> &bytes,
++                         const std::string &name, size_t size, const std::string &what)
++{
++	const RgfxMetallibBitcodeIndex index(walked.data(), walked.size());
++	const uint8_t *walkedAt = nullptr, *indexedAt = nullptr;
++	size_t walkedSize = 0, indexedSize = 0;
++	const bool w = rgfxMetallibBitcode(bytes.data(), bytes.size(), name, &walkedAt, &walkedSize);
++	const bool i = index.find(bytes.data(), bytes.size(), name, &indexedAt, &indexedSize);
++	check(w == i && (!w || (walkedAt == indexedAt && walkedSize == indexedSize)),
++	      what + ": the index answers as the walk");
++	check(w == (size != 0) && (!w || walkedSize == size), what + ": the answer expected");
++}
++
+ // The .metallib files of the directory `dir`, by name.
+ std::vector<std::string> metallibsIn(const std::string &dir)
+ {
+@@ -2062,6 +2139,47 @@ int main()
+ 		check(answered > 0, "2000 spoilt libraries' indices answer as the walk (" + std::to_string(answered) + " found)");
+ 	}
+ 
++	// A function without an MDSZ tag is sized by its LLVM wrapper header, and the index reads that
++	// size from the bytes it is asked of: bytes of one content key may differ in the bitcode section.
++	{
++		const std::vector<uint8_t> noTag = wrappedLibrary({64, 100}, 512, false);
++		const std::vector<uint8_t> tagged = wrappedLibrary({64, 100}, 512, true);
++		indexedAsWalkedOver(noTag, noTag, "fn0", 84, "no MDSZ, first function");
++		indexedAsWalkedOver(noTag, noTag, "fn1", 120, "no MDSZ, second function");
++		indexedAsWalkedOver(noTag, tagged, "fn1", 120, "no MDSZ index over a tagged library");
++		indexedAsWalkedOver(tagged, noTag, "fn1", 120, "MDSZ index over an untagged library");
++		indexedAsWalkedOver(noTag, noTag, "no_such_function", 0, "no MDSZ, no such function");
++
++		// Same size, same function list (so the same content key), other wrapper lengths.
++		const std::vector<uint8_t> shorter = wrappedLibrary({64, 100}, 512, false);
++		std::vector<uint8_t> longer = shorter;
++		const size_t base = longer.size() - 512;
++		longer[base + 12] = 200; // fn0's wrapper size, 64 -> 200
++		check(longer.size() == shorter.size(), "the two libraries are of one size");
++		indexedAsWalkedOver(shorter, longer, "fn0", 220, "index of the shorter, the longer asked");
++		indexedAsWalkedOver(longer, shorter, "fn0", 84, "index of the longer, the shorter asked");
++		indexedAsWalkedOver(shorter, shorter, "fn0", 84, "index of the shorter, itself asked");
++
++		// A wrapper that does not read: no bitcode, as the walk, and a good one beside it reads.
++		auto spoilt = [&](size_t field, uint32_t value) {
++			std::vector<uint8_t> bad = noTag;
++			for (int k = 0; k < 4; k++)
++				bad[base + field + k] = static_cast<uint8_t>(value >> (8 * k));
++			return bad;
++		};
++		const std::vector<uint8_t> noMagic = spoilt(0, 0x12345678u), tooLong = spoilt(12, 100000),
++		                           shortOffset = spoilt(8, 8), pastEnd = spoilt(8, 1000);
++		for (const auto *bad : {&noMagic, &tooLong, &shortOffset, &pastEnd}) {
++			indexedAsWalkedOver(*bad, *bad, "fn0", 0, "a wrapper that does not read");
++			indexedAsWalkedOver(noTag, *bad, "fn0", 0, "a good index, a wrapper that does not read");
++			indexedAsWalkedOver(*bad, noTag, "fn0", 84, "an index over a bad wrapper, a good one asked");
++			indexedAsWalkedOver(*bad, *bad, "fn1", 120, "the other function of a library with one bad wrapper");
++		}
++		// A section with no room for a wrapper header.
++		const std::vector<uint8_t> tiny = wrappedLibrary({0}, 10, false);
++		indexedAsWalkedOver(tiny, tiny, "fn0", 0, "a section too small for a wrapper");
++	}
++
+ 	// The cache: equal bytes, at any address, are read once and share their read; it keeps the
+ 	// most recently looked-up modules while their costs fit its budget, reads one it let go again,
+ 	// and keeps none costlier than the budget. A read it let go stays valid while it is held. A

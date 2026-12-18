@@ -32,7 +32,9 @@ func wifiCmd(args []string) error {
 // syncWifiService registers or removes Setup:/Network/Service/dev.idroid.en0 in iOS's
 // SystemConfiguration preferences.plist so wifid recognizes idroid-dns's
 // State:/Network/Service/dev.idroid.en0/IPv4 as en0's primary IPv4 service.
-// On a first boot before iOS creates preferences.plist, this is a no-op.
+// When another service was primary before this sync, its Proxies are copied to
+// dev.idroid.en0 so IPMonitor publishes the system proxy for the service idroid-dns
+// exposes. On a first boot before iOS creates preferences.plist, this is a no-op.
 func syncWifiService(root string, enable bool) error {
 	path := filepath.Join(root, scPrefsRelPath)
 	raw, err := os.ReadFile(path)
@@ -128,6 +130,15 @@ func syncWifiService(root string, enable bool) error {
 			changed = true
 		}
 		curOrder, _ := ipv4["ServiceOrder"].([]any)
+		// Settings writes proxy changes to the real Wi-Fi service, not to
+		// dev.idroid.en0. Mirror that service whenever it has a Proxies
+		// dictionary, including the disabled dictionary Settings leaves after
+		// the user clears the proxy.
+		if proxies, found := primaryServiceProxies(services, curOrder); found &&
+			!reflect.DeepEqual(svc["Proxies"], proxies) {
+			svc["Proxies"] = clonePlistValue(proxies)
+			changed = true
+		}
 		newOrder := make([]any, 0, len(curOrder)+1)
 		newOrder = append(newOrder, wifiServiceID)
 		for _, item := range curOrder {
@@ -186,4 +197,50 @@ func syncWifiService(root string, enable bool) error {
 		return err
 	}
 	return writeFileAtomicMode(path, out, st.Mode().Perm())
+}
+
+// primaryServiceProxies returns the Proxies dictionary of the first real en0
+// service in ServiceOrder, and whether that service has a Proxies dictionary at
+// all. A disabled dictionary (no HTTPEnable) is still mirrored so clearing the
+// proxy clears iDroid's service too. Missing services and services on other
+// interfaces are skipped.
+func primaryServiceProxies(services map[string]any, order []any) (map[string]any, bool) {
+	for _, item := range order {
+		id, ok := item.(string)
+		if !ok || id == wifiServiceID {
+			continue
+		}
+		svc, _ := services[id].(map[string]any)
+		if svc == nil {
+			continue
+		}
+		iface, _ := svc["Interface"].(map[string]any)
+		if iface == nil || iface["DeviceName"] != "en0" {
+			continue
+		}
+		proxies, ok := svc["Proxies"].(map[string]any)
+		return proxies, ok
+	}
+	return nil, false
+}
+
+// clonePlistValue copies the containers in a plist value so services do not
+// alias one another's dictionaries or arrays in memory before marshaling.
+func clonePlistValue(value any) any {
+	switch v := value.(type) {
+	case map[string]any:
+		out := make(map[string]any, len(v))
+		for key, item := range v {
+			out[key] = clonePlistValue(item)
+		}
+		return out
+	case []any:
+		out := make([]any, len(v))
+		for i, item := range v {
+			out[i] = clonePlistValue(item)
+		}
+		return out
+	default:
+		return value
+	}
 }

@@ -1,0 +1,4 @@
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<resources>
+    <string name="update_rate_limited">GitHub bu ağdan bir saatte vereceği kadar denetim yanıtı verdi (VPN gibi tek bir adresin arkasındaki birçok kişi bu sınırı paylaşır). Daha sonra yeniden deneyin.</string>
+</resources>

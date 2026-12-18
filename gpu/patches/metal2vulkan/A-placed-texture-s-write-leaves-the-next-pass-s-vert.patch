@@ -1,0 +1,453 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?=E8=8C=97=E8=8F=A1?= <zheyzxm@gmail.com>
+Date: Tue, 15 Dec 2026 22:13:07 +0900
+Subject: [PATCH] A placed texture's write leaves the next pass's vertex work
+ free
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+A render pass whose earlier commands wrote textures alone has a first barrier
+that reaches its fragments alone (`crate::unseen`). Where any heap of the
+device had placements that share memory (`MTLHeap` aliasing), a texture placed
+in a heap counted as memory instead, and the pass's vertex work waited for
+every fragment before it. Core Animation places its offscreen targets in such
+heaps, so most of its passes waited: about 2400 of the 8531 passes of a
+recorded iOS session, at a median of 121 us for a small pass against 53 us
+for one that does not wait, on a Mali-G925.
+
+A texture placed in a heap is now kept by name as one of memory of its own
+is. The contents another placement holds over the same bytes are undefined
+from that write until a write of its own, which is a write of its own in the
+set. A program may read it before one all the same, so while a placed texture
+is in the set, a draw whose vertex stages may read a placement whose bytes
+another's meet (a buffer or texture at a slot, a vertex, index, indirect or
+factor buffer, or anything beyond its slots) has one more barrier before it
+that reaches every command, as one that reads a texture of the set does.
+Textures over buffers and in surfaces still count as memory.
+
+`vertex_waits` has a device test of such textures.
+
+Upstream-Status: Pending
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: 茗菡 <zheyzxm@gmail.com>
+---
+ crates/metal2vulkan-runtime/src/encoder.rs    |   7 +-
+ .../src/render_encoder.rs                     |  48 +++++---
+ .../metal2vulkan-runtime/src/tests/labels.rs  |   1 +
+ .../src/tests/vertex_waits.rs                 | 106 +++++++++++++++++-
+ crates/metal2vulkan-runtime/src/texture.rs    |  22 ++--
+ crates/metal2vulkan-runtime/src/unseen.rs     |  50 +++++++--
+ 6 files changed, 190 insertions(+), 44 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/encoder.rs b/crates/metal2vulkan-runtime/src/encoder.rs
+index 9315faea074f0bdf10cbf504dc9ce24febd732cb..9758b4f9402af9e72035019035c1a4826e455a70 100644
+--- a/crates/metal2vulkan-runtime/src/encoder.rs
++++ b/crates/metal2vulkan-runtime/src/encoder.rs
+@@ -2747,7 +2747,6 @@ impl Building {
+     /// barrier (`crate::unseen`): the textures at its slots by name, and anything else, a resource
+     /// declared beside them or one reached through an address among it, as memory.
+     fn unseen_dispatch(&mut self, interface: &Interface, accesses: &Accesses<'_>) {
+-        let aliased = self.aliased();
+         let memory = interface.writes_unbound
+             || (interface.buffers.iter()).any(|(_, access)| access.writes())
+             || (accesses.declared.iter()).any(|(_, access, ..)| access.writes());
+@@ -2759,9 +2758,9 @@ impl Building {
+             let Some(Some(texture)) = accesses.textures.get(slot as usize) else {
+                 continue;
+             };
+-            match texture.bytes_alone(aliased) {
+-                true => self.unseen.texture(texture.hazard_id()),
+-                false => self.unseen.memory(),
++            match texture.bytes_alone() {
++                Some(placed) => self.unseen.texture(texture.hazard_id(), placed),
++                None => self.unseen.memory(),
+             }
+         }
+     }
+diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
+index 759aa82db587c475a4d69229ab3fce238edbf8d7..5b9a19b12be3b7bf5b03acfa7364aa31e7f8dc41 100644
+--- a/crates/metal2vulkan-runtime/src/render_encoder.rs
++++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
+@@ -127,7 +127,7 @@
+ //! are the device's ([`PrecisionNote::DeviceDepthBias`]); a state that tests or writes depth
+ //! carries [`PrecisionNote::DepthDenormals`].
+ 
+-use crate::alias;
++use crate::alias::{self, Placement};
+ use crate::buffer::{Buffer, BufferInner, BufferObject};
+ use crate::command::{Building, CommandBuffer, Unbound};
+ use crate::counters::{home_moves, Gauge, Metric};
+@@ -4883,14 +4883,12 @@ impl RenderCommandEncoder {
+             || factors.is_some_and(|(buffer, _)| buffer.managed_overs().is_some())
+             || (patch_buffers.iter().flatten()).any(|buffer| buffer.managed_overs().is_some())
+             || overs;
+-        self.vertex_waits(commands)?;
++        let [patch_indices, control_points] = patch_buffers;
++        let read = [index_buffer, arguments, patch_indices, control_points];
++        self.vertex_waits(commands, read)?;
+         self.draw_aliases()?;
+         match each {
+-            true => {
+-                let [patch_indices, control_points] = patch_buffers;
+-                let index = [index_buffer, arguments, patch_indices, control_points];
+-                self.draw_reaches(reads, index, overs, commands)?
+-            }
++            true => self.draw_reaches(reads, read, overs, commands)?,
+             false => {
+                 self.clear_attachment_reads();
+                 self.overs_after(commands);
+@@ -6695,12 +6693,11 @@ impl RenderCommandEncoder {
+             building.unseen.memory();
+             return;
+         }
+-        let aliased = building.aliased();
+         let resolves = pass.resolving.then(|| pass.resolves()).into_iter().flatten();
+         for texture in (pass.targets().map(|t| &t.texture)).chain(resolves.map(|r| &r.texture)) {
+-            match texture.bytes_alone(aliased) {
+-                true => building.unseen.texture(texture.hazard_id()),
+-                false => building.unseen.memory(),
++            match texture.bytes_alone() {
++                Some(placed) => building.unseen.texture(texture.hazard_id(), placed),
++                None => building.unseen.memory(),
+             }
+         }
+     }
+@@ -6711,16 +6708,36 @@ impl RenderCommandEncoder {
+     /// One may where it writes
+     /// (`Draws::vertex_writes`), as the command may still read what it writes over; where the
+     /// state's vertex stages read textures at all (`Draws::vertex_textures`) and one of those at
+-    /// its slots was written since the last barrier that did, or it reads beyond its slots; and
+-    /// any may of the `commands` of an indirect command buffer, whose states the encoder does not
+-    /// see.
+-    fn vertex_waits(&mut self, commands: bool) -> Result<(), Error> {
++    /// its slots was written since the last barrier that did, or it reads beyond its slots; where
++    /// such a texture is placed in a heap ([`Unseen::placed`](crate::unseen::Unseen::placed)) and
++    /// the draw may read a placement whose bytes another's meet before its fragments, through a
++    /// slot, a vertex or tessellation factor buffer, one of `read` (its indices, arguments and
++    /// patches) or beyond them; and any may of the `commands` of an indirect command buffer, whose
++    /// states the encoder does not see.
++    fn vertex_waits(&mut self, commands: bool, read: [Option<&Buffer>; 4]) -> Result<(), Error> {
+         let building = (self.building.as_ref())
+             .expect("an encoder holds its command buffer's recording until it ends");
+         let unseen = &building.unseen;
+         if unseen.vertices_wait() {
+             return Ok(());
+         }
++        let met = |place: Option<&Arc<Placement>>| place.is_some_and(|place| place.linked());
++        let placed = |draws: &Draws| {
++            let vertex =
++                |&&(at, _, access): &&(usize, u32, Access)| at != FRAGMENT && access.reads();
++            let slots = (draws.buffers.iter().filter(vertex))
++                .filter_map(|&(at, slot, _)| self.tables[at].buffer(slot));
++            let inputs = (draws.bindings.iter())
++                .filter_map(|binding| self.tables[VERTEX].buffer(binding.index));
++            let factors = self.factors.as_ref().map(|(buffer, _)| &**buffer);
++            let read = read.into_iter().flatten().map(BufferObject::object);
++            (draws.reads_unbound && building.aliased())
++                || (slots.chain(inputs).chain(factors).chain(read))
++                    .any(|buffer| met(buffer.placement()))
++                || (draws.textures.iter().filter(vertex))
++                    .filter_map(|&(at, slot, _)| self.tables[at].texture(slot))
++                    .any(|texture| met(texture.placement()))
++        };
+         let waits = commands
+             || self.pipeline.as_ref().is_some_and(|state| {
+                 let draws = &state.inner.compiled.draws;
+@@ -6732,6 +6749,7 @@ impl RenderCommandEncoder {
+                 };
+                 draws.vertex_writes
+                     || (draws.vertex_textures && (draws.reads_unbound || written()))
++                    || (unseen.placed() && placed(draws))
+             });
+         match waits {
+             true => self.ordered(),
+diff --git a/crates/metal2vulkan-runtime/src/tests/labels.rs b/crates/metal2vulkan-runtime/src/tests/labels.rs
+index 567d0b0a33979c5d45384687cddc19be2d36dc6a..0dbbbad9d4ed21100d159848355ed1a5c21b2fa7 100644
+--- a/crates/metal2vulkan-runtime/src/tests/labels.rs
++++ b/crates/metal2vulkan-runtime/src/tests/labels.rs
+@@ -1075,6 +1075,7 @@ labels! {
+     VertexLoopEnables = "vertex_loop_enables",
+     VertexStrides = "vertex_strides",
+     VertexWaits = "vertex_waits",
++    VertexWaitsHeap = "vertex_waits_heap",
+     VertexWaitsPlanes = "vertex_waits_planes",
+     VertexWaitsResolve = "vertex_waits_resolve",
+     ViewLoopReads = "view_loop_reads",
+diff --git a/crates/metal2vulkan-runtime/src/tests/vertex_waits.rs b/crates/metal2vulkan-runtime/src/tests/vertex_waits.rs
+index ac4ae3cb98b38f3cee1ef6ae90337f55bf6f32e9..a37bd556959d29f0e24cc2e4f58049a3caa99a36 100644
+--- a/crates/metal2vulkan-runtime/src/tests/vertex_waits.rs
++++ b/crates/metal2vulkan-runtime/src/tests/vertex_waits.rs
+@@ -5,6 +5,9 @@
+ //! renderings, and the draw reads what the pass rendered; a draw that reads no such texture has
+ //! none.
+ //!
++//! A texture placed in a heap is known by name as another is, and a draw whose vertex function
++//! reads a placement that shares its memory with another waits too.
++//!
+ //! What a pass's end copies, after the barrier that moves its attachments home, is memory that the
+ //! vertex stages after the pass wait for: a two-plane target's store and a resolve's copy into a
+ //! buffer.
+@@ -19,9 +22,10 @@ use crate::tests::draw::on_device::{library, pass, read, readable, run, state, S
+ use crate::tests::labels::Label;
+ use crate::texture::TextureObject;
+ use crate::{
+-    ClearColor, ColorAttachmentDescriptor, Error, FunctionDescriptor, HostBytes, IndexClass,
+-    LoadAction, MemoryClass, PixelFormat, PrimitiveType, Region, RenderPipelineDescriptor,
+-    StageSource, StorageMode, StoreAction, Texture, TextureDescriptor, TextureType, TextureUsage,
++    ClearColor, ColorAttachmentDescriptor, CommandBuffer, Error, FunctionDescriptor, HeapRange,
++    HostBytes, IndexClass, LoadAction, MemoryClass, PixelFormat, PrimitiveType, Region,
++    RenderPipelineDescriptor, StageSource, StorageMode, StoreAction, Texture, TextureDescriptor,
++    TextureType, TextureUsage,
+ };
+ use metal2vulkan_devtools::fixtures_dir;
+ 
+@@ -123,6 +127,102 @@ fn every_device_draws_what_an_earlier_pass_rendered_through_a_vertex_texture() {
+     });
+ }
+ 
++/// The same of textures placed in a heap: a pass after one that rendered `alone`, whose bytes no
++/// other placement's meet, leaves its vertex stages out of its first barrier, and has another
++/// where its draw's vertex function reads `alone`, or `shared`, whose memory another placement
++/// shares; a pass whose draws read a texture of memory of its own has none.
++#[test]
++fn every_device_waits_for_a_placed_texture_where_a_vertex_function_may_read_it() {
++    let Some(library) = library(&fixtures_dir().join("examples/icb_direct_arguments.ll")) else {
++        return;
++    };
++    let function = |name| {
++        StageSource::Function(FunctionDescriptor::new(
++            library.function(name).expect("the function"),
++        ))
++    };
++    let mut d = RenderPipelineDescriptor::new(function("texture_vertex"));
++    d.fragment = Some(function("plain_fragment"));
++    d.color_attachments[0] = Some(ColorAttachmentDescriptor::new(PixelFormat::RGBA8Unorm));
++    each_device(Label::VertexWaitsHeap, |name, _, device| {
++        (device.grant_indices(IndexClass::Texture, 4096, 8))
++            .unwrap_or_else(|error| panic!("{name}: {error}"));
++        let reading = state(name, &device, &d);
++        let len = MemoryClass::Private.block_len();
++        let block = (device.take_block(MemoryClass::Private, len))
++            .unwrap_or_else(|error| panic!("{name}: {error}"));
++        let heap = HeapRange {
++            block: block.id,
++            offset: 0,
++            len,
++        };
++        let mut t =
++            TextureDescriptor::new(TextureType::Type2D, PixelFormat::RGBA8Unorm, SIDE, SIDE);
++        t.usage = TextureUsage::RENDER_TARGET | TextureUsage::SHADER_READ;
++        t.storage_mode = StorageMode::Private;
++        let fit = (device.heap_texture_size_and_align(&t))
++            .unwrap_or_else(|error| panic!("{name}: {error}"));
++        let stride = fit.size.next_multiple_of(fit.align);
++        let place = |at: u64, index| {
++            (device.new_heap_texture(&t, Some(index), heap, at * stride))
++                .unwrap_or_else(|error| panic!("{name}: {error}"))
++        };
++        let [alone, shared, over] = [(0, 4096), (1, 4097), (1, 4098)].map(|(at, i)| place(at, i));
++        let targets: Vec<Texture> = (0..3)
++            .map(|i| readable(&device, PixelFormat::RGBA8Unorm, 1, 4099 + i))
++            .collect();
++        let ok = |result: Result<(), Error>| result.unwrap_or_else(|e| panic!("{name}: {e}"));
++        let clear = |commands: &CommandBuffer, texture: &Texture, color| {
++            let mut cleared = pass(texture, None);
++            cleared.color_attachments[0].load_action = LoadAction::Clear;
++            cleared.color_attachments[0].clear_color = color;
++            (commands.render_command_encoder(&cleared))
++                .unwrap_or_else(|error| panic!("{name}: {error}"))
++                .end_encoding();
++        };
++        let queue = device.new_command_queue(4).expect("a queue");
++        let before = queue.command_buffer().expect("a command buffer");
++        clear(&before, &shared, ClearColor::new(0.0, 0.0, 1.0, 1.0));
++        clear(&before, &targets[2], ClearColor::new(0.0, 1.0, 0.0, 1.0));
++        run(name, &before);
++        let counters = device.counters();
++        settled(&device);
++        let before = counters.metrics();
++        let command_buffer = queue.command_buffer().expect("a command buffer");
++        let draw = |source: &Texture, target: &Texture| {
++            let mut encoder = (command_buffer.render_command_encoder(&pass(target, None)))
++                .unwrap_or_else(|error| panic!("{name}: {error}"));
++            ok(encoder.set_vertex_texture(Some(source), 0));
++            ok(encoder.set_render_pipeline_state(&reading));
++            ok(encoder.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0));
++            ok(encoder.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0));
++            encoder.end_encoding();
++        };
++        clear(&command_buffer, &alone, ClearColor::new(1.0, 0.0, 0.0, 1.0));
++        draw(&alone, &targets[0]);
++        clear(&command_buffer, &alone, ClearColor::new(0.0, 0.0, 0.0, 1.0));
++        // Green, which the command buffer before rendered.
++        draw(&targets[2], &targets[1]);
++        clear(&command_buffer, &alone, ClearColor::new(0.0, 0.0, 0.0, 1.0));
++        draw(&shared, &targets[2]);
++        run(name, &command_buffer);
++        let after = counters.metrics();
++        let [red, green, blue] = [[255u8, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255]]
++            .map(|texel| texel.repeat((SIDE * SIDE) as usize));
++        for (at, (target, want)) in targets.iter().zip([red, green, blue]).enumerate() {
++            assert!(read(target, 4) == want, "{name}: target {at}'s texels");
++        }
++        let home = targets[0].renders_at_home() && alone.renders_at_home();
++        assert_eq!(
++            after.other_barriers - before.other_barriers,
++            if home { 2 } else { 0 },
++            "{name}: barriers for the reads of `alone` and `shared`"
++        );
++        drop((alone, shared, over, targets, command_buffer, queue));
++        (device.release_block(block)).unwrap_or_else(|error| panic!("{name}: {error}"));
++    });
++}
++
+ /// The draws that store a two-plane target's planes come after the pass and before what reads the
+ /// planes: one barrier orders them after what the pass rendered, whether the pass moves another
+ /// attachment home (a depth texture shaders read) or nothing, and a vertex function of the next
+diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
+index 2fb5d6171c30b37804d9326774964dc0b22f69ef..9149c15555d43af50785c6d937a66ad3c52af67c 100644
+--- a/crates/metal2vulkan-runtime/src/texture.rs
++++ b/crates/metal2vulkan-runtime/src/texture.rs
+@@ -8791,16 +8791,18 @@ pub(crate) trait TextureObject {
+     }
+ 
+     /// Whether its bytes are reached through it and its views alone, by its
+-    /// [`hazard_id`](Self::hazard_id) (`crate::unseen`): it lies over no buffer, in no surface's
+-    /// memory, which every texture of the surface reaches, and, where `aliased`, placements of the
+-    /// device's heaps sharing memory (`crate::alias`), in no heap.
+-    fn bytes_alone(&self, aliased: bool) -> bool {
+-        self.object().named.is_none()
+-            && (self.object().image_of()).is_some_and(|image| match &image._under {
+-                None => true,
+-                Some(Under::Heap { .. }) => !aliased,
+-                Some(Under::Buffer { .. } | Under::Surface { .. }) => false,
+-            })
++    /// [`hazard_id`](Self::hazard_id) (`crate::unseen`), and whether they lie in a heap, where
++    /// another placement's may meet them (`crate::alias`): `None` for one over a buffer or in a
++    /// surface's memory, which every texture of the surface reaches.
++    fn bytes_alone(&self) -> Option<bool> {
++        if self.object().named.is_some() {
++            return None;
++        }
++        match &self.object().image_of()?._under {
++            None => Some(false),
++            Some(Under::Heap { .. }) => Some(true),
++            Some(Under::Buffer { .. } | Under::Surface { .. }) => None,
++        }
+     }
+ 
+     /// Of a texture in place over a buffer, the memory a command reaches through it, as the
+diff --git a/crates/metal2vulkan-runtime/src/unseen.rs b/crates/metal2vulkan-runtime/src/unseen.rs
+index 0c67002216ca7d022dbb3ee7a1d91e63b6e96366..4eb907d355d5df1101d9411c2a23b28e9290a842 100644
+--- a/crates/metal2vulkan-runtime/src/unseen.rs
++++ b/crates/metal2vulkan-runtime/src/unseen.rs
+@@ -20,10 +20,13 @@
+ //! (`RenderCommandEncoder::vertex_waits`). What else a vertex stage reads, its buffers, indices and
+ //! indirect arguments, is memory no such command wrote.
+ //!
+-//! Only a texture of memory of its own is kept by name: one over a buffer, or placed in a heap
+-//! while placements there share memory (`crate::alias`), counts as memory. A barrier that reaches
+-//! every command, a segment's end among them, starts over, so nothing is here at a command
+-//! buffer's start.
++//! A texture over a buffer, or in a surface's memory, counts as memory: what else lies there is
++//! read under another name. One placed in a heap is kept by name, though another placement may lie
++//! over its bytes (`crate::alias`). What a command wrote there is nothing to that one, which holds
++//! undefined contents until a write of its own, kept here in its turn; but a program may read it
++//! all the same, so while a placed texture is here a draw whose vertex stages read a placement
++//! whose bytes another's meet waits too ([`Unseen::placed`]). A barrier that reaches every command,
++//! a segment's end among them, starts over, so nothing is here at a command buffer's start.
+ 
+ use crate::command::Owed;
+ use crate::record::Reach;
+@@ -37,6 +40,8 @@ const MOST: usize = 64;
+ pub(crate) struct Unseen {
+     /// The hazard id (`Texture::hazard_id`) of each texture written.
+     textures: Vec<u32>,
++    /// One of them is placed in a heap.
++    placed: bool,
+     /// Something else was.
+     memory: bool,
+     /// A render pass's first barrier since then left its vertex stages out.
+@@ -47,7 +52,7 @@ impl Unseen {
+     /// A barrier reached every command: every write before it is seen.
+     pub(crate) fn seen(&mut self) {
+         self.textures.clear();
+-        (self.memory, self.narrowed) = (false, false);
++        (self.placed, self.memory, self.narrowed) = (false, false, false);
+     }
+ 
+     /// A render pass's first barrier reaches its fragments alone.
+@@ -55,9 +60,10 @@ impl Unseen {
+         self.narrowed = true;
+     }
+ 
+-    /// A command wrote the texture of hazard id `texture`: memory of its own, which is reached as
+-    /// a texture alone.
+-    pub(crate) fn texture(&mut self, texture: u32) {
++    /// A command wrote the texture of hazard id `texture`: memory that is reached as a texture
++    /// alone, its own or, where `placed`, its heap's.
++    pub(crate) fn texture(&mut self, texture: u32, placed: bool) {
++        self.placed |= placed;
+         if self.textures.contains(&texture) {
+             return;
+         }
+@@ -83,6 +89,11 @@ impl Unseen {
+         !self.narrowed
+     }
+ 
++    /// Whether one of the textures is placed in a heap, whose bytes another placement's may meet.
++    pub(crate) fn placed(&self) -> bool {
++        self.placed
++    }
++
+     /// Whether the texture of hazard id `texture` is.
+     pub(crate) fn holds(&self, texture: u32) -> bool {
+         self.textures.contains(&texture)
+@@ -126,12 +137,12 @@ mod tests {
+         let mut unseen = Unseen::default();
+         for owed in [Owed::PassEnd, Owed::EncoderEnd] {
+             unseen.seen();
+-            unseen.texture(7);
++            unseen.texture(7, false);
+             assert!(matches!(unseen.pass(Some(owed)), Reach::Fragments));
+             unseen.memory();
+             assert!(matches!(unseen.pass(Some(owed)), Reach::Commands));
+             // A texture written after it takes nothing back.
+-            unseen.texture(8);
++            unseen.texture(8, false);
+             assert!(matches!(unseen.pass(Some(owed)), Reach::Commands));
+         }
+         unseen.seen();
+@@ -158,14 +169,29 @@ mod tests {
+         let mut unseen = Unseen::default();
+         assert!(unseen.vertices_wait());
+         for id in (0..MOST as u32).chain(0..4) {
+-            unseen.texture(id);
++            unseen.texture(id, false);
+         }
+         unseen.narrowed();
+         assert!(!unseen.vertices_wait() && unseen.textures_alone());
+         assert!(unseen.holds(0) && unseen.holds(MOST as u32 - 1) && !unseen.holds(MOST as u32));
+-        unseen.texture(MOST as u32);
++        unseen.texture(MOST as u32, false);
+         assert!(!unseen.textures_alone());
+         unseen.seen();
+         assert!(unseen.textures_alone() && unseen.vertices_wait() && !unseen.holds(0));
+     }
++
++    /// A placed texture narrows a barrier as another does, and is known for one until every
++    /// command sees it, kept by name before or not.
++    #[test]
++    fn a_placed_texture_is_known_until_every_command_sees_it() {
++        let mut unseen = Unseen::default();
++        unseen.texture(7, false);
++        assert!(!unseen.placed());
++        unseen.texture(7, true);
++        unseen.texture(8, false);
++        assert!(unseen.placed() && unseen.textures_alone());
++        assert!(matches!(unseen.pass(Some(Owed::PassEnd)), Reach::Fragments));
++        unseen.seen();
++        assert!(!unseen.placed());
++    }
+ }

@@ -1,0 +1,100 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: weishu <twsxtd@gmail.com>
+Date: Fri, 18 Dec 2026 11:47:13 +0800
+Subject: [PATCH] Refresh shader, API and runtime records for small-floor
+ blending
+
+Upstream-Status: Pending
+Signed-off-by: weishu <twsxtd@gmail.com>
+---
+ .../runtime-sources.sha256                    |  2 +-
+ crates/metal2vulkan/tests/api_signatures.tsv  |  4 +++
+ crates/metal2vulkan/tests/golden_hashes.tsv   | 32 +++++++++----------
+ 3 files changed, 21 insertions(+), 17 deletions(-)
+
+diff --git a/crates/metal2vulkan-validation/runtime-sources.sha256 b/crates/metal2vulkan-validation/runtime-sources.sha256
+index 5a67e389ee855215cd739f429a4544d98ef700a2..ea4ebf28e3b446c334c72af898c28f001cc6eb45 100644
+--- a/crates/metal2vulkan-validation/runtime-sources.sha256
++++ b/crates/metal2vulkan-validation/runtime-sources.sha256
+@@ -1 +1 @@
+-85ede749deac769943673394b4596384c59916c1fcae8ff3bc58378f50cca1c5
++bfc61115cfcad946528b7c0f9a31fd053a621f599a9ce34eb827ae786feb0b4b
+diff --git a/crates/metal2vulkan/tests/api_signatures.tsv b/crates/metal2vulkan/tests/api_signatures.tsv
+index 8951acb7a2db638c217ff8c2ccb9c0185548e82e..f83bdab8acdb2b29ddd48da747a7a86c06d53ad9 100644
+--- a/crates/metal2vulkan/tests/api_signatures.tsv
++++ b/crates/metal2vulkan/tests/api_signatures.tsv
+@@ -2354,6 +2354,7 @@ field	metal2vulkan::device::DeviceDescription.khr_format_feature_flags2	pub khr_
+ field	metal2vulkan::device::DeviceDescription.limits	pub limits: Limits
+ field	metal2vulkan::device::DeviceDescription.rgba4_opaque_black_swizzled	pub rgba4_opaque_black_swizzled: bool
+ field	metal2vulkan::device::DeviceDescription.subgroup	pub subgroup: SubgroupProperties
++field	metal2vulkan::device::DeviceDescription.unordered_raster_order_groups	pub unordered_raster_order_groups: bool
+ field	metal2vulkan::device::DeviceDescription.vendor_id	pub vendor_id: u32
+ field	metal2vulkan::device::EnableSet.extensions	pub extensions: BTreeSet<VkExtension>
+ field	metal2vulkan::device::EnableSet.features	pub features: BTreeSet<VkFeature>
+@@ -2387,6 +2388,7 @@ field	metal2vulkan::device::FragmentCaps.sample_rate_shading	pub sample_rate_sha
+ field	metal2vulkan::device::FragmentCaps.stencil_export	pub stencil_export: bool
+ field	metal2vulkan::device::FragmentCaps.terminate_invocation	pub terminate_invocation: bool
+ field	metal2vulkan::device::FragmentCaps.tessellation_shader	pub tessellation_shader: bool
++field	metal2vulkan::device::FragmentCaps.unordered_raster_order	pub unordered_raster_order: bool
+ field	metal2vulkan::device::FragmentCaps.vertex_attribute_divisor	pub vertex_attribute_divisor: bool
+ field	metal2vulkan::device::ImageCaps.compute_derivative_linear	pub compute_derivative_linear: bool
+ field	metal2vulkan::device::ImageCaps.cube_array	pub cube_array: bool
+@@ -9081,6 +9083,7 @@ variant	metal2vulkan-runtime::PrecisionNote::TessellationWinding	TessellationWin
+ variant	metal2vulkan-runtime::PrecisionNote::UndefinedFetchInHelpers	UndefinedFetchInHelpers
+ variant	metal2vulkan-runtime::PrecisionNote::UnmeasuredGroupSpeculation	UnmeasuredGroupSpeculation
+ variant	metal2vulkan-runtime::PrecisionNote::UnorderedFetchWithinDraw	UnorderedFetchWithinDraw
++variant	metal2vulkan-runtime::PrecisionNote::UnorderedRasterOrderGroup	UnorderedRasterOrderGroup
+ variant	metal2vulkan-runtime::PrecisionNote::VertexSimdgroupGrouping	VertexSimdgroupGrouping
+ variant	metal2vulkan-runtime::PrecisionNote::ViewBaseTexelOffset	ViewBaseTexelOffset
+ variant	metal2vulkan-runtime::RangeKind::Allocation	Allocation(AllocationId, MemoryClass)
+@@ -10577,6 +10580,7 @@ variant	metal2vulkan::pipeline::PrecisionNote::TessellationWinding	TessellationW
+ variant	metal2vulkan::pipeline::PrecisionNote::UndefinedFetchInHelpers	UndefinedFetchInHelpers
+ variant	metal2vulkan::pipeline::PrecisionNote::UnmeasuredGroupSpeculation	UnmeasuredGroupSpeculation
+ variant	metal2vulkan::pipeline::PrecisionNote::UnorderedFetchWithinDraw	UnorderedFetchWithinDraw
++variant	metal2vulkan::pipeline::PrecisionNote::UnorderedRasterOrderGroup	UnorderedRasterOrderGroup
+ variant	metal2vulkan::pipeline::PrecisionNote::VertexSimdgroupGrouping	VertexSimdgroupGrouping
+ variant	metal2vulkan::pipeline::PrecisionNote::ViewBaseTexelOffset	ViewBaseTexelOffset
+ variant	metal2vulkan::pipeline::PushField::AlphaTestReference	AlphaTestReference
+diff --git a/crates/metal2vulkan/tests/golden_hashes.tsv b/crates/metal2vulkan/tests/golden_hashes.tsv
+index ba30a383d5846b80865731978830d6603952c034..6b22443b6c1da31a779f84a48fcb7a409e23b46e 100644
+--- a/crates/metal2vulkan/tests/golden_hashes.tsv
++++ b/crates/metal2vulkan/tests/golden_hashes.tsv
+@@ -4,22 +4,22 @@
+ # A cell is the first 64 bits of SHA-256 over the final SPIR-V of its subject, or its
+ # refusal class. A cell that changes under an unchanged fixture source and profile
+ # fingerprint needs cache::SEMANTICS_VERSION above the semantics line, its bless's.
+-semantics	2480
+-profile	amd-780m-hawkpoint-radv	a53ac27439ff23bc
+-profile	amd-780m-radv	a53ac27439ff23bc
+-profile	amd-rdna2-apu-radv	c03baa0a53f11cd6
+-profile	gate-lavapipe	8de1a2e33ef2930b
+-profile	gate-lavapipe-x86_64	26b70daaf68c7ab7
+-profile	intel-arl-anv	5a849642e1534c5d
+-profile	intel-irisxe-anv	402a62cbca5ed854
+-profile	intel-irisxe-rplp-anv	3c2951c2506def91
+-profile	intel-uhd770-rpls-anv	3c2951c2506def91
+-profile	lavapipe	8b3c418d3be27fc4
+-profile	moltenvk-m3	5b79e002bc579a9c
+-profile	nvidia-pascal-linux	79caaedb6252dba9
+-profile	nvidia-rtx50-linux	195e83f971085abb
+-profile	nvidia-rtx5080-laptop	1b650bae011994a5
+-profile	runtime-floor	a96fe977d0276711
++semantics	2484
++profile	amd-780m-hawkpoint-radv	d7a544dfc4bc3e5c
++profile	amd-780m-radv	d7a544dfc4bc3e5c
++profile	amd-rdna2-apu-radv	97743e61c7d2d5e5
++profile	gate-lavapipe	e0de61f6a1a184b0
++profile	gate-lavapipe-x86_64	18bf54c26835557a
++profile	intel-arl-anv	73649a35e3dff171
++profile	intel-irisxe-anv	a7bdbe9fdb5dad3b
++profile	intel-irisxe-rplp-anv	21903e1daf70da73
++profile	intel-uhd770-rpls-anv	21903e1daf70da73
++profile	lavapipe	54b72f3bf93f5a88
++profile	moltenvk-m3	6c0edb0c41ed71e8
++profile	nvidia-pascal-linux	38d341a919f00c09
++profile	nvidia-rtx50-linux	3c06b34dbefd0339
++profile	nvidia-rtx5080-laptop	188ccd69323c4533
++profile	runtime-floor	1c16688bdc47c3c8
+ fixture	source	subject	amd-780m-hawkpoint-radv	amd-780m-radv	amd-rdna2-apu-radv	gate-lavapipe	gate-lavapipe-x86_64	intel-arl-anv	intel-irisxe-anv	intel-irisxe-rplp-anv	intel-uhd770-rpls-anv	lavapipe	moltenvk-m3	nvidia-pascal-linux	nvidia-rtx50-linux	nvidia-rtx5080-laptop	runtime-floor
+ engine/a1_bool_from_float.air.ll	67a41b1383f5ed2f	a1_bool_from_float	5b0bfe810c6e4c1b	5b0bfe810c6e4c1b	5b0bfe810c6e4c1b	bc4e58cb70fcff6d	bc4e58cb70fcff6d	9af103807dbef4d2	9af103807dbef4d2	9af103807dbef4d2	9af103807dbef4d2	bc4e58cb70fcff6d	147823b96cb38db9	b49243c9523209e6	81381e4087f864f2	81381e4087f864f2	24b505446f1e53bd
+ engine/a1_bool_from_float.ll	965508e37289a775	a1_bool_from_float	5b0bfe810c6e4c1b	5b0bfe810c6e4c1b	5b0bfe810c6e4c1b	bc4e58cb70fcff6d	bc4e58cb70fcff6d	9af103807dbef4d2	9af103807dbef4d2	9af103807dbef4d2	9af103807dbef4d2	bc4e58cb70fcff6d	147823b96cb38db9	b49243c9523209e6	81381e4087f864f2	81381e4087f864f2	24b505446f1e53bd

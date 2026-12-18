@@ -31,6 +31,8 @@ type localeSettings struct {
 	TextSize     string `json:"textsize,omitempty"`     // a UIContentSizeCategory name; "": not said
 	ReduceMotion string `json:"reducemotion,omitempty"` // "yes", "no", "": not said
 	BoldText     string `json:"boldtext,omitempty"`     // "yes", "no", "": not said
+	// Not Android's: "yes" while the boot draws on the CPU (Locales.java), "no" on the GPU.
+	ReduceTransparency string `json:"reducetransparency,omitempty"` // "yes", "no", "": not said
 	// Keyboards for Android's languages (input modes such as de_DE), added to iOS's.
 	Keyboards []string `json:"keyboards,omitempty"`
 }
@@ -69,7 +71,7 @@ func (s localeSettings) valid() error {
 	if s.TextSize != "" && !textSizes[s.TextSize] {
 		return fmt.Errorf("text size %q", s.TextSize)
 	}
-	for _, v := range []string{s.Hour24, s.Dark, s.ReduceMotion, s.BoldText} {
+	for _, v := range []string{s.Hour24, s.Dark, s.ReduceMotion, s.BoldText, s.ReduceTransparency} {
 		if v != "" && v != "yes" && v != "no" {
 			return fmt.Errorf("%q is not yes or no", v)
 		}
@@ -172,6 +174,13 @@ func applyLocale(root string, want localeSettings) error {
 	if want.BoldText != "" && want.BoldText != last.BoldText {
 		ax["EnhancedTextLegibilityEnabled"] = want.BoldText == "yes"
 	}
+	// Reduce Transparency (Settings > Accessibility > Display & Text Size), the key beside
+	// ReduceMotionEnabled in libAccessibility's. "no" is written only to undo a "yes" of
+	// this: off is iOS's default, and a first "no" would turn off one chosen in iOS.
+	if want.ReduceTransparency != "" && want.ReduceTransparency != last.ReduceTransparency &&
+		(want.ReduceTransparency == "yes" || last.ReduceTransparency == "yes") {
+		ax["EnhancedBackgroundContrastEnabled"] = want.ReduceTransparency == "yes"
+	}
 	if len(ax) > 0 {
 		if err := mergePlist(filepath.Join(prefs, "com.apple.Accessibility.plist"), ax); err != nil {
 			return err
@@ -224,6 +233,7 @@ func localeCmd(args []string) error {
 	fl.StringVar(&s.TextSize, "textsize", "", "UIContentSizeCategory name, e.g. UICTContentSizeCategoryXL; empty: leave it")
 	fl.StringVar(&s.ReduceMotion, "reducemotion", "", "yes or no: Reduce Motion; empty: leave it")
 	fl.StringVar(&s.BoldText, "boldtext", "", "yes or no: Bold Text; empty: leave it")
+	fl.StringVar(&s.ReduceTransparency, "reducetransparency", "", "yes or no: Reduce Transparency; empty: leave it")
 	kbs := fl.String("keyboards", "", "input modes to add to iOS's keyboards, e.g. en_US,de_DE")
 	fl.Parse(args)
 	if *root == "" || fl.NArg() != 0 {
@@ -263,6 +273,9 @@ func stampAfter(last, want localeSettings) localeSettings {
 	}
 	if want.BoldText != "" {
 		next.BoldText = want.BoldText
+	}
+	if want.ReduceTransparency != "" {
+		next.ReduceTransparency = want.ReduceTransparency
 	}
 	if len(want.Keyboards) > 0 {
 		next.Keyboards = want.Keyboards

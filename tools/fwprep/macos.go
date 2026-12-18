@@ -15,6 +15,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"sort"
 	"strconv"
 	"strings"
 	"syscall"
@@ -38,6 +39,10 @@ func macVolumeUUID(bsd string) string {
 // Display TimingElements and IOFBTransform are written with default geometry and synced at
 // boot by ikernel (kernel/iokit.cpp:sync_display_timing) to match --panel and --refresh.
 func buildMacRegistry(dt *dtNode) *regNode {
+	return buildMacRegistryWithIdentity(dt, nil)
+}
+
+func buildMacRegistryWithIdentity(dt *dtNode, devID *deviceIdentity) *regNode {
 	const displayUUID = "00000000-0000-0000-0000-000000000001"
 	id := &ids{0x100000100}
 
@@ -68,6 +73,9 @@ func buildMacRegistry(dt *dtNode) *regNode {
 		"mac-address-bluetooth0":  {0x02, 0xda, 0x7c, 0x00, 0x00, 0x02},
 		"mac-address-ethernet0":   {0x02, 0xda, 0x7c, 0x00, 0x00, 0x03},
 		"local-mac-address":       {0x02, 0xda, 0x7c, 0x00, 0x00, 0x01},
+	}
+	if devID != nil {
+		macFills = applyIdentityFills(macFills, devID)
 	}
 
 	macAdded := map[string][]kv{
@@ -347,6 +355,13 @@ func buildMacRegistry(dt *dtNode) *regNode {
 				}},
 				{"IOMFBRGBMultiPlaneSupportKey", vBool(true)},
 				{"IOMFBRGBSupportsCursorOnSCLregionKey", vBool(true)},
+				{"IOMFBMaxSrcPixels", vDict{
+					{"MaxSrcBufferWidth", vU32(16384)},
+					{"MaxSrcBufferHeight", vU32(16384)},
+					{"MaxSrcRectWidth", vU32(5120)},
+					{"MaxSrcRectTotal", vU32(5120 * 4096)},
+					{"IOMFBMaxCompressedSizeInBytes", vU32(0)},
+				}},
 				{"IOFBTransform", vU32(0)},
 				{"IOMFBUUID", vStr(displayUUID)},
 				{"DisplayContainerID", vStr(displayUUID)},
@@ -412,6 +427,12 @@ func buildMacRegistry(dt *dtNode) *regNode {
 		})
 	}
 
+	platformSerial := "C02MAC00IDRD"
+	platformUUID := "6B0E3C9A-DAC0-4F2A-9C11-DAC000000001"
+	if devID != nil {
+		platformSerial = devID.Serial
+		platformUUID = devID.UUID
+	}
 	platform := &regNode{
 		name:   platName,
 		class:  "AppleARMPE",
@@ -419,8 +440,8 @@ func buildMacRegistry(dt *dtNode) *regNode {
 		planes: 1,
 		id:     id.take(),
 		props: vDict{
-			{"IOPlatformSerialNumber", vStr("C02MAC00IDRD")},
-			{"IOPlatformUUID", vStr("6B0E3C9A-DAC0-4F2A-9C11-DAC000000001")},
+			{"IOPlatformSerialNumber", vStr(platformSerial)},
+			{"IOPlatformUUID", vStr(platformUUID)},
 			{"model", vData(modelStr + "\x00")},
 			{"compatible", vData(compatBytes)},
 			{"IOPolledInterface", vStr("")},
@@ -553,6 +574,9 @@ var macCoreDaemons = map[string]bool{
 	"com.apple.lsd":                            true,
 	"com.apple.iconservices.iconservicesagent": true,
 	"com.apple.iconservices.iconservicesd":     true,
+	// Wi-Fi status comes from the host bridge; airportd starts on the IO80211Controller
+	// match and publishes CoreWLAN's state.
+	"com.apple.airportd": true,
 }
 
 // Jobs cut from boot. The Apple Intelligence services System Settings.app waits for from
@@ -562,6 +586,11 @@ var macCoreDaemons = map[string]bool{
 // so cutting them out hangs the pane ("SWIFT TASK CONTINUATION MISUSE: performSetup()
 // leaked its continuation"). Absent here they stay in the cache without RunAtLoad/
 // KeepAlive/LaunchEvents, and launchd spawns them on demand through MachServices.
+// airportd is kept by macCoreDaemons above so the Mac Wi-Fi host bridge can
+// publish the Android network as an IO80211 controller.
+// Keep softwareupdated on demand as well. With only mobile.softwareupdated,
+// Safari repeatedly fails to connect to com.apple.softwareupdated and logs
+// each failed scan to install.log even while showing a static local page.
 // Telemetry (analyticsd, SubmitDiagInfo, replayd) stays cut: the pane does not wait for it.
 var macDisabledDaemons = map[string]bool{
 	"com.apple.DumpPanic":                        true,
@@ -573,7 +602,6 @@ var macDisabledDaemons = map[string]bool{
 	"com.apple.osanalytics.osanalyticshelper":    true,
 	"com.apple.systemstats.daily":                true,
 	"com.apple.systemstats.analysis":             true,
-	"com.apple.softwareupdated":                  true,
 	"com.apple.mobileassetd":                     true,
 	"com.apple.wifid":                            true,
 	"com.apple.wifiFirmwareLoader":               true,
@@ -616,7 +644,6 @@ var macDisabledDaemons = map[string]bool{
 	"com.apple.postfix.master":                   true,
 	"com.apple.postfix.newaliases":               true,
 	"com.apple.findmymacd":                       true,
-	"com.apple.airportd":                         true,
 	"com.apple.biometrickitd":                    true,
 	"com.apple.fairplaydeviceidentityd":          true,
 	"com.apple.usbmuxd":                          true,
@@ -650,43 +677,59 @@ var macDisabledDaemons = map[string]bool{
 // stripped so it only spawns on demand via MachServices instead of launching ~180 idle cloud
 // and AI agents at login.
 var macCoreAgents = map[string]bool{
-	"com.apple.Dock":                                       true,
-	"com.apple.Dock.agent":                                 true,
-	"com.apple.Finder":                                     true,
-	"com.apple.WindowManager":                              true,
-	"com.apple.WindowManager.agent":                        true,
-	"com.apple.SystemUIServer":                             true,
-	"com.apple.SystemUIServer.agent":                       true,
+	"com.apple.Dock":                 true,
+	"com.apple.Dock.agent":           true,
+	"com.apple.Finder":               true,
+	"com.apple.WindowManager":        true,
+	"com.apple.WindowManager.agent":  true,
+	"com.apple.SystemUIServer":       true,
+	"com.apple.SystemUIServer.agent": true,
+	// macOS 27 moved the menu bar's status-item host (including third-party
+	// NSStatusItem scenes) into MenuBarAgent.  Its LaunchAgent is conditional on
+	// MenuBarQFA, which enableMacMenuBarHost keeps enabled.
+	"com.apple.MenuBarAgent":                               true,
 	"com.apple.controlcenter":                              true,
 	"com.apple.controlcenter.PreloginSystemBannerRenderer": true,
-	"com.apple.notificationcenterui":                       true,
-	"com.apple.notificationcenterui.agent":                 true,
-	"com.apple.UserEventAgent-Aqua":                        true,
-	"com.apple.UserEventAgent-LoginWindow":                 true,
-	"com.apple.cfprefsd.xpc.agent":                         true,
-	"com.apple.distnoted.xpc.agent":                        true,
-	"com.apple.pboard":                                     true,
-	"com.apple.fontd":                                      true,
-	"com.apple.fontd.useragent":                            true,
-	"com.apple.iconservices.iconservicesagent":             true,
-	"com.apple.imklaunchagent":                             true,
-	"com.apple.TextInputMenuAgent":                         true,
-	"com.apple.TextInputSwitcher":                          true,
-	"com.apple.talagent":                                   true,
-	"com.apple.coreservices.uiagent":                       true,
-	"com.apple.coreservices.sharedfilelistd":               true,
-	"com.apple.lsd":                                        true,
-	"com.apple.tccd":                                       true,
-	"com.apple.trustd.agent":                               true,
-	"com.apple.secinitd":                                   true,
-	"com.apple.CoreAuthentication.agent":                   true,
-	"com.apple.wallpaper":                                  true,
-	"com.apple.wallpaper.agent":                            true,
+	// Wi-Fi status UI; its KeepAlive PathState fires when airportd creates /private/var/run/wifi.
+	"com.apple.wifi.WiFiAgent":                 true,
+	"com.apple.notificationcenterui":           true,
+	"com.apple.notificationcenterui.agent":     true,
+	"com.apple.UserEventAgent-Aqua":            true,
+	"com.apple.UserEventAgent-LoginWindow":     true,
+	"com.apple.cfprefsd.xpc.agent":             true,
+	"com.apple.distnoted.xpc.agent":            true,
+	"com.apple.pboard":                         true,
+	"com.apple.fontd":                          true,
+	"com.apple.fontd.useragent":                true,
+	"com.apple.iconservices.iconservicesagent": true,
+	"com.apple.imklaunchagent":                 true,
+	"com.apple.TextInputMenuAgent":             true,
+	"com.apple.TextInputSwitcher":              true,
+	"com.apple.talagent":                       true,
+	"com.apple.coreservices.uiagent":           true,
+	"com.apple.coreservices.sharedfilelistd":   true,
+	"com.apple.lsd":                            true,
+	"com.apple.tccd":                           true,
+	"com.apple.trustd.agent":                   true,
+	"com.apple.secinitd":                       true,
+	"com.apple.CoreAuthentication.agent":       true,
+	"com.apple.wallpaper":                      true,
+	"com.apple.wallpaper.agent":                true,
+	// WidgetKit's timeline daemon. Without it, desktop widgets have no entry to draw and
+	// stay blank white cards. Keep its original event triggers as well.
+	"com.apple.chronod": true,
 }
 
 // Cloud, Siri/AI, and hardware-only agents that consume gigabytes of RAM or
 // crash-loop in the guest even when poked on demand.
+// com.apple.chronod is deliberately absent: it is required by WidgetKit and lives in
+// macCoreAgents above.
 var macDisabledAgents = map[string]bool{
+	// On macOS 27.2.1, siriactionsd exits with status 1 during WFSandboxEnter
+	// before it can serve VoiceShortcuts. Publishing the on-demand endpoint
+	// makes launchd retry every 10 s and AppKit wait 3 s for Services on a
+	// Finder reveal. Keep this Mac-only until its sandbox is supported.
+	"com.apple.siriactionsd":                                 true,
 	"dev.idroid.macos.desktop":                               true,
 	"com.apple.Siri":                                         true,
 	"com.apple.Siri.agent":                                   true,
@@ -718,7 +761,6 @@ var macDisabledAgents = map[string]bool{
 	"com.apple.AppSSOAgent":                                  true,
 	"com.apple.CoreLocationAgent":                            true,
 	"com.apple.AirPlayUIAgent":                               true,
-	"com.apple.chronod":                                      true,
 	"com.apple.rapportd":                                     true,
 	"com.apple.audioaccessoryd":                              true,
 	"com.apple.routined":                                     true,
@@ -785,7 +827,22 @@ func macJobProgram(job map[string]any) string {
 	return ""
 }
 
-const macLaunchdPruneVersion = "mac-6\n"
+const macLaunchdPruneVersion = "mac-12\n"
+
+// enableMacMenuBarHost enables the macOS 27 MenuBarAgent.  Its LaunchAgent carries a
+// feature-flag Disabled condition for MenuBarQFA; with the flag off launchd keeps the job
+// out, the right-side menu bar falls back to a partially working host, and third-party
+// AppKit NSStatusItem scenes never appear.  New roots are seeded in prepareMacOSData;
+// existing roots get the same state when the prune version advances.
+func enableMacMenuBarHost(root string) error {
+	dir := filepath.Join(root, "Library/Preferences/FeatureFlags/Domain")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	return writeXMLPlist(filepath.Join(dir, "MenuBar.plist"), map[string]any{
+		"MenuBarQFA": map[string]any{"Enabled": true},
+	})
+}
 
 // applyMacLaunchdPruning prunes System launchd jobs, removes legacy desktop backdrop
 // helper artifacts on upgrade, and writes the prune version stamp only once all writes succeed.
@@ -793,6 +850,9 @@ func applyMacLaunchdPruning(root string) error {
 	oldMask := syscall.Umask(0)
 	defer syscall.Umask(oldMask)
 
+	if err := enableMacMenuBarHost(root); err != nil {
+		return err
+	}
 	if err := pruneMacLaunchd(root); err != nil {
 		return err
 	}
@@ -956,11 +1016,44 @@ func refreshMacLaunchd(root string) error {
 	return applyMacLaunchdPruning(root)
 }
 
-// ensureMacDNSJob registers dev.idroid.dns in macOS's launchd cache and LaunchDaemons
-// directory when /usr/libexec/idroid-dns is installed, taking com.apple.dnssd.service
-// over from mDNSResponder (mirroring ownJobs on iOS). Removing the binary restores
-// mDNSResponder's service cleanly.
-func ensureMacDNSJob(root string) error {
+const macInputJobKey = "/System/Library/LaunchAgents/dev.idroid.mac-input.plist"
+const macInputProgram = "/usr/libexec/idroid-mac-input"
+
+// The input source belongs to the logged-in user. Keep the on-disk agent and
+// launchd's cached job in sync, including after re-pruning from .orig.
+func syncMacInputJob(path string, jobs map[string]any, installed bool) (bool, error) {
+	if !installed {
+		_, changed := jobs[macInputJobKey]
+		delete(jobs, macInputJobKey)
+		if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+			return false, err
+		}
+		return changed, nil
+	}
+	job := map[string]any{
+		"Label":                  "dev.idroid.mac-input",
+		"ProgramArguments":       []any{macInputProgram},
+		"LimitLoadToSessionType": "Aqua",
+		"RunAtLoad":              true,
+	}
+	b, err := plist.Marshal(job, plist.XMLFormat)
+	if err != nil {
+		return false, err
+	}
+	if prev, err := os.ReadFile(path); err != nil || !bytes.Equal(prev, b) {
+		if err := writeFileAtomicMode(path, b, 0o444); err != nil {
+			return false, err
+		}
+	}
+	changed := !reflect.DeepEqual(jobs[macInputJobKey], job)
+	jobs[macInputJobKey] = job
+	return changed, nil
+}
+
+// Register the Mac binaries installed by GuestFiles in one pass over launchd's
+// cache. dev.idroid.dns takes com.apple.dnssd.service over from mDNSResponder
+// while installed. The input agent is independent of the DNS service.
+func ensureMacGuestJobs(root string) error {
 	oldMask := syscall.Umask(0)
 	defer syscall.Umask(oldMask)
 
@@ -976,6 +1069,15 @@ func ensureMacDNSJob(root string) error {
 	if plistErr != nil && !os.IsNotExist(plistErr) {
 		return plistErr
 	}
+	inputPath := filepath.Join(root, macInputJobKey)
+	input, inputErr := os.Lstat(filepath.Join(root, macInputProgram))
+	if inputErr != nil && !os.IsNotExist(inputErr) {
+		return inputErr
+	}
+	_, agentErr := os.Lstat(inputPath)
+	if agentErr != nil && !os.IsNotExist(agentErr) {
+		return agentErr
+	}
 	cachePath := filepath.Join(root, "System/Library/xpc/launchd.plist")
 	raw, err := os.ReadFile(cachePath)
 	if err != nil {
@@ -984,9 +1086,9 @@ func ensureMacDNSJob(root string) error {
 		}
 		return err
 	}
-	// Fast path: when neither the binary nor its daemon plist exists and launchd.plist
-	// does not reference dev.idroid.dns, leave launchd.plist untouched.
-	if os.IsNotExist(binErr) && os.IsNotExist(plistErr) && !bytes.Contains(raw, []byte(dnsJobKey)) {
+	// Older installations without either helper need no decoding or rewriting.
+	hasInput := inputErr == nil || agentErr == nil || bytes.Contains(raw, []byte(macInputJobKey))
+	if !hasInput && os.IsNotExist(binErr) && os.IsNotExist(plistErr) && !bytes.Contains(raw, []byte(dnsJobKey)) {
 		return nil
 	}
 	var doc map[string]any
@@ -997,15 +1099,19 @@ func ensureMacDNSJob(root string) error {
 	if lds == nil {
 		return nil
 	}
-	mdns, _ := lds[mdnsJobKey].(map[string]any)
-	services, _ := mdns["MachServices"].(map[string]any)
-	if services == nil {
-		return nil
+	inputChanged := false
+	if hasInput {
+		inputChanged, err = syncMacInputJob(inputPath, lds, inputErr == nil && input.Mode().IsRegular())
+		if err != nil {
+			return err
+		}
 	}
 
+	mdns, _ := lds[mdnsJobKey].(map[string]any)
+	services, _ := mdns["MachServices"].(map[string]any)
 	changed := false
 	installed := false
-	if binErr == nil {
+	if services != nil && binErr == nil {
 		installed = true
 		job := map[string]any{
 			"Label":            "dev.idroid.dns",
@@ -1020,14 +1126,14 @@ func ensureMacDNSJob(root string) error {
 			lds[dnsJobKey] = job
 			changed = true
 		}
-	} else {
+	} else if services != nil {
 		if lds[dnsJobKey] != nil || services[service] == nil || plistErr == nil {
 			delete(lds, dnsJobKey)
 			services[service] = true
 			changed = true
 		}
 	}
-	if !changed {
+	if !changed && !inputChanged {
 		return nil
 	}
 	pruneMacSystemLibraryTreeState(doc)
@@ -1039,6 +1145,9 @@ func ensureMacDNSJob(root string) error {
 		return err
 	}
 	_ = os.Chmod(cachePath, 0o444)
+	if !changed {
+		return nil
+	}
 
 	ldDir := filepath.Join(root, "System/Library/LaunchDaemons")
 	if info, err := os.Stat(ldDir); err == nil && info.IsDir() {
@@ -1791,6 +1900,39 @@ func refreshMacDefaultWallpaper(root string) error {
 	return applyMacDefaultWallpaper(root)
 }
 
+// The Apps launcher asks Spotlight to show its application browser. This
+// release disables the Spotlight agent when Campo is enabled, but we prune
+// com.apple.campo. Keep the other feature flags and existing Dock layout.
+func enableMacApps(root string) error {
+	path := filepath.Join(root, "Library/Preferences/FeatureFlags/Domain/IntelligenceFlow.plist")
+	flags := map[string]any{}
+	raw, err := os.ReadFile(path)
+	if err == nil {
+		if _, err := plist.Unmarshal(raw, &flags); err != nil {
+			return err
+		}
+	} else if !os.IsNotExist(err) {
+		return err
+	}
+	campo, _ := flags["Campo"].(map[string]any)
+	if campo == nil {
+		campo = map[string]any{}
+	}
+	if campo["Enabled"] == false {
+		return nil
+	}
+	campo["Enabled"] = false
+	flags["Campo"] = campo
+	data, err := plist.Marshal(flags, plist.XMLFormat)
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return err
+	}
+	return writeFileAtomic(path, data)
+}
+
 // ensureMacFramebufferPrefs sets hardware cursor + 8-bit BGRA framebuffer keys without
 // discarding unrelated preferences already present in each dictionary.
 func ensureMacFramebufferPrefs(root string) error {
@@ -1833,45 +1975,207 @@ func ensureMacFramebufferPrefs(root string) error {
 	return nil
 }
 
+// macIdentityPanel reads the panel geometry from the root's identity file.
+func macIdentityPanel(root string) (w, h, ppi uint32) {
+	b, err := os.ReadFile(filepath.Join(root, "System/Library/Caches/idroid/identity"))
+	if err != nil {
+		return 0, 0, 0
+	}
+	for _, line := range strings.Split(string(b), "\n") {
+		kv := strings.SplitN(strings.TrimSpace(line), "=", 2)
+		if len(kv) != 2 {
+			continue
+		}
+		v, _ := strconv.ParseUint(strings.TrimSpace(kv[1]), 10, 32)
+		switch kv[0] {
+		case "panel_width":
+			w = uint32(v)
+		case "panel_height":
+			h = uint32(v)
+		case "panel_ppi":
+			ppi = uint32(v)
+		}
+	}
+	return w, h, ppi
+}
+
+// macDisplayPanel returns the built-in panel the app boots macOS with: the mac-panel file
+// beside the root (written by Kernel.java or BootStats.resolvePanelSpec: "WxH@PPI"), else
+// the root's identity file, else MacBookAir10,1's own 2560x1600@227 panel (the identity
+// fwprep writes for it).
+func macDisplayPanel(root string) (w, h, ppi uint32) {
+	const defaultPPI = 227
+	clean := filepath.Clean(root)
+	iw, ih, ip := macIdentityPanel(clean)
+	if b, err := os.ReadFile(filepath.Join(filepath.Dir(clean), "mac-panel")); err == nil {
+		var pw, ph, p uint32
+		n, _ := fmt.Sscanf(strings.TrimSpace(string(b)), "%dx%d@%d", &pw, &ph, &p)
+		if n >= 2 && pw >= 320 && ph >= 320 {
+			if n >= 3 && p >= 120 && p <= 1000 {
+				return pw, ph, p
+			}
+			// A mac-panel without a valid PPI keeps the identity's PPI, like ikernel --panel.
+			if ip >= 120 && ip <= 1000 {
+				return pw, ph, ip
+			}
+			return pw, ph, defaultPPI
+		}
+	}
+	if iw >= 320 && ih >= 320 {
+		if ip < 120 || ip > 1000 {
+			ip = defaultPPI
+		}
+		return iw, ih, ip
+	}
+	return 2560, 1600, defaultPPI
+}
+
+// macTargetDefaultPPMM returns target-default-ppmm for a panel with the given PPI.
+// CoreDisplay picks as the default the mode whose logical width is closest to
+// target-default-ppmm / 2 points per millimetre across the panel's physical width
+// (GetDisplayArea). Pointing that target at the intended startup mode keeps the startup
+// default intact now that the scale-resolutions entries add 1.0x modes alongside the
+// native mode and its half-size 2.0x mode: native 1.0x on lower-density panels
+// (< 190 ppi, e.g. 1920x1080@160, 1440x900@144) and half-size 2.0x on higher-density
+// panels (e.g. 2560x1440@220, 2560x1600@227, 2560x1920@440). A fixed 10.0 targets
+// 1524 pt on 1920x1080@160, where the new 1600x900 @ 1.0x entry is closer than native
+// 1920x1080 and the desktop starts upscaled and blurry.
+func macTargetDefaultPPMM(ppi uint32) float64 {
+	if ppi < 120 || ppi > 1000 {
+		ppi = 227
+	}
+	ppmm := float64(ppi) / 25.4
+	if ppi < 190 {
+		ppmm *= 2 // native 1.0x logical width equals the panel width in pixels
+	}
+	return math.Round(ppmm*100) / 100
+}
+
+// macScaleResolutions lists the backing (pixel) sizes for a panel's display override:
+// the panel's own pixel size down through smaller same-shape sizes, including the
+// half-size HiDPI mode and larger-text modes down to 1280x720 (the smallest source size
+// WindowServer keeps). WindowServer's mode list (GenerateModeListForDisplay) reads
+// scale-resolutions entries of 12 bytes, big-endian (width, height, 1): each accepted
+// backing adds both a 1.0x mode of that pixel size and its 2.0x HiDPI mode at half the
+// logical size. Entries wider or taller than the panel's native timing (or under
+// 1280x720) are dropped, so the list is tailored to the panel actually booted.
+func macScaleResolutions(w, h uint32) [][2]uint32 {
+	if w < h {
+		// Portrait panel: lay the same shapes out in its orientation.
+		var out [][2]uint32
+		for _, r := range macScaleResolutions(h, w) {
+			out = append(out, [2]uint32{r[1], r[0]})
+		}
+		return out
+	}
+	sameShape := func(sw, sh uint32) bool {
+		d := int64(w)*int64(sh) - int64(h)*int64(sw)
+		if d < 0 {
+			d = -d
+		}
+		return d*1000 <= 12*int64(h)*int64(sw) // within 1.2% of the aspect ratio
+	}
+	var candidates [][2]uint32
+	switch {
+	case sameShape(4, 3):
+		candidates = [][2]uint32{
+			{2560, 1920}, {2400, 1800}, {2304, 1728}, {2240, 1680}, {2048, 1536},
+			{1920, 1440}, {1600, 1200}, {1440, 1080}, {1280, 960},
+		}
+	case sameShape(16, 10):
+		candidates = [][2]uint32{
+			{3840, 2400}, {3200, 2000}, {2880, 1800}, {2560, 1600}, {2400, 1500}, {2240, 1400},
+			{2048, 1280}, {1920, 1200}, {1680, 1050}, {1600, 1000}, {1440, 900}, {1280, 800},
+		}
+	case sameShape(16, 9):
+		candidates = [][2]uint32{
+			{3840, 2160}, {3200, 1800}, {2880, 1620}, {2560, 1440}, {2400, 1350},
+			{2048, 1152}, {1920, 1080}, {1600, 900}, {1440, 810}, {1280, 720},
+		}
+	case sameShape(3, 2):
+		candidates = [][2]uint32{
+			{3000, 2000}, {2700, 1800}, {2400, 1600}, {2256, 1504}, {2160, 1440},
+			{1920, 1280}, {1800, 1200}, {1680, 1120}, {1536, 1024}, {1440, 960},
+		}
+	case sameShape(5, 4):
+		candidates = [][2]uint32{{2560, 2048}, {2400, 1920}, {1920, 1536}, {1600, 1280}, {1280, 1024}}
+	default:
+		// Other panels (ultrawide, MacBook Air 13.6", tall phone panels, ...): fractions of
+		// the panel's native pixels, rounded to even sizes so each 2.0x logical size is a
+		// whole number.
+		evenRound := func(v, mul, div uint32) uint32 {
+			n := (uint64(v)*uint64(mul) + uint64(div)/2) / uint64(div)
+			return uint32(n) &^ 1
+		}
+		factors := [][2]uint32{{1, 1}, {15, 16}, {7, 8}, {4, 5}, {3, 4}, {5, 8}, {9, 16}, {1, 2}}
+		if w*10 >= h*19 { // 19:9 and taller (phones)
+			factors = [][2]uint32{{1, 1}, {8, 9}, {4, 5}, {3, 4}, {2, 3}}
+		}
+		for _, f := range factors {
+			candidates = append(candidates, [2]uint32{evenRound(w, f[0], f[1]), evenRound(h, f[0], f[1])})
+		}
+	}
+	seen := map[[2]uint32]bool{}
+	out := make([][2]uint32, 0, len(candidates))
+	for _, r := range candidates {
+		if r[0] > w || r[1] > h || r[0] < 1280 || r[1] < 720 || r[0]%2 != 0 || r[1]%2 != 0 || seen[r] {
+			continue
+		}
+		if !sameShape(r[0], r[1]) {
+			continue
+		}
+		seen[r] = true
+		out = append(out, r)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i][0] != out[j][0] {
+			return out[i][0] > out[j][0]
+		}
+		return out[i][1] > out[j][1]
+	})
+	return out
+}
+
 // ensureMacDisplayOverride writes a display override plist matching IOMobileFramebufferShim's
-// Apple display ID (0x0610 / 0xA045) so CoreDisplay exposes 2.0x HiDPI modes for desktop
-// and phone-aspect panel geometries instead of restricting scaling to 1.0x.
+// Apple display ID (0x0610 / 0xA045) so CoreDisplay exposes 2.0x HiDPI modes and additional
+// resolutions for the panel the app actually boots, instead of only the native timing and
+// its half-size 2.0x mode.
 //
 // CoreDisplay picks as the default the mode whose logical width is closest to
 // target-default-ppmm / 2 points per millimetre across the panel's physical width
 // (GetDisplayArea), and for this Apple panel it offers the half-size 2.0x mode
-// (960x540 on 1920x1080) even with no scale-resolutions at all. 8.58 (4.29 pt/mm, the old
-// 13" MacBook Pro's 1280x800) therefore made 960x540 @ 2.0x the default on 1920x1080@160
-// (304.8 mm: 1308pt target, 348pt off against 612pt for the native 1920). 10.0 (5.0 pt/mm,
-// near today's 13" MacBook Air default of 1440x900) puts the boundary between the native
-// 1.0x and the half-size 2.0x mode at about 190 ppi: 1920x1080@160, 1920x1200@160 and
-// 1440x900@144 keep native 1.0x, 2560x1440@220 and 2560x1600@220 get 1280-point 2.0x, and
-// ~400 ppi phone panels get 2.0x as well.
+// (960x540 on 1920x1080) even with no scale-resolutions at all. With additional
+// scale-resolutions entries each also adding a 1.0x mode, a fixed target of 10.0 now
+// makes 1600x900 @ 1.0x the closest mode on 1920x1080@160 (1524 pt), replacing native
+// 1920x1080. target-default-ppmm is therefore derived from the panel PPI
+// (macTargetDefaultPPMM) so the mode that was the startup default before these entries
+// stays closest: native 1.0x on lower-density panels (< 190 ppi) and half-size 2.0x on
+// higher-density panels.
 //
-// scale-resolutions lists only backing (pixel) sizes that are practical as 2.0x HiDPI:
-// desktop/tablet panels 2560px wide and up, and high-density phone panels. Nothing 1920px
-// wide or smaller may appear here: each entry also adds a 1.0x mode of that size, and on
-// 1920x1080@160 (1524pt target) a {1280, 720} entry would make 1280x720 @ 1.0x the default
-// (720p upscaled 1.5x).
+// scale-resolutions entries are 12 bytes: big-endian width, height, and 0x00000001. With
+// WindowServer's Apple Silicon mode list each such entry is a source timing that becomes
+// both a 1.0x mode and a 2.0x HiDPI mode (half the logical size, the entry's pixels as
+// backing store). 16-byte entries (width, height, 1, 0x00200000) carry the mirror-only
+// 0x00200000 mode flag and are left out by CoreGraphics and System Settings; 8-byte entries
+// are not turned into modes by this mode list at all. WindowServer keeps source timings
+// only up to the panel's native pixel size and at least 1280x720, and without the
+// framebuffer's IOMFBMaxSrcPixels property (kernel/iokit.cpp sync_display_timing) it clamps
+// them further to 1920x1200. Hence the list follows the booted panel's geometry and aspect.
 func ensureMacDisplayOverride(root string) error {
 	oldMask := syscall.Umask(0)
 	defer syscall.Umask(oldMask)
 
-	resolutions := [][2]uint32{
-		// 16:9 desktop
-		{3840, 2160}, {2880, 1620}, {2560, 1440},
-		// 16:10 laptop / tablet
-		{3840, 2400}, {2880, 1800}, {2560, 1600},
-		// 21:9 ultrawide
-		{3440, 1440}, {2560, 1080},
-		// Phone screens
-		{2560, 1200}, {2560, 1180}, {2560, 1152}, {2400, 1080}, {2340, 1080},
+	pw, ph, ppi := macDisplayPanel(root)
+	resolutions := macScaleResolutions(pw, ph)
+	if len(resolutions) == 0 {
+		resolutions = [][2]uint32{{pw, ph}}
 	}
 	scales := make([][]byte, 0, len(resolutions))
 	for _, r := range resolutions {
-		var entry [8]byte
+		var entry [12]byte
 		binary.BigEndian.PutUint32(entry[0:4], r[0])
 		binary.BigEndian.PutUint32(entry[4:8], r[1])
+		binary.BigEndian.PutUint32(entry[8:12], 1)
 		scales = append(scales, entry[:])
 	}
 
@@ -1880,7 +2184,7 @@ func ensureMacDisplayOverride(root string) error {
 		"DisplayProductID":            uint64(0xA045),
 		"DisplayProductName":          "Color LCD",
 		"IOGFlags":                    uint64(4),
-		"target-default-ppmm":         float64(10.0),
+		"target-default-ppmm":         macTargetDefaultPPMM(ppi),
 		"display-refresh-rate-policy": []byte{0, 0, 0, 0, 0, 0, 0, 1},
 		"scale-resolutions":           scales,
 	}
@@ -2018,6 +2322,9 @@ func prepareMacOSData(root string) error {
 		if err := os.MkdirAll(filepath.Join(root, d), 0o755); err != nil {
 			return err
 		}
+	}
+	if _, err := ensureDeviceIdentity(root); err != nil {
+		return fmt.Errorf("device identity: %w", err)
 	}
 	// launchd refuses plists whose parent hierarchy is group- or world-writable when SIP is engaged,
 	// and non-root users need execute permission on Preboot/Cryptexes to launch Safari and WebKit.
@@ -2164,7 +2471,11 @@ func prepareMacOSData(root string) error {
 		return err
 	}
 
+	if err := enableMacApps(root); err != nil {
+		return err
+	}
 	dockApps := [][2]string{
+		{"Apps", "file:///System/Applications/Apps.app"},
 		{"Safari", "file:///Applications/Safari.app"},
 		{"Terminal", "file:///System/Applications/Utilities/Terminal.app"},
 		{"TextEdit", "file:///System/Applications/TextEdit.app"},
@@ -2217,11 +2528,6 @@ func prepareMacOSData(root string) error {
 	}
 
 	ffDir := filepath.Join(root, "Library/Preferences/FeatureFlags/Domain")
-	if err := writeXMLPlist(filepath.Join(ffDir, "MenuBar.plist"), map[string]any{
-		"MenuBarQFA": map[string]any{"Enabled": false},
-	}); err != nil {
-		return err
-	}
 	if err := writeXMLPlist(filepath.Join(ffDir, "IconServices.plist"), map[string]any{
 		"EnhancedGlass":           map[string]any{"Enabled": false},
 		"debug_placeholder_icons": map[string]any{"Enabled": false},

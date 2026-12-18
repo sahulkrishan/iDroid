@@ -30,6 +30,17 @@ public final class MacKeyMapCharTest {
         check(MacKeyMap.charKey(c) == 0, "expected no key for '" + c + "'");
     }
 
+    private static void hex(int scalar, String hex) {
+        int[] keys = MacKeyMap.textKeys(scalar);
+        check(keys.length == 2 + 2 * hex.length(), "one Option chord per Unicode scalar");
+        check(keys[0] == MacKeyMap.HID_LALT && keys[keys.length - 1] == -MacKeyMap.HID_LALT,
+                "both halves of a surrogate pair need the same Option press");
+        for (int i = 0; i < hex.length(); i++) {
+            int key = MacKeyMap.charKey(hex.charAt(i));
+            check(keys[1 + i * 2] == key && keys[2 + i * 2] == -key, "wrong digit in " + hex);
+        }
+    }
+
     public static void main(String[] args) {
         check(CYRILLIC.length() == USAGE.length, "the two tables must be the same length");
 
@@ -92,6 +103,29 @@ public final class MacKeyMapCharTest {
         expectNone('\uD83D');
         expectNone('\uDE00');
         expectNone('\u0000');
+
+        check(MacKeyMap.canTypeShortcut("a") && MacKeyMap.canTypeShortcut("\t"), "single key shortcut");
+        for (String input : new String[]{"", "aя", "я", "中", "ab", new String(new char[257]).replace('\0', 'a')}) {
+            check(!MacKeyMap.canTypeShortcut(input), "no layout conversion or unpaced modifier commits");
+        }
+        hex('中', "4e2d");
+        hex('Я', "042f");
+        check(MacKeyMap.canTypeText("中文 A\tB\r\n"), "accept ordinary mixed text");
+        for (String input : new String[]{"A😃B", "前𠮷后", "abc𝄞", "\uD800", "a\uDC00", "x\u001by"}) {
+            check(!MacKeyMap.canTypeText(input), "reject the entire unsupported commit");
+        }
+        check(MacKeyMap.textKeys(0x1f603) == null, "never type half a supplementary character");
+        check(MacKeyMap.textKeys(0xd83d) == null && MacKeyMap.textKeys(0xde03) == null,
+                "ignore broken surrogate pairs");
+        hex('!', "0021");
+        hex('A', "0041");
+        for (char c : new char[]{'\n', '\r', '\t'}) {
+            int key = c == '\t' ? MacKeyMap.HID_TAB : MacKeyMap.HID_RETURN;
+            check(java.util.Arrays.equals(MacKeyMap.textKeys(c), new int[]{key, -key}),
+                    "terminal control keys must not use Unicode Hex Input");
+        }
+        check(MacKeyMap.textKeys(0x1b) == null && MacKeyMap.textKeys(0x7f) == null,
+                "an IME commit cannot inject Escape or Delete");
 
         System.out.println("MacKeyMapCharTest: passed");
     }

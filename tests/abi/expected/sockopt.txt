@@ -12,6 +12,18 @@ ERROR of a new socket: r=0 len=4 value=0
 set RCVTIMEO: r=0 errno=0
 RCVTIMEO: r=0 len=16 sec=1 usec=500000
 set RCVTIMEO, 4 bytes: r=-1 errno=22
+set RCVBUF 100000: r=0 errno=0
+RCVBUF after 100000: r=0 len=4 value=100000
+set RCVBUF 1: r=0 errno=0
+RCVBUF after 1: r=0 len=4 value=1
+set RCVBUF INT_MAX: r=0 errno=0
+kern.ipc.maxsockbuf: r=0 len=4
+RCVBUF after INT_MAX: r=0 len=4 kern.ipc.maxsockbuf
+set RCVBUF 0: r=-1 errno=22
+set RCVBUF -1: r=-1 errno=22
+set SNDBUF 50000: r=0 errno=0
+SNDBUF after 50000: r=0 len=4 value=50000
+set SNDBUF, 2 bytes: r=-1 errno=22
 ERROR of a closed descriptor: r=-1 errno=9
 set NOSIGPIPE on a closed descriptor: r=-1 errno=9
 end: reached

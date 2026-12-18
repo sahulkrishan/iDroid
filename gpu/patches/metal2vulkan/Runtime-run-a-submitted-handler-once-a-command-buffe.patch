@@ -1,0 +1,257 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Everett <everettjf@live.com>
+Date: Thu, 17 Dec 2026 11:49:43 -0800
+Subject: [PATCH] Runtime: run a submitted handler once a command buffer passes
+ vkQueueSubmit2
+
+Scheduling does not tell a consumer that a command buffer's work is on
+the device's VkQueue: one its queue holds in a group or for room, or at
+an event wait, is scheduled while another queue's command buffer
+committed after it may be submitted first. A consumer that orders its
+own later work after a command buffer of another queue, with no fence
+or event between them, had no point to wait for short of completion.
+
+CommandBuffer::add_submitted_handler (no Metal counterpart) runs its
+handlers on the submit thread once the command buffer's last segment
+has passed vkQueueSubmit2, after its scheduled handlers; for one with
+nothing for the GPU, at its scheduling. One that ends before then
+(a loss, a withdrawal, an abandon) runs none. The calls a scheduled
+handler refuses, it refuses too.
+
+iDroid: reims-vgpu shows a surface's present to the window once the
+surface's writers have passed this point, not once they complete.
+
+Upstream-Status: Pending
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: Everett <everettjf@live.com>
+---
+ crates/metal2vulkan-runtime/README.md         |  6 ++
+ crates/metal2vulkan-runtime/src/command.rs    | 47 ++++++++++++
+ crates/metal2vulkan-runtime/src/submit.rs     | 11 ++-
+ .../metal2vulkan-runtime/src/tests/command.rs | 75 +++++++++++++++++++
+ .../metal2vulkan-runtime/src/tests/labels.rs  |  1 +
+ 5 files changed, 139 insertions(+), 1 deletion(-)
+
+diff --git a/crates/metal2vulkan-runtime/README.md b/crates/metal2vulkan-runtime/README.md
+index 36547c5a7ca61128ab5e771b78d011ffcd5f2a8b..7b64e1cb9c037674444030fa92d8f45f079daa68 100644
+--- a/crates/metal2vulkan-runtime/README.md
++++ b/crates/metal2vulkan-runtime/README.md
+@@ -3950,6 +3950,12 @@ that may reach one through a handle (`Metrics::two_plane_contents`,
+   after its writer there is not told apart from that order (its busy command buffers ran 16.6
+   falling to 10.8 ms, short of the 20 ms aimed at). The room above follows the 5300M's order, which
+   these two GPUs alone were measured for: where Macs differ, the runtime takes the faster.
++  `CommandBuffer::add_submitted_handler`, with no Metal counterpart, tells the point scheduling
++  does not: its handlers run on the submit thread once the command buffer's last segment has passed
++  `vkQueueSubmit2` (at its scheduling, for one with nothing for the GPU), so every command buffer
++  submitted after that, of any queue, runs after it on the device's `VkQueue`. One that ends before
++  then runs none. A consumer that orders its own later work after a command buffer of another queue,
++  with no fence or event between them, waits for that point.
+   `Scheduled` means the last segment is in a submission: passed to `vkQueueSubmit2`, or held, in a
+   group or for room; a command buffer that presents a drawable is never held, and is scheduled once
+   its submission has passed `vkQueueSubmit2` (see "Presenting"). One that waits for an event's value
+diff --git a/crates/metal2vulkan-runtime/src/command.rs b/crates/metal2vulkan-runtime/src/command.rs
+index 0adc5fe45b6efebca741185a345a80e90f3188c8..d8788d8ff9c0c94d21ded671f6b7841c8bb397b9 100644
+--- a/crates/metal2vulkan-runtime/src/command.rs
++++ b/crates/metal2vulkan-runtime/src/command.rs
+@@ -605,6 +605,9 @@ pub(crate) struct Segment {
+ 
+ pub(crate) struct Handlers {
+     pub(crate) scheduled: Vec<Handler>,
++    /// [`CommandBuffer::add_submitted_handler`]'s: run once its last segment has passed
++    /// `vkQueueSubmit2`, dropped unrun where it ends before.
++    pub(crate) submitted: Vec<Handler>,
+     pub(crate) completed: Vec<Handler>,
+ }
+ 
+@@ -701,6 +704,7 @@ impl CommandBuffer {
+                         },
+                         handlers: Handlers {
+                             scheduled: Vec::new(),
++                            submitted: Vec::new(),
+                             completed: Vec::new(),
+                         },
+                         secondary_error: None,
+@@ -901,6 +905,30 @@ impl CommandBuffer {
+         })
+     }
+ 
++    /// No Metal counterpart: runs on the submit thread once the command buffer's last segment has
++    /// passed `vkQueueSubmit2`, so the device's `VkQueue` runs every command of it ahead of any
++    /// submitted after the handler begins, on any queue; at its scheduling for one with nothing
++    /// for the GPU. Scheduling does not tell this: a command buffer held for room on the
++    /// device's `VkQueue`, or one whose submission waits for an event, is scheduled while another
++    /// queue's command buffer committed after it may still be submitted first (the README's
++    /// "Queues, command buffers and events"). A command buffer that ends before its last segment
++    /// is submitted (a loss, a withdrawal for want of memory, an abandon) runs none, and drops
++    /// them. It runs with no lock of the runtime's held, after the command buffer's scheduled
++    /// handlers where both run at once, and the calls a scheduled handler may not make it may not
++    /// make either ([`Refusal::InScheduledHandler`]): the thread it runs on submits every queue's
++    /// work, so it must be short.
++    ///
++    /// Err: [`Refusal::Committed`].
++    pub fn add_submitted_handler(
++        &self,
++        handler: impl FnOnce(&CommandBuffer) + Send + 'static,
++    ) -> Result<(), Error> {
++        self.building(|building| {
++            building.handlers.submitted.push(Box::new(handler));
++            Ok(())
++        })
++    }
++
+     /// `addCompletedHandler:`: runs on the completion thread once the command buffer has
+     /// completed or ended, after its scheduled handlers. The device has one completion thread,
+     /// which runs the completed handlers and listeners of all its queues in turn, so a wait in one
+@@ -3102,6 +3130,25 @@ pub(crate) fn run_scheduled(inner: Arc<CbInner>, handlers: Vec<Handler>) {
+     drop(running);
+ }
+ 
++/// On the submit thread, with no lock of the runtime's held: runs the submitted handlers of a
++/// command buffer whose last segment has passed `vkQueueSubmit2`
++/// ([`CommandBuffer::add_submitted_handler`]), refusing in them what a scheduled handler refuses.
++pub(crate) fn run_submitted(inner: Arc<CbInner>, handlers: Vec<Handler>) {
++    /// As the handlers end, a panic among them too: clears the mark, as it was before.
++    struct Running(bool);
++    impl Drop for Running {
++        fn drop(&mut self) {
++            IN_SCHEDULED_HANDLER.set(self.0);
++        }
++    }
++    let running = Running(IN_SCHEDULED_HANDLER.replace(true));
++    let handle = CommandBuffer { inner };
++    for handler in handlers {
++        handler(&handle);
++    }
++    drop(running);
++}
++
+ /// On the completion thread: retires a command buffer that completed (`error` None), with its GPU
+ /// times where they were read (`completion`), or ended, giving up its blocks and its place in the
+ /// queue, then runs its handlers, then gives back its recorder, its pair of timestamp queries with
+diff --git a/crates/metal2vulkan-runtime/src/submit.rs b/crates/metal2vulkan-runtime/src/submit.rs
+index e09e760d2e2a9a63eb9ae58b4034f40c0cee3c9f..c841a632d12db404453191ff2199e33c8f11caa6 100644
+--- a/crates/metal2vulkan-runtime/src/submit.rs
++++ b/crates/metal2vulkan-runtime/src/submit.rs
+@@ -2678,7 +2678,10 @@ impl WorkState {
+                 ..
+             }) = fifo.entries.pop_front()
+             {
+-                let scheduled = std::mem::take(&mut pending.handlers.scheduled);
++                // Nothing of it goes to the GPU, so nothing of it is left to submit: its submitted
++                // handlers run with its scheduled ones, after them.
++                let mut scheduled = std::mem::take(&mut pending.handlers.scheduled);
++                scheduled.append(&mut pending.handlers.submitted);
+                 cb.scheduled(now, !scheduled.is_empty());
+                 if !scheduled.is_empty() {
+                     joined.push((Arc::clone(&cb), scheduled));
+@@ -4158,6 +4161,12 @@ fn submit(
+                         command::run_scheduled(Arc::clone(cb), scheduled);
+                     }
+                 }
++                // Its last segment has passed `vkQueueSubmit2`: what the queue's later
++                // submissions follow (`CommandBuffer::add_submitted_handler`).
++                if error.is_none() && !pending.handlers.submitted.is_empty() {
++                    let submitted = std::mem::take(&mut pending.handlers.submitted);
++                    command::run_submitted(Arc::clone(cb), submitted);
++                }
+             }
+         }
+         // A loss ends every command buffer of the submission, the withdrawn ones too, as lost.
+diff --git a/crates/metal2vulkan-runtime/src/tests/command.rs b/crates/metal2vulkan-runtime/src/tests/command.rs
+index 112a04aae9bb84274d24cb676fbd3b3ed9c25914..a380ab8d4275dd824d7e1dba2a8fbb4b9ffdf4c9 100644
+--- a/crates/metal2vulkan-runtime/src/tests/command.rs
++++ b/crates/metal2vulkan-runtime/src/tests/command.rs
+@@ -2382,6 +2382,81 @@ pub(crate) mod on_device {
+         });
+     }
+ 
++    /// A command buffer its queue holds in a group behind as many busy submissions as it keeps in
++    /// flight is scheduled, and not submitted: another queue's command buffer committed after it
++    /// may still reach the device's `VkQueue` first (the README's "Queues, command buffers and
++    /// events"). Its submitted handler runs only once it is submitted, after its scheduled
++    /// handler, here as the busy work lets the group go; on an idle queue, at once, before it
++    /// completes; and for a command buffer with nothing for the GPU, at its scheduling.
++    #[test]
++    fn every_device_runs_a_submitted_handler_once_the_command_buffer_is_submitted() {
++        each_device(Label::CommandSubmittedHandler, |name, _, device| {
++            use std::sync::atomic::AtomicBool;
++            let mut arena = Arena::new(&device);
++            let written = arena.buffer();
++            let (held_queue, idle_queue) = (queue(&device), queue(&device));
++            // Notes its scheduled and its submitted handlers' runs, the order they ran in too.
++            let noted = |command_buffer: &CommandBuffer| {
++                let (scheduled, submitted) = (
++                    Arc::new(AtomicBool::new(false)),
++                    Arc::new(AtomicBool::new(false)),
++                );
++                let (s, t) = (Arc::clone(&scheduled), Arc::clone(&submitted));
++                (command_buffer.add_scheduled_handler(move |_| s.store(true, Ordering::SeqCst)))
++                    .expect("a scheduled handler");
++                let after = Arc::clone(&scheduled);
++                (command_buffer.add_submitted_handler(move |_| {
++                    t.store(after.load(Ordering::SeqCst), Ordering::SeqCst)
++                }))
++                .expect("a submitted handler");
++                (scheduled, submitted)
++            };
++            behind_busy(name, &device, &held_queue, |busy, _, _| {
++                let held = held_queue.command_buffer().expect("a command buffer");
++                fill(&held, &written, 0x5a5a_5a5a);
++                let (scheduled, submitted) = noted(&held);
++                held.commit().expect("a commit");
++                within(name, || scheduled.load(Ordering::SeqCst));
++                let work = &device.core().work;
++                assert_eq!(
++                    work.in_flight(held.queue()),
++                    (IN_FLIGHT, true),
++                    "{name}: the busy work in flight, the command buffer held in a group"
++                );
++                thread::sleep(Duration::from_millis(50));
++                assert!(
++                    !submitted.load(Ordering::SeqCst),
++                    "{name}: no submitted handler while the command buffer is held"
++                );
++                busy.open();
++                finished(name, &held);
++                assert!(
++                    submitted.load(Ordering::SeqCst),
++                    "{name}: the submitted handler ran, after the scheduled one"
++                );
++            });
++            let idle = idle_queue.command_buffer().expect("a command buffer");
++            fill(&idle, &written, 0x5a5a_5a5a);
++            let (_, idle_submitted) = noted(&idle);
++            idle.commit().expect("a commit");
++            finished(name, &idle);
++            let empty = idle_queue.command_buffer().expect("a command buffer");
++            let (_, empty_submitted) = noted(&empty);
++            empty.commit().expect("a commit");
++            finished(name, &empty);
++            assert_eq!(
++                (
++                    idle_submitted.load(Ordering::SeqCst),
++                    empty_submitted.load(Ordering::SeqCst)
++                ),
++                (true, true),
++                "{name}: the submitted handlers of one on an idle queue and of one with nothing \
++                 for the GPU, each after its scheduled handler"
++            );
++            drop((written, arena, held_queue, idle_queue, device));
++        });
++    }
++
+     /// What [`wait_split`] saw: whether the copy completed within ten seconds, and the bytes of
+     /// the copy and of the buffer it copied, each as runs of one value, `(value, count)`.
+     type WaitSplit = (bool, Vec<(u8, usize)>, Vec<(u8, usize)>);
+diff --git a/crates/metal2vulkan-runtime/src/tests/labels.rs b/crates/metal2vulkan-runtime/src/tests/labels.rs
+index 712b0af34765655b87b4463e647c086b1908a56a..26c57163571475daa2da9078a88cb220c55f0849 100644
+--- a/crates/metal2vulkan-runtime/src/tests/labels.rs
++++ b/crates/metal2vulkan-runtime/src/tests/labels.rs
+@@ -204,6 +204,7 @@ labels! {
+     CommandContract = "command_contract",
+     CommandCrossQueueOrder = "command_cross_queue_order",
+     CommandEmpty = "command_empty",
++    CommandSubmittedHandler = "command_submitted_handler",
+     CommandEmptyStream = "command_empty_stream",
+     CommandEndsBeforeLock = "command_ends_before_lock",
+     CommandEnqueueThreads = "command_enqueue_threads",

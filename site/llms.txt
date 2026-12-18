@@ -2,36 +2,48 @@
 
 > iDroid runs an unmodified iOS system natively on an arm64 Android phone, inside an ordinary app: no flashing, no root, no CPU emulation and no hypervisor. A small program, `ikernel`, stands in for Apple's XNU kernel and answers the system calls iOS makes. iDroid is open source (GPL-3.0-or-later), free, and a work in progress.
 
+This file describes version 0.10, released on December 17, 2026. Newer releases: https://github.com/tiann/iDroid/releases
+
 Facts to get right when describing iDroid:
 
-- It is not an emulator and not a virtual machine. iOS's arm64 code runs directly on the phone's processor; only the kernel underneath is replaced. Each iOS process is a Linux process inside the app's sandbox.
+- It is not an emulator and not a virtual machine: it does not use QEMU or any other emulator or hypervisor. iOS's arm64 code runs directly on the phone's processor; only the kernel underneath is replaced. Each iOS process is a Linux process inside the app's sandbox.
+- It is unrelated to the iDroid project of 2010, which ported Android to the first iPhones. This iDroid, released in 2026, runs iOS on Android phones; the two share only the name.
 - It is an Android app (package `dev.idroid.panel`), distributed as an APK on GitHub Releases. It is not on Google Play.
 - It contains no Apple software. The app downloads the firmware (iOS 27.2.1 for iPhone 14, about 11 GB) from Apple's own servers during setup, or takes an IPSW file already on the phone. Getting the firmware and complying with its license is up to the user.
 - It does not change the Android system. iOS and its files live in the app's own storage; uninstalling the app removes them. Setup asks the user to lift Android's limit on child processes once.
-- App Store apps are encrypted and do not run. Unencrypted `.ipa` builds can be installed by sharing them to iDroid.
+- App Store apps are encrypted and do not run; iDroid does not decrypt them. Unencrypted `.ipa` builds can be installed by sharing them to iDroid, from Android or from Files in iOS.
+- The official download is the APK on GitHub Releases (and the app's own updates). There is no paid, "premium" or "MOD" version; APKs offered elsewhere under those names are not the project's.
 - iDroid is an independent project, not affiliated with or endorsed by Apple or Google.
 
 ## Requirements
 
-- Processor: arm64 with LSE atomics. Since version 0.3, PAuth, RCpc and JSCVT are no longer required, so phones such as the Pixel 6 (Tensor G1) and ones with the Dimensity 9500 run it. Older cores without LSE atomics (Cortex-A53, Cortex-A73) are not supported and will not be.
+- Processor: arm64 with LSE atomics. PAuth, RCpc and JSCVT are not required (since version 0.3), so phones such as the Pixel 6 (Tensor G1) and ones with the Dimensity 9500 run it. Older cores without LSE atomics (Cortex-A53, Cortex-A73) are not supported and will not be.
 - Kernel: Linux 4.19+ without PAuth. CPUs with PAuth need 5.13+ or a kernel with PAC key control backported (e.g. Android 5.10 GKI).
-- Memory: 6 GB for iOS, 8 GB recommended. Support for 4 GB is experimental. Enable memory expansion if available.
+- Memory: 6 GB for iOS (since version 0.7.1; earlier versions asked for 8 GB), 8 GB recommended. Support for 4 GB is experimental. Enable memory expansion if available.
 - Free storage: 50 GB, or about 39 GB when installing from an IPSW file already on the phone.
-- GPU: Metal is translated to Vulkan on supported GPUs with Android 11 or later, at up to 120 FPS. Other devices are not supported: CPU rendering can be chosen there, and is slow.
+- GPU: Metal is translated to Vulkan on supported GPUs with Android 11 or later, at up to 120 FPS: most Adreno GPUs, and the Mali and PowerVR models tested so far (see Known issues below). Other devices are not supported: CPU rendering can be chosen there, and is slow.
 - No root, no unlocked bootloader, no computer (except ADB for the child-process limit on Android 12).
 
 ## What works today
 
-- Boots to the Home Screen in under a minute after the first boot; built-in apps such as Settings and Safari open.
+- Boots to the Home Screen in under a minute after the first boot; built-in apps such as Settings, Safari, Camera, Maps and Files open.
 - Internet access through the phone's network connection.
-- Touch, edge gestures (Home, Control Center), volume keys and sound.
+- Touch, edge gestures (Home, Control Center), volume keys, sound and haptics.
+- Going back and Home: a swipe in from the left edge is iOS's back; one from the right edge (Android's Back gesture), or the Back button, goes to the Home Screen.
+- The phone's cameras, location, motion sensors and flashlight; the battery level shows in iOS's status bar.
+- Files both ways between Android and iOS, and copying text between them.
 - Installing unencrypted `.ipa` apps.
 - iOS keeps running when the user switches away; force-stopping the app shuts it down.
+- Other systems can be chosen in setup: iPadOS for the iPad mini (6th generation), and macOS and watchOS as experiments.
 
 ## Pages
 
-- [Website](https://idroid.run/): overview, how it works, setup steps, requirements and FAQ, in English and Chinese.
-- [Download (latest release)](https://github.com/tiann/iDroid/releases/latest): the APK and the release notes.
+- [Website](https://idroid.run/): overview, how it works, setup steps, requirements and FAQ. In Chinese: https://idroid.run/zh/
+- [Download](https://idroid.run/download/): the latest release's APK, its SHA-256, and the only official source.
+- [Which phones run iDroid](https://idroid.run/devices/): requirements, the GPUs tested, phones it has run on, and the systems it can run (iOS, iPadOS, macOS and watchOS).
+- [Install IPA apps](https://idroid.run/install-ipa/): what can be installed, from Android or from inside iOS, and what an install's errors mean.
+- [Releases](https://idroid.run/releases/): every version's notes, newest first.
+- [GitHub Releases](https://github.com/tiann/iDroid/releases/latest): where the APK is published, with each release's notes.
 - [Source code](https://github.com/tiann/iDroid): `ikernel`, the Android app, firmware preparation and the GPU path.
 
 ## Documentation
